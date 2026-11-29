@@ -32,7 +32,8 @@
 - `settings.example.json`：主题、状态栏、hooks 和插件启用项的示例，自己合并进 `~/.claude/settings.json`。
 
 ### 脚本 `scripts/`
-- `check-secrets.sh`：提交前扫一遍密钥、令牌、本机路径和内网地址。
+- `check-secrets.sh`：扫密钥、令牌、本机路径和内网地址，pre-commit 和 CI 都会跑。
+- `install-hooks.sh`：让这个克隆启用 `.githooks` 里的 pre-commit。
 
 ## 安装
 
@@ -53,7 +54,12 @@ cp config/statusline.py ~/.claude/
 - `codex-local.hosts.json`、`codex-local.repos.json`：里面有节点主机名、代理和本机仓库路径。`codex-local.py` 从 `~/.claude/tools/` 读它们，自己建一份。
 - 账号、令牌、密钥、内网地址、本机绝对路径。
 
-每次提交前跑一遍：
+提交前会自动扫描，两层都开着：
+
+- 本地：克隆后跑一次 `./scripts/install-hooks.sh`，之后每次 `git commit` 都先跑 `scripts/check-secrets.sh`，有命中就拒绝提交。
+- CI：`.github/workflows/secrets.yml` 在每次 push 和 PR 上再跑一遍。本地 hook 可以被 `--no-verify` 跳过，CI 是兜底。
+
+也可以随时手动跑：
 
 ```bash
 ./scripts/check-secrets.sh
