@@ -7,3 +7,9 @@ __pycache__/
 *.pem
 *.key
 node_modules/
+settings.json
+settings.local.json
+*.local.json
+*hosts.json
+*repos.json
+history.jsonl

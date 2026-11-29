@@ -1,21 +1,40 @@
 # claude-code-setup
 
-My personal Claude Code setup, published as-is. Nothing here is turnkey: paths, repo names and several hooks reflect my own workflow. Project, account and repository names are generic placeholders (`your-account`, `your-repo`, `project-a`, `project-b`); adjust them before use.
+我自己用的 agent harness 基础配置，放在这里分享给大家。主要是 Claude Code 的主题、面板、hooks，以及把活派给 Codex 的工具。以后和 agent harness 有关的基础插件和配置，都往这个仓库放。
 
-## Contents
+这些是我自己的工作流，拿去用之前请按你的环境改路径、账号和仓库名。文中的 `your-account`、`your-repo`、`project-a` 都是占位符。
 
-| Path | What it is |
-| --- | --- |
-| `plugins/espresso-clawd` | Theme plugin: warm espresso colors and an animated Clawd backdrop behind the chat |
-| `plugins/glass-panel` | Row above the prompt box: folder, model, context, cost |
-| `plugins/codex-runs` | Pane and status line for local Codex runs and recent Codex threads |
-| `plugins/.claude-plugin/marketplace.json` | Local marketplace listing the three plugins |
-| `hooks/` | PreToolUse / Stop guards (git stash block, gh body guard, reply-language guards, record-file guard, remote-review and pre-tag gates) with tests |
-| `tools/codex-local.py` | Dispatches a task to Codex on this Mac or an SSH node; stall watch, sandbox deny list, tests |
-| `skills/codex-local` | Skill describing when and how to use `codex-local.py` |
-| `config/` | `statusline.py`, `statusline-command.sh`, and `settings.example.json` (theme, status line, hooks, plugin enablement) |
+## 里面有什么
 
-## Install
+### 插件 `plugins/`
+- `espresso-clawd`：主题。深咖啡色配色，对话背后是会动的 Clawd 插画。
+- `glass-panel`：提示框上方一行，显示目录、模型、上下文和费用。
+- `codex-runs`：侧栏和状态栏，显示本机 Codex 任务、token 和周限额。
+- `.claude-plugin/marketplace.json`：把上面三个插件列成一个本地 marketplace。
+
+### Hooks `hooks/`
+- `block-git-stash.py`：拦截 `git stash`。
+- `block-gh-body-path.py`：拦截把文件路径当正文发出的 `gh` 命令，并检查 PR 和 issue 文字是否为中文。
+- `block-record-files.py`：禁止把报告、笔记之类的文字写进临时目录。
+- `chinese-reply-guard.py`、`chinese-narration-guard.py`：检查回复是否为中文、有没有多余的过程旁白。
+- `require-remote-review.py`、`require-pre-tag-record.py`：合并和打 tag 之前检查远程审查与记录。
+- `subagent-records-context.py`、`project-map-write-guard.sh`：给子 agent 补规则、保护项目地图目录。
+- `tests/`：hook 的测试，单独能跑。
+
+### 派工给 Codex `tools/` 和 `skills/`
+- `codex-local.py`：把任务派给本机或 SSH 节点上的 Codex，之后收报告、提交改动。
+- `codex-stall-watch.py`：Codex 卡住时发现并处理。
+- `codex-sandbox-deny.py`、`codex-sandbox-deny.txt`：Codex 沙箱不许读的路径清单。
+- `skills/codex-local`：告诉 Claude 什么时候、怎么用上面这个工具。
+
+### 配置 `config/`
+- `statusline.py`、`statusline-command.sh`：状态栏。
+- `settings.example.json`：主题、状态栏、hooks 和插件启用项的示例，自己合并进 `~/.claude/settings.json`。
+
+### 脚本 `scripts/`
+- `check-secrets.sh`：提交前扫一遍密钥、令牌、本机路径和内网地址。
+
+## 安装
 
 ```bash
 mkdir -p ~/.claude/local-plugins && cp -R plugins/. ~/.claude/local-plugins/
@@ -24,16 +43,30 @@ cp tools/*.py tools/codex-sandbox-deny.txt ~/.claude/tools/
 cp config/statusline.py ~/.claude/
 ```
 
-Then merge the relevant parts of `config/settings.example.json` into `~/.claude/settings.json`. Hook commands there assume `/usr/bin/python3` and `~/.claude/...`.
+然后把 `config/settings.example.json` 里要的部分合并进你的 `settings.json`。hook 命令默认 `/usr/bin/python3` 和 `~/.claude/...`。
 
-## Not included
+## 本地敏感信息不提交
 
-- `~/.claude/settings.json` itself, memory, history, session data and credentials.
-- `codex-local.hosts.json` and `codex-local.repos.json` (node hostnames, proxies and local repo paths). `codex-local.py` reads them from `~/.claude/tools/`; create your own.
-- Hooks and tools bound to private services (board dispatch, coordinator reconcile, records store).
-- The tool tests under `tools/` load the omitted registry files and fail without them; `hooks/tests` runs standalone.
-- The generated `.claude-plugin/types/claude-code*` type files; regenerate them with Claude Code's plugin tooling.
+这个仓库是公开的，只放能分享的东西。下面这些留在本机，不要提交：
 
-## License
+- `settings.json`、`settings.local.json`、记忆、历史、会话数据、凭据。
+- `codex-local.hosts.json`、`codex-local.repos.json`：里面有节点主机名、代理和本机仓库路径。`codex-local.py` 从 `~/.claude/tools/` 读它们，自己建一份。
+- 账号、令牌、密钥、内网地址、本机绝对路径。
+
+每次提交前跑一遍：
+
+```bash
+./scripts/check-secrets.sh
+```
+
+`.gitignore` 已经挡掉常见的敏感文件名，但它不是保险，以脚本和你自己看 diff 为准。
+
+## 没放进来的
+
+- 绑定我私人服务的 hook 和工具（看板派发、协调器对账、记录库）。
+- 体积很大、可以重新生成的 `.claude-plugin/types/claude-code*`。
+- `tools/` 下的测试要读上面没公开的两个注册表文件，没有它们跑不起来。
+
+## 许可
 
 MIT
