@@ -13,7 +13,7 @@ function fnv(text: string): string {
 }
 
 // A session that set an older scene id keeps it after this module reloads, so draw for any id of this mod.
-const SCENE_PREFIX = 'digital-loop-'
+const SCENE_PREFIX = 'espresso-clawd-'
 // Each set mints a fresh id: a surface that kept an empty drawing for an id would otherwise never redraw it.
 function sceneId(): string {
   return `${SCENE_PREFIX}${fnv(SCENE)}-${Date.now().toString(36)}`
@@ -22,7 +22,7 @@ const SCENE_ID = sceneId()
 
 // Dark espresso surfaces sampled from the illustration, orange accent from the hair and crab.
 const { theme, problems } = makeColors({
-  label: 'Digital loop',
+  label: 'Espresso Clawd',
   only: 'dark',
   roles: { accent: '#e8834a', danger: '#e5534b', success: '#7fb069', warning: '#e0a84a', pro: '#b98ad6' },
   dark: {
@@ -40,7 +40,7 @@ const { theme, problems } = makeColors({
   },
 })
 
-// Temporary trace: one JSON line per lifecycle event, flushed per session to ~/.claude/plugin-traces/digital-loop/<session>.log.
+// Temporary trace: one JSON line per lifecycle event, flushed per session to ~/.claude/plugin-traces/espresso-clawd/<session>.log.
 const INSTANCE = SCENE_ID.slice(SCENE_ID.lastIndexOf('-') + 1)
 const pending: string[] = []
 const asks = new Map<string, number>()
@@ -58,7 +58,7 @@ async function flush($: EngineInterface): Promise<void> {
   flushing = true
   try {
     const [sid, home] = await Promise.all([$.session.id(), $.env.get('HOME')])
-    const path = `${home}/.claude/plugin-traces/digital-loop/${sid}.log`
+    const path = `${home}/.claude/plugin-traces/espresso-clawd/${sid}.log`
     const before = await $.fs.read(path).catch(() => '')
     const lines = pending.splice(0)
     await $.fs.write(path, (before + lines.join('\n') + '\n').slice(-200_000))

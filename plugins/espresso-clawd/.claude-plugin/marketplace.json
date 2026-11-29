@@ -1,5 +1,5 @@
 {
   "name": "my-mods",
   "owner": { "name": "your-account" },
-  "plugins": [{ "name": "digital-loop", "source": "./" }]
+  "plugins": [{ "name": "espresso-clawd", "source": "./" }]
 }

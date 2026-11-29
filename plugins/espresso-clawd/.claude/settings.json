@@ -1,0 +1,10 @@
+{
+  "extraKnownMarketplaces": {
+    "my-mods": {
+      "source": { "source": "github", "repo": "your-account/claude-code-setup" }
+    }
+  },
+  "enabledPlugins": {
+    "espresso-clawd@my-mods": true
+  }
+}

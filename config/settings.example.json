@@ -81,6 +81,6 @@
   "enabledPlugins": {
     "codex-runs@my-local": true,
     "glass-panel@my-local": true,
-    "digital-loop@my-local": true
+    "espresso-clawd@my-local": true
   }
 }

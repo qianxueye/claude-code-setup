@@ -4,6 +4,6 @@
   "plugins": [
     { "name": "codex-runs", "source": "./codex-runs", "description": "Pane showing this session's local Codex runs, tokens and the weekly limit" },
     { "name": "glass-panel", "source": "./glass-panel", "description": "A row above the prompt with the session's folder, model, context and cost" },
-    { "name": "digital-loop", "source": "./digital-loop", "description": "Warm dark-brown look with the digital-loop illustration behind the chat" }
+    { "name": "espresso-clawd", "source": "./espresso-clawd", "description": "Warm dark-brown look with an animated Clawd illustration behind the chat" }
   ]
 }

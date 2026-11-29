@@ -6,7 +6,7 @@ My personal Claude Code setup, published as-is. Nothing here is turnkey: paths, 
 
 | Path | What it is |
 | --- | --- |
-| `plugins/digital-loop` | Theme plugin: warm dark-brown look with an illustration behind the chat |
+| `plugins/espresso-clawd` | Theme plugin: warm espresso colors and an animated Clawd backdrop behind the chat |
 | `plugins/glass-panel` | Row above the prompt box: folder, model, context, cost |
 | `plugins/codex-runs` | Pane and status line for local Codex runs and recent Codex threads |
 | `plugins/.claude-plugin/marketplace.json` | Local marketplace listing the three plugins |

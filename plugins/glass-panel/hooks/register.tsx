@@ -36,7 +36,7 @@ const ICONS = {
   worktree: '<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/>',
 }
 type IconName = keyof typeof ICONS | MarkName
-// The Claude star is the cd-asterisk of the owner's digital-loop artwork; the Codex icon outlines the Codex app's cloud and prompt.
+// The Claude star is the cd-asterisk of the owner's espresso-clawd artwork; the Codex icon outlines the Codex app's cloud and prompt.
 const STAR = 'M1.70 0.00L10.56 0.00M1.47 0.85L9.77 5.64M0.85 1.47L6.00 10.39M0.00 1.70L0.00 10.92M-0.85 1.47L-5.82 10.08M-1.47 0.85L-9.15 5.28M-1.70 0.00L-11.28 0.00M-1.47 -0.85L-10.39 -6.00M-0.85 -1.47L-5.46 -9.46M-0.00 -1.70L-0.00 -11.64M0.85 -1.47L5.28 -9.15M1.47 -0.85L9.77 -5.64'
 type MarkName = 'claude'
 
