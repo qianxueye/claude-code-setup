@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""PreToolUse guard: refuse a `v*` tag push or `gh release create` to OWNER/PRIVATE_REPO without a passing pre-tag record.
+"""PreToolUse guard: refuse a `v*` tag push or `gh release create` to your-account/your-repo without a passing pre-tag record.
 Records live in ~/.claude/tools/pre-tag-check/records/<sha>.json; see that directory's README. Fails closed."""
 import json
 import os
@@ -27,7 +27,7 @@ SHELL_FED = re.compile(r"(^|[\s;&|(/'\"])(ba|z)?sh(\s|$|['\"])")
 RAW_PUBLISH = re.compile(r"\bgit\b[^\n;&|]*\bpush\b|\bgh\b[^\n;&|]*\brelease\s+create\b")
 TAG_NAME = re.compile(r"^v")
 GATED_REPO = re.compile(r"(?:(?:https?|ssh|git)://(?:[^@/]+@)?github\.com(?::\d+)?/|(?:[^@/:]+@)?github\.com:|(?:github\.com/)?)"
-                        r"OWNER/PRIVATE_REPO")
+                        r"your-account/your-repo")
 ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z_0-9]*)=(.*)$", re.S)
 VARIABLE = re.compile(r"\$\{([A-Za-z_][A-Za-z_0-9]*)\}|\$([A-Za-z_][A-Za-z_0-9]*)")
 BULK_FLAGS = {"--tags", "--mirror", "--all", "--follow-tags"}
@@ -38,7 +38,7 @@ class Refused(Exception):
 
 
 def is_gated(url):
-    """True when `url` names OWNER/PRIVATE_REPO, the only repository whose tags are gated."""
+    """True when `url` names your-account/your-repo, the only repository whose tags are gated."""
     u = url.strip().lower().rstrip("/")
     return GATED_REPO.fullmatch(u[:-4] if u.endswith(".git") else u) is not None
 
@@ -310,7 +310,7 @@ def global_config_pushes_tags(remote):
 
 
 def push_targets(globals_, args, cwd, variables):
-    """(label, rev) pairs for every `v*` tag this push would publish to OWNER/PRIVATE_REPO."""
+    """(label, rev) pairs for every `v*` tag this push would publish to your-account/your-repo."""
     positional, flags, i = [], set(), 0
     while i < len(args):
         arg = args[i]
@@ -448,7 +448,7 @@ def check_record(label, sha):
         with open(path, encoding="utf-8") as handle:
             record = json.load(handle)
     except FileNotFoundError:
-        raise Refused(f"已拒绝：{where} 没有发布前检查记录（{path}）。缺少：本地走查、台账检查、业主截图确认。"
+        raise Refused(f"已拒绝：{where} 没有发布前检查记录（{path}）。缺少：本地走查、台账检查、用户截图确认。"
                       "先运行 ~/.claude/tools/pre-tag-check/walk。") from None
     except (OSError, ValueError) as exc:
         raise Refused(f"已拒绝：{where} 的检查记录无法读取（{type(exc).__name__}）。") from None
@@ -463,10 +463,10 @@ def check_record(label, sha):
     deferred = ledger.get("deferred_by_owner") or []
     if hanging and (not isinstance(deferred, list) or len([d for d in deferred if str(d).strip()]) < hanging):
         raise Refused(f"已拒绝：{where} 的台账有 {hanging} 项已批准未完成，只有 {len(deferred) if isinstance(deferred, list) else 0} 项"
-                      "列出了业主同意延后的评论 id。缺少：每个悬挂项的业主延后评论 id。")
+                      "列出了用户同意延后的评论 id。缺少：每个悬挂项的用户延后评论 id。")
     confirmation = record.get("owner_confirmation") if isinstance(record.get("owner_confirmation"), dict) else {}
     if not all(str(confirmation.get(key) or "").strip() for key in ("quote", "at", "where")):
-        raise Refused(f"已拒绝：{where} 的记录缺少业主对截图的确认（`owner_confirmation` 的 quote、at、where）。缺少：业主截图确认。")
+        raise Refused(f"已拒绝：{where} 的记录缺少用户对截图的确认（`owner_confirmation` 的 quote、at、where）。缺少：用户截图确认。")
 
 
 def check_followups():

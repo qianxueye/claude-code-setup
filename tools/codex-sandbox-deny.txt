@@ -1,5 +1,5 @@
 # Paths that local Codex runs and their outside-sandbox browser must not read; one per line, ~/ or absolute, optional trailing * (prefix).
-# Read by local-impl.sh. Never add ~ itself, ~/.gitconfig, ~/.claude/tools, ~/.cache/atc-webadmin-deps, ~/.local/share/uv or Homebrew paths.
+# Read by local-impl.sh. Never add ~ itself, ~/.gitconfig, ~/.claude/tools, ~/.cache/webui-deps, ~/.local/share/uv or Homebrew paths.
 ~/.ssh
 ~/.codex
 ~/.cc-switch
@@ -42,7 +42,7 @@
 ~/.config/gh
 ~/.config/op
 ~/.config/1Password
-~/.config/atc-github-app
+~/.config/webapp-github-app
 ~/.config/example-github-app
 ~/.config/BaiduPCS-Go
 ~/.config/opencode
@@ -62,7 +62,7 @@
 ~/.claude/daemon*
 ~/.claude/chrome
 ~/.claude/.credentials.json
-~/actions-runner-p25
+~/actions-runner-mobile
 ~/client.yaml
 ~/config.json
 ~/config.rsc

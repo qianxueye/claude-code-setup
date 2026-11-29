@@ -8,7 +8,7 @@ import shlex
 import subprocess
 import sys
 
-GATED = tuple(a.strip().casefold() for a in os.environ.get("REMOTE_REVIEW_GATE_ACCOUNTS", "OTHER_ORG").split(",") if a.strip())
+GATED = tuple(a.strip().casefold() for a in os.environ.get("REMOTE_REVIEW_GATE_ACCOUNTS", "your-org").split(",") if a.strip())
 BOT = "remote-codex-review"
 MERGE = re.compile(r"(?:^|[\s;&|(])gh\s+pr\s+merge\b([^;&|\n]*)")
 API_MERGE = re.compile(r"(?:^|[\s;&|(])gh\s+api\b[^;&|\n]*?/repos/([^/\s]+)/([^/\s]+)/pulls/(\d+)/merge\b")

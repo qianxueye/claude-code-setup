@@ -3,7 +3,7 @@ import { expect, test } from 'claude-code/testing'
 import type { CodexRun, CodexView, NodeCheck } from './types'
 
 const run = (over: Partial<CodexRun>): CodexRun => ({
-  repo: 'atc', task: 'job', state: 'running', model: 'gpt-x', effort: 'high', branch: 'b', base: 'abc',
+  repo: 'webapp', task: 'job', state: 'running', model: 'gpt-x', effort: 'high', branch: 'b', base: 'abc',
   wt: '/w', started: '2026-11-02T06:00:00Z', elapsed_s: 750, pid: 1, maxsec: 3600, changed_files: 21, thread_id: '01a19b02-e2b8',
   turns: 1, commands: 36, commands_nonzero: 5, last_reasoning: 'Analyzing timings', last_command: 'git diff',
   last_kind: 'reasoning', last_agent_message: '', tokens: null,
@@ -126,7 +126,7 @@ test('the bar fill is coloured by level and any value above zero draws a cell', 
 })
 
 const check = (over: Partial<NodeCheck>): NodeCheck => ({
-  cmd: 'pytest', worktree: '/w/my-project-wt/main-27f3', head: '0123456789abcdef0123456789abcdef01234567', uncommitted: false,
+  cmd: 'pytest', worktree: '/w/project-a-wt/main-27f3', head: '0123456789abcdef0123456789abcdef01234567', uncommitted: false,
   state: 'running', node: 'mac-p02', started_at: 0, elapsed_s: 125, claude_session: 's', ...over,
 })
 
@@ -141,9 +141,9 @@ test('a node Codex run shows its host, and a stale one is marked', async ($, on)
   on('clock.now', () => ({ value: 12000 }))
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   const checks: [string, RegExp][] = [
-    ['fresh', /^fresh atc mac-p01 gpt-x\/high 12m/],
-    ['stale', /^old atc mac-p03 \(stale\) gpt-x\/high 12m/],
-    ['local', /^local atc gpt-x\/high 12m/],
+    ['fresh', /^fresh webapp mac-p01 gpt-x\/high 12m/],
+    ['stale', /^old webapp mac-p03 \(stale\) gpt-x\/high 12m/],
+    ['local', /^local webapp gpt-x\/high 12m/],
     ['finished', /^fin done .* · mac-p02$/],
   ]
   for (const [name, text] of checks) {

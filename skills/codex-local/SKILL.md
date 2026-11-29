@@ -1,22 +1,22 @@
 ---
 name: codex-local
-description: Dispatch a fix or read-only triage task to Codex running on this Mac (my-project or other-project) through ~/.claude/tools/codex-local.py, then review and commit its uncommitted diff. Use when the Owner says 本地codex, 本机codex, local codex or 派给本地codex, or names a model (gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra, gpt-6-luna; the older gpt-6.1-sol and gpt-6-astra map to them) together with 本地/本机/local. Not for sp1 remote Codex or the remote reviewer, which use the same model ids.
+description: Dispatch a fix or read-only triage task to Codex running on this Mac (project-a or project-b) through ~/.claude/tools/codex-local.py, then review and commit its uncommitted diff. Use when the user says 本地codex, 本机codex, local codex or 派给本地codex, or names a model (gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra, gpt-6-luna; the older gpt-6.1-sol and gpt-6-astra map to them) together with 本地/本机/local. Not for sp1 remote Codex or the remote reviewer, which use the same model ids.
 ---
 
 # Local Codex dispatch
 
-Tool: `/usr/bin/python3 ~/.claude/tools/codex-local.py <new|inputs|run|report|commit> <task> --repo atc|p25`; each subcommand has `--help`. Its output is compact: read `report` (status, claimed files, check counts, proposed commit subjects, the not-done lines and Owner-decision mentions), not `events.jsonl` or a full worktree dump. Open `last-message.md` only where `report` truncates.
+Tool: `/usr/bin/python3 ~/.claude/tools/codex-local.py <new|inputs|run|report|commit> <task> --repo webapp|mobile`; each subcommand has `--help`. Its output is compact: read `report` (status, claimed files, check counts, proposed commit subjects, the not-done lines and User-decision mentions), not `events.jsonl` or a full worktree dump. Open `last-message.md` only where `report` truncates.
 
 Every Codex CLI run, any project or host, goes through `codex-stall-watch.py`; there is no total time limit.
 
 ## When
-- The Owner asks for local Codex, or names a model together with 本地/local.
+- The User asks for local Codex, or names a model together with 本地/local.
 - The work has a written contract: defects with file:line and a named test value, a read-only inventory, or a console/app segment against a written API contract.
 
 ## Model routing
-- my-project: `gpt-6.2-astra xhigh` for safety-critical state, `gpt-6.2-sol high` for bounded features and review fixes, `gpt-6.2-sol medium` for docs and mechanical edits (memory `owner-directive-2026-10-15-codex-models-effort.md`; ids moved to 6.2 by rul-direction-2026-11-22-codex-0-171-models-6-2).
-- p25 session: `gpt-6.2-sol high` for console/app segments against a written API contract; authorization and state-machine segments go to Fable, not Codex.
-- Only `gpt-6.2-sol` and `gpt-6.2-astra` are used; `gpt-6.1-terra`, `gpt-6-luna` and older ids are not (rul-directive-2026-11-25-claude-fable-codex-rest-62). Pass `--model` on every `run`.
+- project-a: `gpt-6.2-astra xhigh` for safety-critical state, `gpt-6.2-sol high` for bounded features and review fixes, `gpt-6.2-sol medium` for docs and mechanical edits (memory `owner-directive-2026-10-15-codex-models-effort.md`; ids moved to 6.2 by).
+- mobile session: `gpt-6.2-sol high` for console/app segments against a written API contract; authorization and state-machine segments go to Fable, not Codex.
+- Only `gpt-6.2-sol` and `gpt-6.2-astra` are used; `gpt-6.1-terra`, `gpt-6-luna` and older ids are not. Pass `--model` on every `run`.
 
 ## Flow
 1. `inputs <task> --issue N… --pr-files N…`: Codex cannot reach GitHub, so issues and in-flight PR file lists go to `codex-local/<task>-inputs/`.
@@ -41,18 +41,18 @@ Work that needs a toolchain this Mac lacks (demo Swift, xcodebuild for a simulat
 
 ## Rules kept elsewhere
 - Codex's operating rules and final-message format: `codex-local/preamble.txt` of each repo; the launcher prepends it. Task files do not repeat it.
-- Records store (rulings, acceptance, copy): the my-project preamble already sends Codex to `records.py`; cite record ids in the task.
+- Records store (rulings, acceptance, copy): the project-a preamble already sends Codex to `records.py`; cite record ids in the task.
 - PR, review, copy and commit rules: CLAUDE.md.
 
 ## Traps
 - `exit=0` can mean blocked (symlinked writable root); `report` prints BLOCKED from `stderr.log`.
-- atc PostgreSQL port = 55400 + cksum(task) % 400. `run` refuses a port it cannot bind; `report` prints the `pg.log` FATAL when the launcher failed. Rename the task and pass `--wt` to reuse the worktree.
+- webapp PostgreSQL port = 55400 + cksum(task) % 400. `run` refuses a port it cannot bind; `report` prints the `pg.log` FATAL when the launcher failed. Rename the task and pass `--wt` to reuse the worktree.
 - `$HOME/briefs` is a symlink; task files name real paths, which `new` prints.
 - The volume name has U+2018 (‘), not U+2019 (’); copy paths from tool output.
 - Codex cannot commit in its sandbox; changes stay uncommitted until `commit`.
 - The main `.git` is writable to Codex; `report` diffs local heads against `refs-before.txt` and flags reflog entries by `codex (`.
 - A task dir that already holds `events.jsonl` is not reused; name follow-ups `<task>-fix1`.
-- Two p25 runs at once: create both worktrees first, because each launcher runs `git worktree add`.
+- Two mobile runs at once: create both worktrees first, because each launcher runs `git worktree add`.
 - `stderr.log` holding only "Reading additional input from stdin..." is benign.
 - `codex-board.py` is gone; local runs get no board card.
-- Do not edit `local-impl.sh` or `p25-impl.sh` while a run uses them.
+- Do not edit `local-impl.sh` or `mobile-impl.sh` while a run uses them.

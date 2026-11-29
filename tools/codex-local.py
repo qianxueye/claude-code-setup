@@ -96,7 +96,7 @@ def require_stall_watch(launcher: str) -> None:
         return
     if "codex-stall-watch.py" not in body:
         die("launcher %s does not contain codex-stall-watch.py; every Codex run goes through it with no total time limit "
-            "(rul-ruling-2026-11-03-codex-stall-watch-everywhere); next: wrap its codex exec like generic-impl.sh" % launcher)
+            "; next: wrap its codex exec like generic-impl.sh" % launcher)
 
 
 def trunc(s: str, n: int = 160) -> str:
@@ -263,7 +263,7 @@ def slot_lock(wait: int = 120, path: Optional[str] = None) -> Iterator[None]:
 
 
 def pg_port(task: str) -> int:
-    """Port the atc launcher derives: 55400 + cksum(task + newline) % 400."""
+    """Port the webapp launcher derives: 55400 + cksum(task + newline) % 400."""
     r = sh(["cksum"], stdin=task + "\n")
     return 55400 + int(r.stdout.split()[0]) % 400
 
@@ -387,7 +387,7 @@ def status_entries(wt: str) -> Optional[List[Tuple[str, str, str]]]:
 
 TEMPLATE_FIX = """# Task: <<FILL: one-line goal>>
 
-Rulings: <<FILL: record ids, e.g. rul-…, dfr-… (Codex reads them with records.py get)>>.
+Rulings: <<FILL: record ids, e.g. one id per ruling (Codex reads them with records.py get)>>.
 
 ## Inputs
 GitHub is not reachable from here; use only these files (written by `codex-local.py inputs`):
@@ -411,7 +411,7 @@ Extra files, if any, go under `{outdir}/`.
 
 TEMPLATE_TRIAGE = """# Task: <<FILL: what to inventory>> (read-only)
 
-Rulings: <<FILL: record ids, e.g. rul-…, dfr-… (Codex reads them with records.py get)>>.
+Rulings: <<FILL: record ids, e.g. one id per ruling (Codex reads them with records.py get)>>.
 
 This task only reads. **Do not edit any file in the worktree.** Write only the output files named below.
 
@@ -458,7 +458,7 @@ def cmd_new(a: argparse.Namespace) -> None:
             % (tfile, shlex.quote(tfile), a.repo, a.task))
     real_home = os.path.realpath(cfg["home"])
     red = ("\n   - Show the test failing on the unchanged code first (red proof), then passing."
-           if a.repo == "p25" else "")
+           if a.repo == "mobile" else "")
     tpl = TEMPLATE_TRIAGE if a.kind == "triage" else TEMPLATE_FIX
     text = tpl.format(date=datetime.date.today().isoformat(), inputs=os.path.join(real_home, a.task + "-inputs"),
                       outdir=os.path.join(real_home, a.task), red=red)
@@ -604,7 +604,7 @@ def cmd_run(a: argparse.Namespace) -> None:
     if a.web or a.android:
         mode = "web" if a.web else "android"
         if mode != cfg.get("mode"):
-            die("--%s applies only to the %s repo; next: drop the flag" % (mode, "atc" if mode == "web" else "p25"))
+            die("--%s applies only to the %s repo; next: drop the flag" % (mode, "webapp" if mode == "web" else "mobile"))
     if os.path.exists(os.path.join(tdir, "events.jsonl")):
         stamp = datetime.datetime.now().strftime("%H%M%S")
         die("%s already holds a run; next: mv %s %s, or use a new task name such as %s-fix1"
@@ -965,7 +965,7 @@ def message_lines(tdir: str, changed: Optional[List[str]], wt: str) -> List[str]
         out.append("  not done: no section found; item 5 of last-message.md is the source")
     owner = [ln.strip() for ln, fenced in zip(lines, mask) if not fenced and OWNER_RE.search(ln)]
     if owner:
-        out.append("!!! Owner decision mentioned (%d lines): %s" % (len(owner), trunc(owner[0], 150)))
+        out.append("!!! User decision mentioned (%d lines): %s" % (len(owner), trunc(owner[0], 150)))
     return out
 
 
@@ -1874,7 +1874,7 @@ def cmd_status(a: argparse.Namespace) -> None:
 
 # ---------------------------------------------------------------- commit
 
-# Signs with the key the Owner named on 2026-11-15; the repository-configured key is in no reachable agent.
+# Signs with the key the user named on 2026-11-15; the repository-configured key is in no reachable agent.
 GIT_SIGNED = os.path.expanduser("~/.claude/tools/git-signed")
 
 
@@ -1886,7 +1886,7 @@ def check_signing(wt: str) -> str:
     agent = sh(["ssh-add", "-l"])
     if agent.returncode or "SHA256:" not in agent.stdout:
         die("ssh-agent holds no keys, so signing would hang; next: ssh-add --apple-load-keychain "
-            "(if that fails, the Owner runs: ssh-add --apple-use-keychain ~/.ssh/id_ed25519), then rerun")
+            "(if that fails, the user runs: ssh-add --apple-use-keychain ~/.ssh/id_ed25519), then rerun")
     if not key:
         die("gpg.format=ssh but user.signingkey is unset in %s; next: set user.signingkey" % wt)
     if key.startswith("key::"):
@@ -2182,20 +2182,20 @@ HOST_PREAMBLE = (
     "or ~/demo-tests.\n")
 
 
-ATC_HOST_PREAMBLE = (
+WEB_HOST_PREAMBLE = (
     "Node override: this run is on build node {host}, not on the Mac. Your checkout is {src}. Paths under /Volumes and "
     "$HOME in the rules above do not exist here, and the records store is not available: the records-store rules "
     "are replaced by the files in {rdir}/inputs (the task text names them), and new deferred findings go in your final message. "
     "`origin/main` in your checkout is this run's base commit; use it for any prove-on-origin/main step. The Python environment "
     "is ready (.venv/bin is first on PATH): run tests with `python -m pytest -q -o addopts= <paths>`. A PostgreSQL server is running "
-    "and TRADING_TEST_PG_DSN points to it (TRADING_TEST_PG_REQUIRED=1), so PostgreSQL tests are expected to run, not skip. GitHub is not reachable. "
+    "and TEST_PG_DSN points to it (TEST_PG_REQUIRED=1), so PostgreSQL tests are expected to run, not skip. GitHub is not reachable. "
     "Still forbidden: anything under ~/actions-runner or ~/demo-tests.\n")
-ATC_NC_ROOTS = ("~/node-check/cache",)
-ATC_PY_SYNC = "uv sync --frozen --extra dev --extra structure --extra charts"
-ATC_SYNC_FAIL_EXIT = 70
+WEB_NC_ROOTS = ("~/node-check/cache",)
+WEB_PY_SYNC = "uv sync --frozen --extra dev --extra structure --extra charts"
+WEB_SYNC_FAIL_EXIT = 70
 
 
-def host_prompt(cfg: Cfg, host: str, rdir: str, repo_dir: str, atc: bool = False) -> str:
+def host_prompt(cfg: Cfg, host: str, rdir: str, repo_dir: str, webapp: bool = False) -> str:
     pre = os.path.join(cfg["home"], "preamble.txt")
     try:
         with open(pre, encoding="utf-8") as f:
@@ -2203,45 +2203,45 @@ def host_prompt(cfg: Cfg, host: str, rdir: str, repo_dir: str, atc: bool = False
     except OSError:
         die("host runs need %s (the preamble the launchers prepend); next: restore it" % pre)
     src = "%s/src/%s" % (rdir, repo_dir)
-    if atc:
-        return text.rstrip("\n") + "\n\n" + ATC_HOST_PREAMBLE.format(host=host, src=src, rdir=rdir)
+    if webapp:
+        return text.rstrip("\n") + "\n\n" + WEB_HOST_PREAMBLE.format(host=host, src=src, rdir=rdir)
     return text.rstrip("\n") + "\n\n" + HOST_PREAMBLE.format(host=host, src=src, parent=rdir + "/src")
 
 
 def atc_env_lines(task: str, src: str) -> List[str]:
-    """run.sh lines giving an atc node run the node-check Python and PostgreSQL environment, or ending the run."""
+    """run.sh lines giving an webapp node run the node-check Python and PostgreSQL environment, or ending the run."""
     status = ('echo "local codex %s exit=%d wt=%s dirty=0 end=$(date +%%s)" > "$D/exit-status.tmp" && mv "$D/exit-status.tmp" "$D/exit-status"'
-              % (task, ATC_SYNC_FAIL_EXIT, src.replace("%", "%%")))
+              % (task, WEB_SYNC_FAIL_EXIT, src.replace("%", "%%")))
     return [
         'envfail() { echo "codex-local: environment setup failed ($1); Codex was not started; see $D/sync.log" >> "$D/stderr.log"; '
-        'pg_ctl -D "$D/pg" -m fast stop >/dev/null 2>&1; : > "$D/events.jsonl"; ' + status + "; exit %d; }" % ATC_SYNC_FAIL_EXIT,
+        'pg_ctl -D "$D/pg" -m fast stop >/dev/null 2>&1; : > "$D/events.jsonl"; ' + status + "; exit %d; }" % WEB_SYNC_FAIL_EXIT,
         'NC="$HOME/node-check"',
         'export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8  # postmaster refuses to start with LC_ALL unset on a zh_CN node',
         'export PATH="$NC/tools/uvenv/bin:/opt/homebrew/bin:/opt/homebrew/opt/postgresql@16/bin:$PATH"',
         'export UV_PYTHON=/opt/homebrew/bin/python3.13 UV_PYTHON_DOWNLOADS=never UV_CACHE_DIR="$NC/cache/uv" '
-        'TRADING_TEST_PG_REQUIRED=1 PYTHONDONTWRITEBYTECODE=1',
+        'TEST_PG_REQUIRED=1 PYTHONDONTWRITEBYTECODE=1',
         'mkdir -p "$NC/cache" || envfail "cannot create $NC/cache"',
         'if [ ! -x "$NC/tools/uvenv/bin/uv" ]; then /opt/homebrew/bin/python3.13 -m venv "$NC/tools/uvenv" && '
         '"$NC/tools/uvenv/bin/pip" install -q uv; fi >"$D/sync.log" 2>&1 || envfail "uv bootstrap"',
-        '%s >>"$D/sync.log" 2>&1 || envfail "uv sync rc=$?"' % ATC_PY_SYNC,
+        '%s >>"$D/sync.log" 2>&1 || envfail "uv sync rc=$?"' % WEB_PY_SYNC,
         'export PATH=%s:"$PATH"' % shlex.quote(src + "/.venv/bin"),
         # The repository refuses to start PostgreSQL inside the Codex sandbox, so the server runs here and tests get its DSN.
         'port=$(( 55400 + $(cksum <<< %s | cut -d" " -f1) %% 400 ))' % shlex.quote(task),
         '[ -d "$D/pg" ] || initdb -D "$D/pg" -U codex --auth=trust -E UTF8 >>"$D/sync.log" 2>&1 || envfail "initdb"',
         'pg_ctl -D "$D/pg" -w -t 30 -l "$D/pg.log" -o "-p $port -h 127.0.0.1 -k \'\' -c fsync=off -c full_page_writes=off '
         '-c synchronous_commit=off -c max_connections=200" start >>"$D/sync.log" 2>&1 || envfail "pg_ctl start on port $port"',
-        'createdb -h 127.0.0.1 -p $port -U codex trading_test >>"$D/sync.log" 2>&1 || envfail "createdb"',
-        'export TRADING_TEST_PG_DSN="postgresql+asyncpg://codex@127.0.0.1:$port/trading_test"',
+        'createdb -h 127.0.0.1 -p $port -U codex app_test >>"$D/sync.log" 2>&1 || envfail "createdb"',
+        'export TEST_PG_DSN="postgresql+asyncpg://codex@127.0.0.1:$port/app_test"',
     ]
 
 
 def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: str) -> str:
     """The detached launcher: exports, stall watchdog around codex, then the exit-status file."""
     src = "%s/src/%s" % (rdir, repo_dir)
-    atc = a.repo == "atc"
+    webapp = a.repo == "webapp"
     roots = [rdir] + [remote_path(r, home) for r in h["writable_roots"]]
-    if atc:
-        roots += [remote_path(r, home) for r in ATC_NC_ROOTS]
+    if webapp:
+        roots += [remote_path(r, home) for r in WEB_NC_ROOTS]
     watch = remote_path(h["stall_watch"], home)
     codex = remote_path(h["codex"], home)
     L = ["#!/bin/bash", "set -uo pipefail", "D=%s" % shlex.quote(rdir)]
@@ -2253,7 +2253,7 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
           "GIT_CONFIG_VALUE_1=%s GIT_CONFIG_KEY_2=user.email GIT_CONFIG_VALUE_2=noreply@openai.com"
           % shlex.quote("codex (%s) via %s" % (a.model, a.host)),
           "mkdir -p \"$D/tmp\"", "cd %s" % shlex.quote(src)]
-    if atc:
+    if webapp:
         L += atc_env_lines(a.task, src)
     L.append("python3 %s --events \"$D/events.jsonl\" --stall-sec %d -- %s exec --json -C %s -m %s -s workspace-write "
              "-c sandbox_workspace_write.network_access=true -c %s -c 'approval_policy=\"never\"' -c model_reasoning_effort=%s "
@@ -2261,7 +2261,7 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
              % (shlex.quote(watch), a.stall_sec or 1800, shlex.quote(codex), shlex.quote(src), shlex.quote(a.model),
                 shlex.quote("sandbox_workspace_write.writable_roots=" + json.dumps(roots)), shlex.quote(a.effort)))
     L.append("rc=$?")
-    if atc:
+    if webapp:
         L.append('pg_ctl -D "$D/pg" -m fast stop >/dev/null 2>&1')
     L += ["dirty=$(git -C %s status --short | wc -l | tr -d ' ')" % shlex.quote(src),
           "echo \"local codex %s exit=$rc wt=%s dirty=$dirty end=$(date +%%s)\" > \"$D/exit-status.tmp\" && mv \"$D/exit-status.tmp\" \"$D/exit-status\""
@@ -2387,15 +2387,15 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
         hs = heads(cfg["repo"])
         with open(os.path.join(tdir, "refs-before.txt"), "w", encoding="utf-8") as f:
             f.write("".join("%s %s\n" % (k, v) for k, v in sorted(hs.items())))
-        atc = a.repo == "atc"
-        prompt = host_prompt(cfg, a.host, rdir, repo_dir, atc)
+        webapp = a.repo == "webapp"
+        prompt = host_prompt(cfg, a.host, rdir, repo_dir, webapp)
         script = run_script(h, a, home, rdir, repo_dir)
         require_stall_watch_text(script)
         import tempfile
         with tempfile.TemporaryDirectory(prefix="codex-local-bundles-") as tmp:
             shipped_text = text
             extra: List[Tuple[str, bytes, int]] = []
-            if atc:
+            if webapp:
                 shipped_text, extra = ship_inputs(cfg, a.task, text, rdir)
             files = [("task.md", shipped_text.encode("utf-8"), 0o644), ("prompt.txt", prompt.encode("utf-8"), 0o644),
                      ("run.sh", script.encode("utf-8"), 0o755)] + extra
@@ -2428,7 +2428,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
                       % (d, shlex.quote(name), tag)]
             if name == repo_dir:
                 setup.append("git -C %s checkout -q -b %s %s" % (d, shlex.quote(a.branch), sha))
-                if atc:
+                if webapp:
                     setup.append("git -C %s update-ref refs/remotes/origin/main %s" % (d, sha))
             else:
                 setup.append("git -c advice.detachedHead=false -C %s checkout -q --detach %s" % (d, sha))
@@ -2482,7 +2482,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
 
 def require_stall_watch_text(body: str) -> None:
     if "codex-stall-watch.py" not in body:
-        die("the generated node launcher does not contain codex-stall-watch.py (rul-ruling-2026-11-03-codex-stall-watch-everywhere); "
+        die("the generated node launcher does not contain codex-stall-watch.py; "
             "next: set stall_watch in %s" % HOSTS_PATH)
 
 
@@ -2831,8 +2831,8 @@ def main() -> None:
     p.add_argument("--model", default="gpt-6.2-sol", help="model slug from ~/.codex/models_cache.json")
     p.add_argument("--effort", default="high", help="reasoning effort supported by the model")
     g = p.add_mutually_exclusive_group()
-    g.add_argument("--web", action="store_true", help="atc: link webadmin/node_modules")
-    g.add_argument("--android", action="store_true", help="p25: JDK, Gradle and SDK env")
+    g.add_argument("--web", action="store_true", help="webapp: link webui/node_modules")
+    g.add_argument("--android", action="store_true", help="mobile: JDK, Gradle and SDK env")
     p.add_argument("--stall-sec", type=int, help="stop the run after this many seconds with no events and no CPU (default 1800; no total time limit)")
     p.add_argument("--wt", help="use this worktree path (passed as WT_OVERRIDE)")
     p.add_argument("--force", action="store_true", help="start even when %d runs are active" % SLOTS)

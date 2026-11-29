@@ -1,7 +1,7 @@
 {
   "extraKnownMarketplaces": {
     "my-mods": {
-      "source": { "source": "github", "repo": "OWNER/digital-loop" }
+      "source": { "source": "github", "repo": "your-account/digital-loop" }
     }
   },
   "enabledPlugins": {

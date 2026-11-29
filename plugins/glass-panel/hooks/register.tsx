@@ -12,7 +12,7 @@ const RECORDS_TIMEOUT_MS = 10000 // plain configuration: the longest one records
 const DEFERRED_CLOSED = new Set(['done', 'closed', 'resolved', 'superseded', 'obsolete', 'obsolete-premise', 'gone', 'delivered', 'accepted'])
 // plain configuration: the records store's names for a project, by its repositories; any other repository's own name is its project.
 const PROJECTS: { repo: RegExp; labels: string[] }[] = [
-  { repo: /^(private-repo|my-project)$/, labels: ['my-project', 'atc'] },
+  { repo: /^(project-a|project-a)$/, labels: ['project-a', 'webapp'] },
   { repo: /^demo(-|$)/, labels: ['demo'] },
 ]
 const STALE_MS = 3600 * 1000 // plain configuration: a Codex quota reading this old says how old it is

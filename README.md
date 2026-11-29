@@ -1,6 +1,6 @@
 # claude-code-setup
 
-My personal Claude Code setup, published as-is. Nothing here is turnkey: paths, repo names and several hooks reflect my own workflow. Identifiers were replaced with placeholders (`OWNER`, `PRIVATE_REPO`, `my-project`, `other-project`); adjust them before use.
+My personal Claude Code setup, published as-is. Nothing here is turnkey: paths, repo names and several hooks reflect my own workflow. Project, account and repository names are generic placeholders (`your-account`, `your-repo`, `project-a`, `project-b`); adjust them before use.
 
 ## Contents
 
@@ -31,6 +31,7 @@ Then merge the relevant parts of `config/settings.example.json` into `~/.claude/
 - `~/.claude/settings.json` itself, memory, history, session data and credentials.
 - `codex-local.hosts.json` and `codex-local.repos.json` (node hostnames, proxies and local repo paths). `codex-local.py` reads them from `~/.claude/tools/`; create your own.
 - Hooks and tools bound to private services (board dispatch, coordinator reconcile, records store).
+- The tool tests under `tools/` load the omitted registry files and fail without them; `hooks/tests` runs standalone.
 - The generated `.claude-plugin/types/claude-code*` type files; regenerate them with Claude Code's plugin tooling.
 
 ## License

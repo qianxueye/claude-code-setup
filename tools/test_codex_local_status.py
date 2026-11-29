@@ -19,7 +19,7 @@ def cl(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     registry = tmp_path / "repos.json"
-    registry.write_text(json.dumps({"atc": dict(mod.REPOS["atc"], home=str(home))}))
+    registry.write_text(json.dumps({"webapp": dict(mod.REPOS["webapp"], home=str(home))}))
     monkeypatch.setattr(mod, "REGISTRY_PATH", str(registry))
     monkeypatch.setattr(mod, "REPOS", mod.load_registry())
     monkeypatch.setattr(mod, "STATUS_CACHE", str(tmp_path / "cache"))

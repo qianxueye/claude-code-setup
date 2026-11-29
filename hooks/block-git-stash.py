@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""PreToolUse guard: refuse any Bash command that runs `git stash` (Owner 2026-10-13)."""
+"""PreToolUse guard: refuse any Bash command that runs `git stash` (User 2026-10-13)."""
 import json
 import re
 import shlex
@@ -160,8 +160,8 @@ def main() -> None:
         return
     cmd = (data.get("tool_input") or {}).get("command") or ""
     if runs_stash(cmd):
-        print("已拒绝：业主 2026-10-13 规定不运行任何 `git stash` 命令（包括 `git stash list`）。"
-              "需要保存改动时请提交到分支；需要查看 stash 时请告诉主会话，由业主执行。", file=sys.stderr)
+        print("已拒绝：用户 2026-10-13 规定不运行任何 `git stash` 命令（包括 `git stash list`）。"
+              "需要保存改动时请提交到分支；需要查看 stash 时请告诉主会话，由用户执行。", file=sys.stderr)
         sys.exit(2)
 
 

@@ -1,5 +1,5 @@
 {
   "name": "my-mods",
-  "owner": { "name": "OWNER" },
+  "owner": { "name": "your-account" },
   "plugins": [{ "name": "digital-loop", "source": "./" }]
 }

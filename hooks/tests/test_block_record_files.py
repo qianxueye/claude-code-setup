@@ -7,7 +7,7 @@ import sys
 
 HOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "block-record-files.py")
 SP = "/private/tmp/claude-501/x/scratchpad"
-REPO = "/Volumes/WORK/GitHub/my-project"
+REPO = "/Volumes/WORK/GitHub/project-a"
 HOME = os.path.expanduser("~")
 
 

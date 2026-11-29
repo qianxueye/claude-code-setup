@@ -33,7 +33,7 @@ def test_atc_report_golden_unchanged(cl, tmp_path, monkeypatch, capsys):
     task = home / "fixture"
     task.mkdir(parents=True)
     registry = tmp_path / "repos.json"
-    registry.write_text(json.dumps({"atc": dict(cl.REPOS["atc"], home=str(home))}))
+    registry.write_text(json.dumps({"webapp": dict(cl.REPOS["webapp"], home=str(home))}))
     monkeypatch.setattr(cl, "REGISTRY_PATH", str(registry), raising=False)
     if hasattr(cl, "load_registry"):
         monkeypatch.setattr(cl, "REPOS", cl.load_registry())
@@ -44,9 +44,9 @@ def test_atc_report_golden_unchanged(cl, tmp_path, monkeypatch, capsys):
     (task / "events.jsonl").write_text('{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":3}}\n')
     (task / "stderr.log").write_text("Reading additional input from stdin...\n")
     (task / "last-message.md").write_text("Files changed:\n- `a.py`\nChecks:\n2 passed\nProposed commit:\n```\nfix: fixture\n```\nCould not do:\n- Physical tests were not run.\n")
-    cl.cmd_report(argparse.Namespace(repo="atc", task="fixture", wt=None, branch=None, repo_path=None))
+    cl.cmd_report(argparse.Namespace(repo="webapp", task="fixture", wt=None, branch=None, repo_path=None))
     assert capsys.readouterr().out.replace(str(task), "<TASK>") == (
-        "task fixture (atc) <TASK>\n"
+        "task fixture (webapp) <TASK>\n"
         "run: m1 high base abc branch b started 2026-11-02T06:00:00Z\n"
         "exit: local codex fixture exit=0 wt=/fixture/missing dirty=0\n"
         "stderr: benign\n"
@@ -68,7 +68,7 @@ def configure(cl, tmp_path, monkeypatch):
     root = tmp_path / "triage root"
     root.mkdir()
     cfg = {"home": str(home), "launcher": "generic-impl.sh", "repo": None,
-           "wt_parent": str(tmp_path / "worktrees"), "gh": "OWNER/<repo>", "triage_root": str(root)}
+           "wt_parent": str(tmp_path / "worktrees"), "gh": "your-account/<repo>", "triage_root": str(root)}
     path = tmp_path / "registry.json"
     path.write_text(json.dumps({"demo": cfg}))
     monkeypatch.setattr(cl, "REGISTRY_PATH", str(path), raising=False)
@@ -82,8 +82,8 @@ def configure(cl, tmp_path, monkeypatch):
 def test_registry_loads_demo_and_preserves_fixed_values(cl):
     assert cl.load_registry()["demo"]["repo"] is None
     assert cl.load_registry()["demo"]["triage_root"] == "/Volumes/WORK/GitHub"
-    assert cl.load_registry()["atc"]["artifacts"] == [".venv", "webadmin/node_modules"]
-    assert cl.load_registry()["p25"]["repo"] == "$HOME/Documents/Codex/2026-10-27/work/work/other-project"
+    assert cl.load_registry()["webapp"]["artifacts"] == [".venv", "webui/node_modules"]
+    assert cl.load_registry()["mobile"]["repo"] == "$HOME/Documents/Codex/2026-10-27/work/work/project-b"
 
 
 @pytest.mark.parametrize("body", [None, "{", "[]", "{}", '{"x":{}}', '{"x":{"home":3}}'])
@@ -157,7 +157,7 @@ def test_new_stores_repo_path_and_triage_kind(cl, tmp_path, monkeypatch):
 def test_fixed_repo_rejects_repo_path_before_records(cl, monkeypatch, capsys):
     monkeypatch.setattr(cl, "records_store", lambda: pytest.fail("must reject before opening store"))
     with pytest.raises(SystemExit) as exc:
-        cl.cmd_new(args(repo="atc", repo_path="/fixture", kind="fix"))
+        cl.cmd_new(args(repo="webapp", repo_path="/fixture", kind="fix"))
     assert exc.value.code == 2
     assert "--repo-path" in capsys.readouterr().err
 
@@ -368,7 +368,7 @@ def test_generic_worktree_checks_reject_other_repository_common_dir(cl, tmp_path
     assert "another repository" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("name", ["atc", "p25"])
+@pytest.mark.parametrize("name", ["webapp", "mobile"])
 def test_fixed_launcher_setup_discovery_stays_compatible(cl, tmp_path, monkeypatch, name):
     cfg = dict(cl.REPOS[name], home=str(tmp_path / name), wt_parent=str(tmp_path / "worktrees"))
     Path(cfg["home"]).mkdir()
@@ -426,5 +426,5 @@ def test_run_refuses_launcher_without_stall_watch(cl, tmp_path, monkeypatch, cap
                         effort="medium", web=False, android=False, dry_run=False, force=False, stall_sec=30))
     err = capsys.readouterr().err
     assert exc.value.code == 2
-    assert str(launcher) in err and "codex-stall-watch.py" in err and "rul-ruling-2026-11-03-codex-stall-watch-everywhere" in err
+    assert str(launcher) in err and "codex-stall-watch.py" in err and "" in err
     assert not (home / "fixture" / "run-meta.json").exists()

@@ -441,9 +441,9 @@ def test_running_run_missing_from_a_fresh_cache_is_not_marked_fresh(env):
 
 
 @pytest.fixture()
-def atc(env):
-    env.cl.REPOS["atc"] = {"home": str(env.home), "launcher": "local-impl.sh", "repo": str(env.repo),
-                           "wt_parent": str(env.tmp / "wts"), "gh": "q/atc", "mode": "web", "artifacts": [".venv"], "pg": True}
+def webapp(env):
+    env.cl.REPOS["webapp"] = {"home": str(env.home), "launcher": "local-impl.sh", "repo": str(env.repo),
+                           "wt_parent": str(env.tmp / "wts"), "gh": "q/webapp", "mode": "web", "artifacts": [".venv"], "pg": True}
     real = os.path.realpath(env.home)
     (env.home / "t1-inputs").mkdir()
     (env.home / "t1-inputs" / "records.json").write_text("{}")
@@ -453,32 +453,32 @@ def atc(env):
 
 
 def atc_args(env, **kw):
-    return run_args(env, repo="atc", repo_path=None, **kw)
+    return run_args(env, repo="webapp", repo_path=None, **kw)
 
 
-def test_atc_run_ships_inputs_rewrites_paths_and_sets_origin_main(atc):
-    atc.cl.cmd_run(atc_args(atc))
-    log = ssh_log(atc)
+def test_atc_run_ships_inputs_rewrites_paths_and_sets_origin_main(webapp):
+    webapp.cl.cmd_run(atc_args(webapp))
+    log = ssh_log(webapp)
     files, _ = shipped(next(e for e in log if "tar -xf -" in e["cmd"]))
     assert files["inputs/records.json"] == b"{}"
     task = files["task.md"].decode()
     assert task == "Read /Users/node/work/runs/t1/inputs/records.json and /Users/node/work/runs/t1/inputs/records.json."
-    assert (atc.home / "task-t1.md").read_text() == atc.body
+    assert (webapp.home / "task-t1.md").read_text() == webapp.body
     setup = next(e for e in log if e["stdin"].startswith(b"set -eu"))["stdin"].decode()
-    assert "git -C src/demo-demo update-ref refs/remotes/origin/main %s" % atc.base in setup
+    assert "git -C src/demo-demo update-ref refs/remotes/origin/main %s" % webapp.base in setup
     prompt = files["prompt.txt"].decode()
     assert "python -m pytest -q -o addopts=" in prompt and "origin/main" in prompt and "/Users/node/work/runs/t1/inputs" in prompt
     assert "swift" not in prompt
 
 
-def test_atc_run_sh_syncs_environment_before_codex_and_demo_does_not(atc):
-    atc.cl.cmd_run(atc_args(atc))
-    run = shipped(next(e for e in ssh_log(atc) if "tar -xf -" in e["cmd"]))[0]["run.sh"].decode()
+def test_atc_run_sh_syncs_environment_before_codex_and_demo_does_not(webapp):
+    webapp.cl.cmd_run(atc_args(webapp))
+    run = shipped(next(e for e in ssh_log(webapp) if "tar -xf -" in e["cmd"]))[0]["run.sh"].decode()
     assert run.index("uv sync --frozen --extra dev --extra structure --extra charts") < run.index("codex exec")
-    assert "TRADING_TEST_PG_REQUIRED=1" in run and 'UV_CACHE_DIR="$NC/cache/uv"' in run and "/src/demo-demo/.venv/bin" in run
-    assert "/Users/node/node-check/cache" in run and 'TRADING_TEST_PG_DSN="postgresql+asyncpg://codex@127.0.0.1:$port/trading_test"' in run
+    assert "TEST_PG_REQUIRED=1" in run and 'UV_CACHE_DIR="$NC/cache/uv"' in run and "/src/demo-demo/.venv/bin" in run
+    assert "/Users/node/node-check/cache" in run and 'TEST_PG_DSN="postgresql+asyncpg://codex@127.0.0.1:$port/app_test"' in run
     assert run.index('pg_ctl -D "$D/pg" -w') < run.index("codex exec") < run.rindex("-m fast stop")
-    other = atc.cl.run_script(atc.cl.load_hosts()["n1"], run_args(atc), "/Users/node", "/Users/node/work/runs/t1", "demo-demo")
+    other = webapp.cl.run_script(webapp.cl.load_hosts()["n1"], run_args(webapp), "/Users/node", "/Users/node/work/runs/t1", "demo-demo")
     assert "uv sync" not in other and "node-check" not in other and "inputs" not in other
 
 
@@ -492,8 +492,8 @@ def test_demo_run_ships_no_inputs_and_no_origin_ref(env):
     assert "origin/main" not in next(e for e in log if e["stdin"].startswith(b"set -eu"))["stdin"].decode()
 
 
-def test_atc_sync_failure_ends_run_with_clear_status_and_no_codex(atc):
-    root = atc.tmp / "node"
+def test_atc_sync_failure_ends_run_with_clear_status_and_no_codex(webapp):
+    root = webapp.tmp / "node"
     rdir = root / "runs" / "t1"
     src = rdir / "src" / "demo-demo"
     src.mkdir(parents=True)
@@ -504,8 +504,8 @@ def test_atc_sync_failure_ends_run_with_clear_status_and_no_codex(atc):
     marker = root / "codex-started"
     watch = root / "watch.py"
     watch.write_text("open(%r, 'w').close()\n" % str(marker))
-    h = dict(atc.cl.load_hosts()["n1"], stall_watch=str(watch), codex="/bin/true", path_prefix=[], env={})
-    script = atc.cl.run_script(h, run_args(atc, repo="atc"), str(root), str(rdir), "demo-demo")
+    h = dict(webapp.cl.load_hosts()["n1"], stall_watch=str(watch), codex="/bin/true", path_prefix=[], env={})
+    script = webapp.cl.run_script(h, run_args(webapp, repo="webapp"), str(root), str(rdir), "demo-demo")
     (rdir / "run.sh").write_text(script)
     (rdir / "prompt.txt").write_text("p")
     subprocess.run(["git", "init", "-q", str(src)], check=True)
@@ -516,4 +516,4 @@ def test_atc_sync_failure_ends_run_with_clear_status_and_no_codex(atc):
     assert "boom" in (rdir / "sync.log").read_text()
     status = (rdir / "exit-status").read_text()
     assert status.startswith("local codex t1 exit=70 wt=%s dirty=0 end=" % src)
-    assert atc.cl.exit_code_of(status) == 70 and (rdir / "events.jsonl").exists()
+    assert webapp.cl.exit_code_of(status) == 70 and (rdir / "events.jsonl").exists()
