@@ -1,0 +1,86 @@
+{
+  "theme": "dark-daltonized",
+  "statusLine": {
+    "type": "command",
+    "command": "/Library/Developer/CommandLineTools/usr/bin/python3 ~/.claude/statusline.py",
+    "padding": 1,
+    "refreshInterval": 10
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 $HOME/.claude/hooks/chinese-reply-guard.py",
+            "timeout": 30,
+            "statusMessage": "检查回复语言"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 $HOME/.claude/hooks/block-record-files.py",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 $HOME/.claude/hooks/block-git-stash.py",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 $HOME/.claude/hooks/block-gh-body-path.py",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 $HOME/.claude/hooks/require-remote-review.py",
+            "timeout": 90
+          },
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 $HOME/.claude/hooks/require-pre-tag-record.py",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 $HOME/.claude/hooks/subagent-records-context.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "outputStyle": "Proactive",
+  "tui": "fullscreen",
+  "extraKnownMarketplaces": {
+    "my-local": {
+      "source": {
+        "source": "directory",
+        "path": "~/.claude/local-plugins"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "codex-runs@my-local": true,
+    "glass-panel@my-local": true,
+    "digital-loop@my-local": true
+  }
+}

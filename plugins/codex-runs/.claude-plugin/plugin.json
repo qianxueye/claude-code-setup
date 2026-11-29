@@ -1,0 +1,7 @@
+{
+  "name": "codex-runs",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Pane and status line for local Codex runs and recent Codex threads",
+  "types": "./types/index.d.ts"
+}
