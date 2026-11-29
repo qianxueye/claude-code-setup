@@ -8,8 +8,8 @@ import sys
 
 HOME = os.path.expanduser("~")
 ROOTS = sorted({
-    "$HOME/briefs",
-    os.path.realpath("$HOME/briefs"),
+    os.path.join(HOME, "briefs"),
+    os.path.realpath(os.path.join(HOME, "briefs")),
     "/private/tmp",
     "/tmp",
     os.path.realpath("/tmp"),

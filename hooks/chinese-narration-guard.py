@@ -10,8 +10,8 @@ import time
 
 MIN_LATIN = 80
 TAIL_BYTES = 4 * 1024 * 1024
-LOG = "$HOME/.claude/hooks/chinese-narration-guard.log"
-STATE = "$HOME/.claude/hooks/chinese-narration-guard.state"
+LOG = os.path.expanduser("~/.claude/hooks/chinese-narration-guard.log")
+STATE = os.path.expanduser("~/.claude/hooks/chinese-narration-guard.state")
 
 
 def prose(text):

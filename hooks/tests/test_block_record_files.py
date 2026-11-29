@@ -32,7 +32,7 @@ DENY = [
     ("tee $S md", bash('echo hi | tee "$S/r.md"')),
     ("python open w", bash("python3 -c \"open('/tmp/r.txt','w').write('x')\"")),
     ("append ~/briefs txt", bash("echo hi >> ~/briefs/x.txt")),
-    ("Write briefs md", tool("Write", "$HOME/briefs/foo/bar.md")),
+    ("Write briefs md", tool("Write", HOME + "/briefs/foo/bar.md")),
     ("cp into tmp", bash("cp a.log /tmp/copy.rst")),
     ("mv into dir", bash("mv notes.md /tmp/")),
     ("relative with cwd in tmp", bash("echo x > plan.md")),

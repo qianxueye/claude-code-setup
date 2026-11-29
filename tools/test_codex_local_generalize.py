@@ -83,7 +83,7 @@ def test_registry_loads_demo_and_preserves_fixed_values(cl):
     assert cl.load_registry()["demo"]["repo"] is None
     assert cl.load_registry()["demo"]["triage_root"] == "/Volumes/WORK/GitHub"
     assert cl.load_registry()["webapp"]["artifacts"] == [".venv", "webui/node_modules"]
-    assert cl.load_registry()["mobile"]["repo"] == "$HOME/Documents/Codex/2026-10-27/work/work/project-b"
+    assert cl.load_registry()["mobile"]["repo"] == os.path.expanduser("~/Documents/Codex/2026-10-27/work/work/project-b")
 
 
 @pytest.mark.parametrize("body", [None, "{", "[]", "{}", '{"x":{}}', '{"x":{"home":3}}'])

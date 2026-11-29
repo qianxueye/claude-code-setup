@@ -592,9 +592,9 @@ def cmd_run(a: argparse.Namespace) -> None:
         die("%s differs from record %s (edited by hand?); next: records.py task-update %s --body-file %s to keep the "
             "edit, or delete the file to restore the stored text" % (tfile, rid, rid, shlex.quote(tfile)))
     warns = []
-    if "$HOME/briefs" in text:
-        warns.append("task file names $HOME/briefs (a symlink); Codex can write only under %s"
-                     % os.path.realpath("$HOME/briefs"))
+    if os.path.expanduser("~/briefs") in text:
+        warns.append("task file names ~/briefs (a symlink); Codex can write only under %s"
+                     % os.path.realpath(os.path.expanduser("~/briefs")))
     models = load_models()
     if a.model not in models:
         die("model %s not in %s; next: use one of %s" % (a.model, MODELS_CACHE, ", ".join(m for m in models if m)))

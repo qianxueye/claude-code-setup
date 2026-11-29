@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Stop hook: block a main-session reply whose user-visible prose is mostly English."""
 import json
+import os
 import re
 import sys
 
 MIN_LATIN = 80
-LOG = "$HOME/.claude/hooks/chinese-reply-guard.log"
+LOG = os.path.expanduser("~/.claude/hooks/chinese-reply-guard.log")
 
 
 TAIL_BYTES = 4 * 1024 * 1024
