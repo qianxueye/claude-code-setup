@@ -19,6 +19,11 @@
 - `chinese-reply-guard.py`、`chinese-narration-guard.py`：检查回复是否为中文、有没有多余的过程旁白。
 - `require-remote-review.py`、`require-pre-tag-record.py`：合并和打 tag 之前检查远程审查与记录。
 - `subagent-records-context.py`、`project-map-write-guard.sh`：给子 agent 补规则、保护项目地图目录。
+- `dispatch-stop-guard.py`：派工 Stop 守卫，由 `chinese-reply-guard.py` 的同一个 Stop 入口调用。会话近期派过活，而监控报告显示有空闲 worker、队列里有待办、已有 `IDLE_MIN` 分钟没派新活时（监控报告过期同样算），拒绝结束这一轮（每次停止只拒绝一次）。
+  - 会话由 `note_dispatch()` 登记：在派工前的 hook 或启动器里调用（`codex-local.py run` 已调用）。
+  - 在 `DISPATCH_GUARD_STATE_DIR` 下建 `HOLD-DISPATCH` 文件即可停止拦截；周用量到 99% 也会放行。
+  - `--heartbeat` 给定时任务用：输出 `OK`，或 `WAKE` 加要唤醒的会话。
+  - 路径可用 `DISPATCH_GUARD_STATE_DIR`、`DISPATCH_GUARD_REPORT`、`DISPATCH_GUARD_RATE_FILE`、`DISPATCH_GUARD_LOG` 覆盖。
 - `tests/`：hook 的测试，单独能跑。
 
 ### 派工给 Codex `tools/` 和 `skills/`

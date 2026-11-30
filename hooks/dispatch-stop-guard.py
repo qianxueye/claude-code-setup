@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Keep a dispatching session from going idle while worker slots are free and queue items wait.
+
+Used three ways: imported by the Stop hook (stop_reason), called by a launcher or pre-dispatch hook on each
+dispatch (note_dispatch), and run with --heartbeat by a scheduled task.
+Paths: DISPATCH_GUARD_STATE_DIR, DISPATCH_GUARD_REPORT, DISPATCH_GUARD_RATE_FILE, DISPATCH_GUARD_LOG.
+"""
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+STATE_DIR = os.environ.get("DISPATCH_GUARD_STATE_DIR") or HOME + "/.claude/dispatch-guard"
+STATE = STATE_DIR + "/dispatch-state.json"
+HOLD = STATE_DIR + "/HOLD-DISPATCH"
+REPORT = os.environ.get("DISPATCH_GUARD_REPORT") or HOME + "/.claude/dispatch-guard/watch.report.json"
+RATE = os.environ.get("DISPATCH_GUARD_RATE_FILE") or HOME + "/.claude/rate-limits.json"
+LOG = os.environ.get("DISPATCH_GUARD_LOG") or HOME + "/.claude/hooks/dispatch-stop-guard.log"
+IDLE_MIN = 15  # plain configuration: minutes without any dispatch before a stop is refused
+HEARTBEAT_IDLE_MIN = 20  # plain configuration: minutes without any dispatch before the heartbeat wakes a session
+REGISTERED_H = 48  # plain configuration: a session counts as a dispatcher this long after its last dispatch
+REPORT_STALE_MIN = 40  # the watch runs every 15 min; an older report is not judged
+WEEK_STOP_PCT = 99  # wind down only at 99% of the weekly limit
+
+def _load(path, default):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+def _save(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w") as fh:
+        json.dump(obj, fh)
+    os.replace(tmp, path)
+
+
+def _log(line):
+    try:
+        with open(LOG, "a") as fh:
+            fh.write(time.strftime("%Y-%m-%dT%H:%M:%S ") + line + "\n")
+    except OSError:
+        pass
+
+
+def note_dispatch(session_id="", via="", now=None):
+    """Record a dispatch: refreshes the global last-dispatch time and registers the session as a dispatcher."""
+    now = now or time.time()
+    st = _load(STATE, {})
+    if not isinstance(st, dict):
+        st = {}
+    sessions = st.get("sessions") if isinstance(st.get("sessions"), dict) else {}
+    if session_id:
+        sessions[session_id] = now
+    st.update(sessions={k: v for k, v in sessions.items() if now - v < REGISTERED_H * 3600}, last=now, via=via)
+    try:
+        _save(STATE, st)
+    except OSError:
+        pass
+
+
+def owed(now, idle_min):
+    """(free slots, ready count, idle minutes) when dispatch is owed, else None."""
+    if os.path.exists(HOLD):
+        return None
+    pct = (((_load(RATE, {}) or {}).get("rate_limits") or {}).get("seven_day") or {}).get("used_percentage")
+    if isinstance(pct, (int, float)) and pct >= WEEK_STOP_PCT:
+        return None
+    last = (_load(STATE, {}) or {}).get("last") or 0
+    if now - last < idle_min * 60:
+        return None
+    idle = int((now - last) / 60) if last else None
+    rep = _load(REPORT, None)
+    try:
+        at = datetime.datetime.strptime(rep["at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()
+    except (KeyError, ValueError, TypeError):
+        at = 0
+    if now - at > REPORT_STALE_MIN * 60:
+        return {}, 0, idle, int((now - at) / 60) if at else None  # a dead watch must not silence the guard
+    free = {k: v for k, v in (rep.get("free") or {}).items() if isinstance(v, int) and v > 0}
+    nxt = rep.get("next") or 0
+    if not free or not nxt:
+        return None
+    return free, nxt, idle, None
+
+
+def stop_reason(payload, now=None):
+    """Reason to refuse this stop, or None; refuses at most once per stop so a turn can always end."""
+    now = now or time.time()
+    if payload.get("stop_hook_active"):
+        return None
+    sid = payload.get("session_id") or ""
+    seen = ((_load(STATE, {}) or {}).get("sessions") or {}).get(sid)
+    if not seen or now - seen > REGISTERED_H * 3600:
+        return None
+    o = owed(now, IDLE_MIN)
+    if not o:
+        return None
+    free, nxt, idle, stale = o
+    if not free:
+        _log("block session=%s watch-stale=%s idle=%s" % (sid, stale, idle))
+        return ("Dispatch check: the watch report is %s min old and nothing was dispatched for %s min. "
+                "Regenerate the report, find out why the watch stopped, "
+                "then fill any free worker slots from the ready queue items before ending this turn."
+                % (stale if stale is not None else "?", idle if idle is not None else "?"))
+    slots = ", ".join("%s %d" % kv for kv in sorted(free.items()))
+    _log("block session=%s free=%s next=%d idle=%s" % (sid, slots, nxt, idle))
+    return ("Dispatch owed: %d free worker slots (%s), %d queue items ready, no dispatch for %s min. "
+            "Before ending this turn, fill the free slots from the ready items in queue order. "
+            "Waiting branches need an owner but never hold back new dispatch; skip only items that touch the same "
+            "code as a waiting or in-flight package. Only a stop file (%s) or %d%% weekly usage lifts this."
+            % (sum(free.values()), slots, nxt, idle if idle is not None else "?", HOLD, WEEK_STOP_PCT))
+
+
+def heartbeat():
+    """Print OK, or WAKE with the facts and the dispatcher sessions to wake; for the durable scheduled task."""
+    now = time.time()
+    o = owed(now, HEARTBEAT_IDLE_MIN)
+    if not o:
+        print("OK")
+        return 0
+    free, nxt, idle, stale = o
+    targets = _load(STATE_DIR + "/dispatcher-sessions.json", {}) or {}
+    if free:
+        print("WAKE free=%s next=%d idle_min=%s" % (",".join("%s:%d" % kv for kv in sorted(free.items())), nxt, idle))
+    else:
+        print("WAKE watch report stale (%s min) and idle_min=%s: regenerate the report and fill free slots" % (stale, idle))
+    print("SESSIONS " + json.dumps(targets.get("sessions") or [], ensure_ascii=False))
+    _log("heartbeat wake free=%s next=%d idle=%s" % (free, nxt, idle))
+    return 0
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--heartbeat"]:
+        sys.exit(heartbeat())
+    if sys.argv[1:2] == ["--note"]:
+        note_dispatch(sys.argv[2] if len(sys.argv) > 2 else "", via="cli")
+        sys.exit(0)
+    reason = stop_reason(json.load(sys.stdin))
+    if reason:
+        print(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False))

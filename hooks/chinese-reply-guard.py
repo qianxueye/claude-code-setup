@@ -102,6 +102,23 @@ def main():
             "decision": "block",
             "reason": "本轮回复正文以英文为主（中文字符 %d，英文字母 %d）。按全局规则，主会话对用户可见的文字一律用中文；代码、路径、命令、标识符和原文引用保持原样。请用中文重写本轮回复。" % (cjk, latin),
         }, ensure_ascii=False))
+        return
+    reason = dispatch_reason(data)
+    if reason:
+        print(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False))
+
+
+def dispatch_reason(data):
+    """The dispatch guard shares this Stop hook entry; its failure never blocks a stop."""
+    try:
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dispatch-stop-guard.py")
+        spec = importlib.util.spec_from_file_location("dispatch_stop_guard", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.stop_reason(data)
+    except Exception:
+        return None
 
 
 if __name__ == "__main__":
