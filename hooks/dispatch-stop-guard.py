@@ -22,6 +22,7 @@ RATE = os.environ.get("DISPATCH_GUARD_RATE_FILE") or HOME + "/.claude/rate-limit
 LOG = os.environ.get("DISPATCH_GUARD_LOG") or HOME + "/.claude/hooks/dispatch-stop-guard.log"
 IDLE_MIN = 15  # plain configuration: minutes without any dispatch before a stop is refused
 HEARTBEAT_IDLE_MIN = 20  # plain configuration: minutes without any dispatch before the heartbeat wakes a session
+UNCOLLECTED_BLOCK_MIN = 15  # plain configuration: minutes a finished run may wait for collection before a stop is refused
 REGISTERED_H = 48  # plain configuration: a session counts as a dispatcher this long after its last dispatch
 REPORT_STALE_MIN = 40  # the watch runs every 15 min; an older report is not judged
 WEEK_STOP_PCT = 99  # wind down only at 99% of the weekly limit
@@ -93,6 +94,22 @@ def owed(now, idle_min):
     return free, nxt, idle, None
 
 
+def uncollected(now):
+    """Finished runs left uncollected for UNCOLLECTED_BLOCK_MIN or more, from a fresh report; never-started tasks excluded."""
+    if os.path.exists(HOLD):
+        return []
+    rep = _load(REPORT, None)
+    try:
+        at = datetime.datetime.strptime(rep["at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()
+    except (KeyError, ValueError, TypeError):
+        return []
+    if now - at > REPORT_STALE_MIN * 60:
+        return []
+    extra = int((now - at) / 60)
+    return [(u.get("task", "?"), int(u.get("min") or 0) + extra) for u in rep.get("uncollected") or []
+            if u.get("branch") != "(never started)" and int(u.get("min") or 0) + extra >= UNCOLLECTED_BLOCK_MIN]
+
+
 def stop_reason(payload, now=None):
     """Reason to refuse this stop, or None; refuses at most once per stop so a turn can always end."""
     now = now or time.time()
@@ -102,6 +119,12 @@ def stop_reason(payload, now=None):
     seen = ((_load(STATE, {}) or {}).get("sessions") or {}).get(sid)
     if not seen or now - seen > REGISTERED_H * 3600:
         return None
+    late = uncollected(now)
+    if late:
+        _log("block session=%s uncollected=%s" % (sid, ",".join(t for t, _ in late)))
+        return ("Collection owed: finished worker runs with no commit since they ended: %s. Before ending this turn, "
+                "collect them (review the diff, commit, start the land) or hand each one to its owner by name."
+                % "; ".join("%s %d min" % tm for tm in late))
     o = owed(now, IDLE_MIN)
     if not o:
         return None

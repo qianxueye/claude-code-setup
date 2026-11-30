@@ -75,3 +75,15 @@ def test_a_message_registers_the_session_but_does_not_reset_the_idle_clock(guard
     guard.note_dispatch("S1", via="message", now=now - 60, refresh=False)
     report(guard, now, {"local": 2}, 5)
     assert guard.stop_reason({"session_id": "S1"}, now=now) is not None
+
+
+def test_an_uncollected_run_blocks_even_with_full_slots_but_never_started_does_not(guard):
+    now = time.time()
+    guard.note_dispatch("S1", now=now - 60)
+    at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 60))
+    write(guard.REPORT, {"at": at, "free": {}, "next": 0, "uncollected": [
+        {"task": "r1", "branch": "fix/x", "min": 20}, {"task": "t0", "branch": "(never started)", "min": 90}]})
+    reason = guard.stop_reason({"session_id": "S1"}, now=now)
+    assert reason and "r1" in reason and "t0" not in reason
+    write(guard.REPORT, {"at": at, "free": {}, "next": 0, "uncollected": [{"task": "r2", "branch": "fix/y", "min": 3}]})
+    assert guard.stop_reason({"session_id": "S1"}, now=now) is None
