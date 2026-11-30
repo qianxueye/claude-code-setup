@@ -23,6 +23,7 @@ def cl(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "REGISTRY_PATH", str(registry))
     monkeypatch.setattr(mod, "REPOS", mod.load_registry())
     monkeypatch.setattr(mod, "STATUS_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(mod, "INFLIGHT_EVENTS", str(tmp_path / "events"))
     monkeypatch.setattr(mod, "HOSTS_PATH", str(tmp_path / "no-hosts.json"))
     monkeypatch.setattr(mod, "SESSIONS_DIR", str(tmp_path / "sessions"))
     mod.ps_out = ""

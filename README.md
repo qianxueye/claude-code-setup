@@ -28,6 +28,7 @@
 
 ### 派工给 Codex `tools/` 和 `skills/`
 - `codex-local.py`：把任务派给本机或 SSH 节点上的 Codex，之后收报告、提交改动。
+  - 每次派工在开始和结束时各写一条运行上报到 `INFLIGHT_EVENTS_DIR`（默认 `~/.cache/inflight/events`），供 inflight 看板的采集器读取；写入失败不影响派工。
 - `codex-stall-watch.py`：Codex 卡住时发现并处理。
 - `codex-sandbox-deny.py`、`codex-sandbox-deny.txt`：Codex 沙箱不许读的路径清单。
 - `skills/codex-local`：告诉 Claude 什么时候、怎么用上面这个工具。

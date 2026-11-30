@@ -19,6 +19,7 @@ def cl(tmp_path, monkeypatch):
     spec.loader.exec_module(mod)
     mod.real_active_runs = mod.active_runs
     monkeypatch.setattr(mod, "HOSTS_PATH", str(tmp_path / "no-hosts.json"))
+    monkeypatch.setattr(mod, "INFLIGHT_EVENTS", str(tmp_path / "events"))
     monkeypatch.setattr(mod, "active_runs", lambda: [])
     return mod
 

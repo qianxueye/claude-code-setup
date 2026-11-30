@@ -102,6 +102,7 @@ def env(tmp_path, monkeypatch):
         "work_root": "~/work/runs", "writable_roots": ["~/Library/Developer"], "max_runs": 2}}))
     monkeypatch.setattr(cl, "HOSTS_PATH", str(hosts))
     monkeypatch.setattr(cl, "STATUS_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(cl, "INFLIGHT_EVENTS", str(tmp_path / "events"))
     monkeypatch.setattr(cl, "SESSIONS_DIR", str(tmp_path / "sessions"))
     monkeypatch.setattr(cl, "SLOT_LOCK", str(tmp_path / "slots.lock"))
     monkeypatch.setattr(cl, "active_runs", lambda: [])
@@ -225,6 +226,10 @@ def test_run_wait_prints_exit_line_with_local_worktree(env, capsys):
     out = capsys.readouterr().out
     assert "local codex t1 exit=3 wt=%s dirty=2 end=1500" % env.wt in out and "next: codex-local.py report t1 --repo demo" in out
     assert "local codex t1 exit=3 wt=%s dirty=2" % env.wt in (env.home / "t1" / "launch.log").read_text()
+    events = [json.loads(p.read_text()) for p in sorted((env.tmp / "events").glob("*.json"))]
+    assert [(e["kind"], e["run"]["state"], e["run"]["host"], e["run"]["task"]) for e in events] == [
+        ("start", "running", "n1", "t1"), ("end", "failed", "n1", "t1")]
+    assert not list((env.tmp / "events").glob(".*.tmp"))
 
 
 def make_patch(env):

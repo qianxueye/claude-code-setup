@@ -683,6 +683,7 @@ def cmd_run(a: argparse.Namespace) -> None:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, **env_add))
         except OSError as e:
             die("cannot start %s (%s); next: check that the launcher exists and is executable" % (cmd[0], e))
+        report_run("start", meta, state="running", pid=proc.pid)
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda s, _f: proc.send_signal(s))
     saw_exit = False
@@ -700,6 +701,7 @@ def cmd_run(a: argparse.Namespace) -> None:
             msg = "local codex %s launcher-failed rc=%d before the exit line\n" % (a.task, rc)
             lf.write(msg)
             sys.stdout.write(msg)
+    report_run("end", meta, state="done" if rc == 0 else "failed", pid=proc.pid)
     print("next: codex-local.py report %s --repo %s" % (a.task, a.repo))
     sys.exit(rc)
 
@@ -2462,6 +2464,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
             die("starting the run on %s failed (%s); next: fix the cause and rerun" % (a.host, ssh_err(r) if r.returncode else ssh_text(r)))
         meta["pid"] = int(pid.group(1))
         save_meta(tdir, meta)
+        report_run("start", meta, state="running")
     log = os.path.join(tdir, "launch.log")
     print("start %s: %s %s on %s, host %s pid %s, remote dir %s, log %s" % (a.task, a.model, a.effort, a.branch, a.host, pid.group(1), rdir, log))
     sys.stdout.flush()
@@ -2491,6 +2494,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
                 line = "local codex %s exit=1 wt=%s dirty=? (the node process ended without an exit-status file)" % (a.task, wt)
                 break
     line = re.sub(r" wt=\S+", lambda _m: " wt=" + wt, line, count=1)
+    report_run("end", meta, state=ended_state(line))
     with open(log, "a", encoding="utf-8") as lf:
         lf.write(line + "\n")
     print(line)
@@ -2608,6 +2612,32 @@ def save_meta(tdir: str, meta: Dict[str, Any]) -> None:
     os.replace(tmp, os.path.join(tdir, "run-meta.json"))
 
 
+INFLIGHT_EVENTS = os.environ.get("INFLIGHT_EVENTS_DIR") or os.path.expanduser("~/.cache/inflight/events")
+
+
+def report_run(kind: str, meta: Dict[str, Any], **fields: Any) -> None:
+    """Hand a run's start or end to the inflight board's uploader; never fails or delays the dispatch."""
+    try:
+        at = datetime.datetime.now(datetime.timezone.utc)
+        run = {k: meta.get(k) for k in ("repo", "task", "branch", "wt", "model", "effort", "base", "host", "remote_dir", "pid", "started")}
+        if kind == "end" and "elapsed_s" not in fields:
+            with contextlib.suppress(ValueError):
+                fields["elapsed_s"] = int(at.timestamp()) - calendar.timegm(time.strptime(meta.get("started") or "", "%Y-%m-%dT%H:%M:%SZ"))
+        run.update(fields, updated=at.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        os.makedirs(INFLIGHT_EVENTS, mode=0o700, exist_ok=True)
+        name = "%s-%s-%s-%d" % (at.strftime("%Y%m%dT%H%M%S%f"), kind, meta.get("task") or "run", os.getpid())
+        tmp = os.path.join(INFLIGHT_EVENTS, "." + name + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"kind": kind, "at": at.isoformat(timespec="milliseconds"), "run": run}, f, ensure_ascii=False)
+        os.replace(tmp, os.path.join(INFLIGHT_EVENTS, name + ".json"))
+    except Exception:
+        pass
+
+
+def ended_state(line: str) -> str:
+    return "done" if exit_code_of(line) == 0 else "failed"
+
+
 # ---- host status cache
 
 def host_cache_path() -> str:
@@ -2691,6 +2721,11 @@ def refresh_hosts() -> None:
             work = remote_path(h["work_root"], info["home"] or "")
             ent.update(ok=True, error="", checked_at=now, other=foreign_codex(info["ps"], work))
             for d, st in info["runs"].items():
+                # A run dispatched without --wait has no process left to report its end; the first poll that sees it does.
+                if st["exit"] and not (ent["runs"].get(d) or {}).get("exit"):
+                    for m in mine:
+                        if m["remote_dir"] == d:
+                            report_run("end", m, state=ended_state(st["exit"]))
                 ent["runs"][d] = {"alive": st["alive"], "pid": st["pid"], "exit": st["exit"], "size": st["size"],
                                   "changed": st["changed"], "missing": st["missing"], "seen_at": now}
                 if st["size"]:
