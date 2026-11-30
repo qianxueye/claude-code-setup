@@ -50,8 +50,8 @@ def _log(line):
         pass
 
 
-def note_dispatch(session_id="", via="", now=None):
-    """Record a dispatch: refreshes the global last-dispatch time and registers the session as a dispatcher."""
+def note_dispatch(session_id="", via="", now=None, refresh=True):
+    """Register the session as a dispatcher; only a real slot fill (refresh) moves the last-dispatch time."""
     now = now or time.time()
     st = _load(STATE, {})
     if not isinstance(st, dict):
@@ -59,7 +59,9 @@ def note_dispatch(session_id="", via="", now=None):
     sessions = st.get("sessions") if isinstance(st.get("sessions"), dict) else {}
     if session_id:
         sessions[session_id] = now
-    st.update(sessions={k: v for k, v in sessions.items() if now - v < REGISTERED_H * 3600}, last=now, via=via)
+    st["sessions"] = {k: v for k, v in sessions.items() if now - v < REGISTERED_H * 3600}
+    if refresh:
+        st.update(last=now, via=via)
     try:
         _save(STATE, st)
     except OSError:

@@ -67,3 +67,11 @@ def test_heartbeat_wakes_after_long_idle(guard, capsys):
     guard.heartbeat()
     out = capsys.readouterr().out
     assert out.startswith("WAKE free=local:2 next=4") and "local_x" in out
+
+
+def test_a_message_registers_the_session_but_does_not_reset_the_idle_clock(guard):
+    now = time.time()
+    guard.note_dispatch("", via="launcher run", now=now - 30 * 60)
+    guard.note_dispatch("S1", via="message", now=now - 60, refresh=False)
+    report(guard, now, {"local": 2}, 5)
+    assert guard.stop_reason({"session_id": "S1"}, now=now) is not None
