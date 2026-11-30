@@ -404,6 +404,7 @@ You may also change any test file, and a source file the fix strictly needs (the
 
 ## Checks
 - `<<FILL: red proof on the unchanged code, then the added or changed tests by node id; for a held or draft PR also select_related_tests.py --base origin/main --head HEAD --run once at the end; never whole directories>>`
+- Hash pins (sha256 fingerprints, prompt byte hashes, identity pins, generated manifests): do not compute, recompute or edit them, and do not rerun pin tests to read new values. Leave those tests red and list them in the final message under `pins to re-record`; the land step re-records each pin once, after the last code change and the last main merge.
 
 ## Output
 Extra files, if any, go under `{outdir}/`.

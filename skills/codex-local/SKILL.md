@@ -44,6 +44,13 @@ Work that needs a toolchain this Mac lacks (demo Swift, xcodebuild for a simulat
 - Records store (rulings, acceptance, copy): the project-a preamble already sends Codex to `records.py`; cite record ids in the task.
 - PR, review, copy and commit rules: CLAUDE.md.
 
+## Keeping dispatched work moving
+- Before ending a turn, collect every finished run and node test, or arm a Monitor that wakes you when it finishes; a finished run left uncollected is backlog.
+- Local work unpushed for over an hour gets an owner and a next step before any new dispatch.
+- A branch that merged main or re-recorded pins twice without landing does not merge main again: land it next, or fold it into the tree it conflicts with.
+- Hash pins are re-recorded once at the land step; Codex never recomputes them (the fix template says so).
+- A session that dispatches arms a recurring board check (CronCreate, every 20 minutes): drain backlog first, then fill free slots from the queue, until the queue is empty.
+
 ## Traps
 - `exit=0` can mean blocked (symlinked writable root); `report` prints BLOCKED from `stderr.log`.
 - webapp PostgreSQL port = 55400 + cksum(task) % 400. `run` refuses a port it cannot bind; `report` prints the `pg.log` FATAL when the launcher failed. Rename the task and pass `--wt` to reuse the worktree.
