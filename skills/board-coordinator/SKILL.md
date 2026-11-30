@@ -39,6 +39,7 @@ While the board has ready items, every free worker slot is filled. Backlog (fini
 - **"Waiting on X" is not idleness.** A dispatcher that ends its turn "waiting for lands" while slots are free is stalled. The dispatch Stop guard (`hooks/dispatch-stop-guard.py` in this repo) refuses an idle stop in a registered dispatcher session. A 20-minute heartbeat task wakes the dispatcher sessions when nobody has dispatched for 20 minutes.
 - **A message is not a dispatch.** The guard's idle clock moves only when a real worker slot fills (the launcher's run). Coordination calls register the session but do not reset the clock. Otherwise frequent coordination messages keep the guard and the heartbeat silent forever.
 - **Finished means collected.** A run that ended but has no commit is work waiting until forgotten; the Stop guard also refuses a dispatcher's stop while any finished run has waited 15 min uncollected, and a dispatcher's monitor must fire on every run end, not only on lands.
+- **Priority orders, never caps.** Clear items go out highest priority first until every slot is full; holding clear items back "for priority" leaves slots idle. Report run counts only from the launcher's status (running or setup), never from a list of what was dispatched.
 - **Pipeline, never barrier.** Each PR's fix round goes out the moment that PR's review findings are classified; waiting for the full list across PRs leaves slots idle behind the slowest classification.
 - **Queue marks must match reality:**
   - an item that waits on a PR is `[wait #N]`, not `[next]`;
