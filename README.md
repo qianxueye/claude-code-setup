@@ -31,6 +31,7 @@
 - `codex-stall-watch.py`：Codex 卡住时发现并处理。
 - `codex-sandbox-deny.py`、`codex-sandbox-deny.txt`：Codex 沙箱不许读的路径清单。
 - `skills/codex-local`：告诉 Claude 什么时候、怎么用上面这个工具。
+- `skills/board-coordinator`：协调者循环：每轮填满空闲 worker、并行清理积压，直到看板清空。
 
 ### 配置 `config/`
 - `statusline.py`、`statusline-command.sh`：状态栏。

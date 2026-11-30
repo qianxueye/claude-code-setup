@@ -1,0 +1,70 @@
+---
+name: board-coordinator
+description: Coordinator loop for keeping parallel dispatch moving until the work board is empty. Fill free worker slots every tick, drain finished and waiting work in parallel, land looping branches once, and never let a task wait until forgotten. Use for the board tick, when slots are idle, when someone says "waiting", or when asked why nothing is merging.
+---
+
+# Board coordinator
+
+The coordinator decides and routes. It does not implement in bulk. Every status it reports comes from a command run in the same turn.
+
+## The invariant
+
+While the board has ready items, every free worker slot is filled. Backlog (finished runs, unpushed branches, looping branches) gets an owner acting **in parallel** with new dispatch. Backlog never holds new dispatch back. The only skip is an item that changes the **same functions** as a waiting or in-flight package, or moves pinned identity values. A shared file is not a reason to skip; a shared function is.
+
+## Each tick (schedule, heartbeat, Stop-guard block, or "dispatch now" event)
+
+1. **Read live state:**
+   - the stale-work watch report (JSON written by a scheduled watch);
+   - the launcher's run status (`codex-local.py status`);
+   - the merge-train log.
+   A report older than about 40 minutes is itself a defect: regenerate it and find out why the scheduled run stopped.
+2. **Answer first.** Every queue item waiting on a coordinator answer gets a dated `(coordinator)` note in its queue line this tick. Use a real `HH:MMZ` time; parsers skip malformed times.
+3. **Drain, in parallel with step 4:**
+   - Collect finished runs.
+   - Push branches whose land check is READY.
+   - Hand pushes to the close-out owner.
+   - A "written but never started" task is either started now or marked `UNDISPATCHED until <PR or event>` in its title line.
+4. **Fill slots:**
+   - Fewer active runs than capacity means dispatch now, from the ready (`[next]`) items in queue order. Mark each item `[run]` first, so two dispatchers never take the same one.
+   - Read-only surveys and designs are always allowed.
+   - Do a function-level overlap check before any implementation. List the functions each in-flight branch changes with `git diff origin/main...origin/<branch>` and its hunk headers.
+5. **Merge train idle with no batch open:**
+   - find the blocker: an unpushed READY branch, an unanswered review thread, a hold, a stale verdict;
+   - remove it.
+6. **Owner:** stay silent unless something changed that the Owner would act on. Every Owner question goes to the decisions ledger with options 1/2/3, a default and an example.
+
+## Lessons (each one cost hours once)
+
+- **A verdict word that suppresses the alert is a freeze.** A watch that reported "drain first" instead of "dispatch now" silenced the monitor that only matched "dispatch now". Looping branches never clear, so dispatch stopped for hours. Alerts always carry "dispatch now" when slots are free.
+- **"Waiting on X" is not idleness.** A dispatcher that ends its turn "waiting for lands" while slots are free is stalled. The dispatch Stop guard (`hooks/dispatch-stop-guard.py` in this repo) refuses an idle stop in a registered dispatcher session. A 20-minute heartbeat task wakes the dispatcher sessions when nobody has dispatched for 20 minutes.
+- **Queue marks must match reality:**
+  - an item that waits on a PR is `[wait #N]`, not `[next]`;
+  - a merged PR's item is `[done]`;
+  - a closed or superseded PR's waiters are repointed to the PR that carries the change.
+  Wrong `[next]` marks inflate the ready count and hide real idleness.
+- **Looping branches land; they do not loop.** A branch that merged main twice without landing merges main exactly once more, as its land step: it re-records pins once, pushes, and goes first in the next batch. Two branches with overlapping files land in a fixed order, and the second merges main only after the first is in main.
+- **Conflicting packages share one tree.** If a fix changes the same function as an open PR, it joins that PR as its next pass and is not stacked beside it.
+- **Claims need red tests.** A read-only survey's findings are claims. Before any fix, a verification pass writes one red test per claim through the public entry point, or a file:line refutation, plus a covered-by check against open PRs. Red tests stay on local verification branches and ship with their fixes.
+- **Unsettled claims are decided, not dumped.** Apply the nearest standing ruling. Read the external service's documentation before planning a recording. Ask the Owner only what no ruling settles, and never on a wrong premise: check what the Owner already set up before proposing a change. A question about custom assets was withdrawn once because the existing assets were placeholders.
+- **A subagent or Codex report is a report.** Check the diff and the run status yourself before relaying "done". A run listed as running with no process is a dead row. A task file with no run directory never started.
+- **Briefs pass the dispatch hooks the first time:**
+  - a single-source clause with a filled parity line that gives a reason;
+  - the work-rules heading after it, so placeholders like `<files>` are outside the clause;
+  - a fix-scope line on any review-fix or coordination message;
+  - one no-attach line per PR that is mentioned but not worked on.
+- **CI is measured, not guessed.** Use job start offsets and per-shard planned-versus-actual times before changing the gate. Structure checks once queued behind the test shards because of an unused `needs:` dependency.
+- **Edit running scripts atomically:** write a temp file, then `os.replace`. A long-running shell script edited in place broke a live batch.
+
+## Tools this loop relies on
+
+| Tool | Role |
+|---|---|
+| stale-work watch (scheduled, about every 15 min) | free slots, ready count, uncollected and never-started runs, waiting and looping branches, report JSON |
+| pre-dispatch reconcile hook (PreToolUse on Agent/SendMessage/Workflow) | live PR blocks, dispatch-hygiene lines, dispatcher registration |
+| `hooks/dispatch-stop-guard.py` (Stop hook, via `chinese-reply-guard.py`) | refuses an idle stop; `--heartbeat` for the scheduled task |
+| `codex-local.py` (`tools/` in this repo) | runs Codex; `run` refreshes the last-dispatch time |
+| scheduled heartbeat task (every 20 min) | wakes the sessions registered as dispatchers |
+
+The watch and reconcile hooks are project-specific and are not shipped here; write equivalents that fit your queue format.
+
+Owner stop: create the guard's hold file (`HOLD-DISPATCH` in its state directory). Weekly usage at 99% also stops the guard.
