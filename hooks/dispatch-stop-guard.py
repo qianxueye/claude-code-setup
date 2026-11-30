@@ -106,8 +106,24 @@ def uncollected(now):
     if now - at > REPORT_STALE_MIN * 60:
         return []
     extra = int((now - at) / 60)
-    return [(u.get("task", "?"), int(u.get("min") or 0) + extra) for u in rep.get("uncollected") or []
+    late = [u for u in rep.get("uncollected") or []
             if u.get("branch") != "(never started)" and int(u.get("min") or 0) + extra >= UNCOLLECTED_BLOCK_MIN]
+    return [(u.get("task", "?"), int(u.get("min") or 0) + extra) for u in late
+            if not _committed_since(u.get("branch"), at - int(u.get("min") or 0) * 60)]
+
+
+def _committed_since(branch, ended):
+    """True when the branch tip is newer than the run's end, i.e. the run was collected after the report."""
+    repo = os.environ.get("DISPATCH_GUARD_REPO", "")
+    if not repo or not branch:
+        return False
+    import subprocess
+    try:
+        out = subprocess.run(["git", "-C", repo, "log", "-1", "--format=%ct", "refs/heads/" + branch],
+                             capture_output=True, text=True, timeout=5).stdout.strip()
+        return out.isdigit() and int(out) >= ended
+    except Exception:
+        return False
 
 
 def stop_reason(payload, now=None):

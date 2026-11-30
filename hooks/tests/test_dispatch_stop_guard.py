@@ -96,3 +96,12 @@ def test_the_same_uncollected_snapshot_refuses_only_once(guard):
     write(guard.REPORT, {"at": at, "free": {}, "next": 0, "uncollected": [{"task": "r1", "branch": "fix/x", "min": 20}]})
     assert guard.stop_reason({"session_id": "S1"}, now=now)
     assert guard.stop_reason({"session_id": "S1"}, now=now) is None
+
+
+def test_a_run_committed_after_the_report_is_not_owed(guard, monkeypatch):
+    now = time.time()
+    guard.note_dispatch("S1", now=now - 60)
+    at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 60))
+    write(guard.REPORT, {"at": at, "free": {}, "next": 0, "uncollected": [{"task": "r1", "branch": "fix/x", "min": 20}]})
+    monkeypatch.setattr(guard, "_committed_since", lambda branch, ended: True)
+    assert guard.stop_reason({"session_id": "S1"}, now=now) is None
