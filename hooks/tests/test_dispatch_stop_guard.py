@@ -87,3 +87,12 @@ def test_an_uncollected_run_blocks_even_with_full_slots_but_never_started_does_n
     assert reason and "r1" in reason and "t0" not in reason
     write(guard.REPORT, {"at": at, "free": {}, "next": 0, "uncollected": [{"task": "r2", "branch": "fix/y", "min": 3}]})
     assert guard.stop_reason({"session_id": "S1"}, now=now) is None
+
+
+def test_the_same_uncollected_snapshot_refuses_only_once(guard):
+    now = time.time()
+    guard.note_dispatch("S1", now=now - 60)
+    at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 60))
+    write(guard.REPORT, {"at": at, "free": {}, "next": 0, "uncollected": [{"task": "r1", "branch": "fix/x", "min": 20}]})
+    assert guard.stop_reason({"session_id": "S1"}, now=now)
+    assert guard.stop_reason({"session_id": "S1"}, now=now) is None

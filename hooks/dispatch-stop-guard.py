@@ -121,6 +121,17 @@ def stop_reason(payload, now=None):
         return None
     late = uncollected(now)
     if late:
+        key = "%s|%s|%s" % (sid, (_load(REPORT, {}) or {}).get("at"), ",".join(sorted(t for t, _ in late)))
+        st = _load(STATE, {}) or {}
+        if st.get("last_collect_block") == key:
+            late = []  # already refused once on this report snapshot; the next watch run re-checks live state
+        else:
+            st["last_collect_block"] = key
+            try:
+                _save(STATE, st)
+            except OSError:
+                pass
+    if late:
         _log("block session=%s uncollected=%s" % (sid, ",".join(t for t, _ in late)))
         return ("Collection owed: finished worker runs with no commit since they ended: %s. Before ending this turn, "
                 "collect them (review the diff, commit, start the land) or hand each one to its owner by name."
