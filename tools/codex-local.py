@@ -2,6 +2,9 @@
 """Scaffold, launch, summarise and commit local Codex runs for registered projects."""
 import argparse
 import ast
+import tokenize
+import inspect
+import io
 import calendar
 import contextlib
 import datetime
@@ -527,6 +530,21 @@ def cmd_inputs(a: argparse.Namespace) -> None:
 
 # ---------------------------------------------------------------- run
 
+def module_docstring(source: str) -> Optional[str]:
+    """Module docstring read with tokenize, which accepts syntax newer than this interpreter."""
+    skip = {tokenize.ENCODING, tokenize.NL, tokenize.NEWLINE, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT}
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            if tok.type in skip:
+                continue
+            if tok.type != tokenize.STRING:
+                return None
+            return inspect.cleandoc(ast.literal_eval(tok.string))
+    except (tokenize.TokenError, SyntaxError, ValueError):
+        return None
+    return None
+
+
 def load_static_checks(cfg: Cfg) -> List[List[str]]:
     return cfg.get("structure", {}).get("static_checks", [])
 
@@ -589,7 +607,7 @@ def assemble_run_prompt(cfg: Cfg, base: Optional[str], tdir: str, run_dir: str, 
         source = git(repo, "show", "%s:%s" % (base, path))
         if source.returncode:
             die("cannot read structure check at %s:%s: %s" % (base, path, source.stderr.strip()))
-        doc = ast.get_docstring(ast.parse(source.stdout, filename=path))
+        doc = module_docstring(source.stdout)
         rules.append("- %s: %s\n" % (path, trunc(doc, 300) if doc is not None else "(no docstring)"))
     if not dry_run:
         os.makedirs(tdir, exist_ok=True)
