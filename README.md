@@ -55,6 +55,21 @@ cp config/statusline.py ~/.claude/
 
 然后把 `config/settings.example.json` 里要的部分合并进你的 `settings.json`。hook 命令默认 `/usr/bin/python3` 和 `~/.claude/...`。
 
+### 按仓库配置结构检查
+
+在 `codex-local.repos.json` 的对应仓库条目里加入 `structure`。`rule_globs` 填相对仓库根目录的 Python 模块路径模式，`static_checks` 按顺序填写命令，每条命令从 `python` 开始。
+
+```json
+"structure": {
+  "rule_globs": ["tests/checks/*.py", "scripts/checks/check_*.py"],
+  "static_checks": [["python", "-m", "pytest", "tests/checks"], ["python", "scripts/checks/check_layout.py"]]
+}
+```
+
+带 `--base` 的任务从该提交提取模块说明，写入 `structure-rules.log`，并在本机和节点的任务提示里附上检查命令。节点会收到同一份日志。省略 `structure` 即跳过这一步。
+
+用 `codex-local.py static-checks --repo project-a --wt <dir>` 列出命令。加 `--run` 会在该目录依次执行，优先使用 `.venv/bin/python`，否则用 `python3`。输出包含每条命令的退出码和耗时，任一检查失败时命令退出码为 1。
+
 ## 本地敏感信息不提交
 
 这个仓库是公开的，只放能分享的东西。下面这些留在本机，不要提交：

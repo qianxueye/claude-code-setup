@@ -2,11 +2,16 @@ import argparse
 import importlib.util
 import json
 import os
+import re
+import shlex
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+from test_codex_local_hosts import env as node_env, git as fixture_git, run_args, shipped, ssh_log
 
 
 SRC = Path(__file__).with_name("codex-local.py")
@@ -305,10 +310,134 @@ def test_fix_run_saves_repo_path_session_and_launcher_environment(cl, tmp_path, 
     task = home / "fixture"
     meta = json.loads((task / "run-meta.json").read_text())
     assert (meta["repo_path"], meta["kind"], meta["claude_session"], meta["wt"]) == (str(root), "fix", "session-value", str(wt))
-    import shlex
     command = shlex.split(meta["cmd"])
     assert command[:5] == ["REPO_PATH=" + str(root), "WT_PARENT=" + cfg["wt_parent"], "RUN_KIND=fix", "STALLSEC=30", "WT_OVERRIDE=" + str(wt)]
     assert (task / "refs-before.txt").read_text() == "refs/heads/main abc\n"
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_structure_gate_in_local_run_uses_base_tree(cl, tmp_path, monkeypatch, configured):
+    home, repo, cfg = configure(cl, tmp_path, monkeypatch)
+    commands = [["python", "-m", "pytest", "checks/test_rule.py", "checks/missing.py"],
+                ["python", "scripts/check_empty.py", "--label", "two words"]]
+    if configured:
+        cfg["structure"] = {"rule_globs": ["checks/*.py", "scripts/check_*.py"], "static_checks": commands}
+        Path(cl.REGISTRY_PATH).write_text(json.dumps({"demo": cfg}))
+        monkeypatch.setattr(cl, "REPOS", cl.load_registry())
+    rules = {"checks/test_rule.py": '"""Apply the rule.\n\n    Keep this short."""\n',
+             "checks/test_long.py": '"""' + "A" * 350 + '"""\n',
+             "checks/nested/test_other.py": '"""Outside the configured glob."""\n',
+             "scripts/check_empty.py": "VALUE = 1\n", "scripts/other.py": '"""Outside the configured glob."""\n'}
+    for name, body in rules.items():
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
+    fixture_git(repo, "init", "-q", "-b", "main")
+    fixture_git(repo, "add", "--all")
+    base = fixture_git(repo, "commit-tree", fixture_git(repo, "write-tree"), "-m", "Fixture base")
+    fixture_git(repo, "update-ref", "refs/heads/main", base)
+    (repo / "checks/test_rule.py").write_text('"""Edited in the worktree."""\n')
+    (repo / "checks/missing.py").touch()
+    fake_records(cl, home, monkeypatch).record = {"data": {"body": "Edit the fixture."}}
+    monkeypatch.setattr(cl, "note_dispatch", lambda *_: None)
+    monkeypatch.setattr(cl, "load_models", lambda: {"fixture-model": ["medium"]})
+    monkeypatch.setattr(cl, "SLOT_LOCK", str(tmp_path / "slots"))
+    preamble = home / "preamble.txt"
+    preamble.write_text("Read TASKFILE.\n")
+    monkeypatch.setenv("PREAMBLE", str(preamble))
+    launcher = home / cfg["launcher"]
+    launcher.write_text('''#!/bin/sh
+# codex-stall-watch.py
+D=$(dirname "$0")/$1
+printf '%s\\n' "$2" > "$D/launcher-base"
+sed "s#TASKFILE#$D/task.md#" "$PREAMBLE" > "$D/prompt.txt"
+echo "local codex $1 exit=0"
+''')
+    launcher.chmod(0o755)
+    with pytest.raises(SystemExit) as exc:
+        cl.cmd_run(args(repo_path=str(repo), base="main", branch="main", wt=str(repo), model="fixture-model",
+                        effort="medium", web=False, android=False, dry_run=False, force=False, stall_sec=None))
+    assert exc.value.code == 0
+    task = home / "fixture"
+    prompt = (task / "prompt.txt").read_text()
+    preamble_text = f"Read {task}/task.md.\n"
+    log = task / "structure-rules.log"
+    assert log.is_file() == configured
+    assert (task / "launcher-base").read_text().strip() == (base if configured else "main")
+    if configured:
+        assert log.read_text().splitlines() == [
+            "- checks/test_long.py: " + "A" * 299 + "…",
+            "- checks/test_rule.py: Apply the rule. Keep this short.",
+            "- scripts/check_empty.py: (no docstring)",
+        ]
+        assert prompt.startswith(preamble_text + "\n## Structure rules and static gate\n")
+        assert f"`{log}`" in prompt
+        assert [line[3:-1] for line in prompt.splitlines() if line.startswith("- `python ")] == [
+            shlex.join(command) for command in commands
+        ]
+        assert prompt.split("Missing on the base tree:\n", 1)[1] == "- `checks/missing.py`\n"
+    else:
+        assert prompt == preamble_text
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_structure_gate_in_node_run_is_shipped_with_prompt(node_env, configured):
+    env = node_env
+    path = "checks/check_layout.py"
+    (env.repo / "checks").mkdir()
+    (env.repo / path).write_text('"""Keep layout checks focused."""\n')
+    fixture_git(env.repo, "add", path)
+    env.base = fixture_git(env.repo, "commit-tree", fixture_git(env.repo, "write-tree"), "-m", "Rules base")
+    if configured:
+        env.cl.REPOS["demo"]["structure"] = {"rule_globs": ["checks/*.py"], "static_checks": [["python", path]]}
+    env.cl.cmd_run(run_args(env))
+    files, _ = shipped(next(entry for entry in ssh_log(env) if "tar -xf -" in entry["cmd"]))
+    prompt = files["prompt.txt"].decode()
+    log = env.home / "t1/structure-rules.log"
+    assert ("structure-rules.log" in files) == configured
+    assert ("## Structure rules and static gate" in prompt) == configured
+    assert log.is_file() == configured
+    if configured:
+        assert files["structure-rules.log"] == log.read_bytes() == f"- {path}: Keep layout checks focused.\n".encode()
+        assert prompt.index("Node override:") < prompt.index("## Structure rules and static gate")
+        assert "`/Users/node/work/runs/t1/structure-rules.log`" in prompt
+        assert f"- `python {path}`" in prompt
+        assert str(env.home) not in prompt
+
+
+@pytest.mark.parametrize("venv", [False, True])
+def test_static_checks_cli_lists_and_runs_all_commands(cl, tmp_path, monkeypatch, capsys, venv):
+    _, _, cfg = configure(cl, tmp_path, monkeypatch)
+    commands = [["python", "fail.py"], ["python", "pass.py"]]
+    repo = dict(cfg, structure={"rule_globs": ["*.py"], "static_checks": commands})
+    Path(cl.REGISTRY_PATH).write_text(json.dumps({"demo": cfg, "checked": repo}))
+    monkeypatch.setattr(cl, "REPOS", cl.load_registry())
+    wt = tmp_path / "worktree"
+    wt.mkdir()
+    (wt / "fail.py").write_text("raise SystemExit(7)\n")
+    (wt / "pass.py").write_text("from pathlib import Path\nPath('ran').touch()\n")
+    if venv:
+        python = wt / ".venv/bin/python"
+        python.parent.mkdir(parents=True)
+        python.write_text(f'#!/bin/sh\ntouch venv-used\nexec {shlex.quote(sys.executable)} "$@"\n')
+        python.chmod(0o755)
+    argv = [str(SRC), "static-checks", "--repo", "checked", "--wt", str(wt)]
+    monkeypatch.setattr(sys, "argv", argv + ["--run"])
+    with pytest.raises(SystemExit) as exc:
+        cl.main()
+    assert exc.value.code == 1
+    output = capsys.readouterr().out.splitlines()
+    assert len(output) == 3
+    assert re.fullmatch(r"exit=7 wall=\d+\.\d+s  python fail.py", output[0])
+    assert re.fullmatch(r"exit=0 wall=\d+\.\d+s  python pass.py", output[1])
+    assert re.fullmatch(r"total wall=\d+\.\d+s", output[2])
+    assert (wt / "ran").is_file()
+    assert (wt / "venv-used").is_file() == venv
+    (wt / "ran").unlink()
+    monkeypatch.setattr(sys, "argv", argv)
+    cl.main()
+    assert capsys.readouterr().out.splitlines() == ["python fail.py", "python pass.py"]
+    assert not (wt / "ran").exists()
 
 
 def test_triage_dry_run_default_root_writes_nothing(cl, tmp_path, monkeypatch, capsys):

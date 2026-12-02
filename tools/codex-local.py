@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Scaffold, launch, summarise and commit local Codex runs for registered projects."""
 import argparse
+import ast
 import calendar
 import contextlib
 import datetime
@@ -17,10 +18,12 @@ import socket
 import subprocess
 import sys
 import time
+from pathlib import PurePosixPath
 from typing import Any, Dict, Iterator, List, NoReturn, Optional, Tuple
 
 Cfg = Dict[str, Any]
 REGISTRY_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "codex-local.repos.json")
+STRUCTURE_RULES_LOG = "structure-rules.log"
 MODELS_CACHE = os.path.expanduser("~/.codex/models_cache.json")
 SLOTS = 2
 SLOT_LOCK = os.path.join(os.path.dirname(os.path.realpath(__file__)), ".codex-local-slots.lock")
@@ -42,7 +45,7 @@ NOTDONE_RE = re.compile(r"(?i)\b(could ?n[o']t|unable to|not (be )?(done|perform
 OWNER_RE = re.compile(r"(?i)\b(needs? (an? )?owner|owner decision|for the owner to (decide|rule)|requires? (an? )?owner)\b")
 UNMERGED = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
 RUN_FILES = {"events.jsonl", "prompt.txt", "task.md", "stderr.log", "last-message.md", "run-meta.json",
-             "refs-before.txt", "launch.log", "pg.log", "pg", "tmp", "gh-empty", "node.patch"}
+             "refs-before.txt", "launch.log", "pg.log", "pg", "tmp", "gh-empty", "node.patch", STRUCTURE_RULES_LOG}
 
 
 def die(msg: str) -> NoReturn:
@@ -73,6 +76,22 @@ def load_registry() -> Dict[str, Cfg]:
                 raise ValueError("%s.artifacts must be an array of strings" % key)
             if not isinstance(cfg.get("pg", False), bool) or not isinstance(cfg.get("mode", ""), str):
                 raise ValueError("%s has an invalid pg or mode value" % key)
+            if "structure" in cfg:
+                structure = cfg["structure"]
+                if not isinstance(structure, dict):
+                    raise ValueError("%s.structure must be an object" % key)
+                globs = structure.get("rule_globs")
+                if not isinstance(globs, list) or not globs or not all(
+                    isinstance(pattern, str) and PurePosixPath(pattern).parts and not pattern.startswith("/")
+                    and ".." not in PurePosixPath(pattern).parts for pattern in globs
+                ):
+                    raise ValueError("%s.structure.rule_globs must be a non-empty array of repository-relative patterns" % key)
+                commands = structure.get("static_checks")
+                if not isinstance(commands, list) or not commands or not all(
+                    isinstance(command, list) and len(command) > 1 and command[0] == "python"
+                    and all(isinstance(arg, str) for arg in command) for command in commands
+                ):
+                    raise ValueError("%s.structure.static_checks must be a non-empty array of Python command argument arrays" % key)
         return entries
     except (OSError, ValueError) as e:
         die("cannot load registry %s: %s; next: restore a valid registry file" % (REGISTRY_PATH, e))
@@ -508,6 +527,89 @@ def cmd_inputs(a: argparse.Namespace) -> None:
 
 # ---------------------------------------------------------------- run
 
+def load_static_checks(cfg: Cfg) -> List[List[str]]:
+    return cfg.get("structure", {}).get("static_checks", [])
+
+
+def cmd_static_checks(a: argparse.Namespace) -> None:
+    commands = load_static_checks(REPOS[a.repo])
+    if not a.run:
+        for command in commands:
+            print(shlex.join(command))
+        return
+    wt = os.path.abspath(a.wt)
+    if not os.path.isdir(wt):
+        die("worktree directory does not exist: %s" % wt)
+    venv_python = os.path.join(wt, ".venv/bin/python")
+    python = venv_python if os.path.isfile(venv_python) else "python3"
+    failed = False
+    total_start = time.monotonic()
+    for command in commands:
+        start = time.monotonic()
+        result = subprocess.run([python, *command[1:]], cwd=wt)
+        print("exit=%d wall=%.2fs  %s" % (result.returncode, time.monotonic() - start, shlex.join(command)), flush=True)
+        failed |= result.returncode != 0
+    print("total wall=%.2fs" % (time.monotonic() - total_start))
+    if failed:
+        sys.exit(1)
+
+
+def resolve_run_base(repo: str, base: str) -> str:
+    result = git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", base + "^{commit}")
+    if result.returncode:
+        die("base %s does not resolve in %s; next: git -C %s fetch origin, or pass a sha" % (base, repo, shlex.quote(repo)))
+    return result.stdout.strip()
+
+
+def assemble_run_prompt(cfg: Cfg, base: Optional[str], tdir: str, run_dir: str, preamble: Optional[str] = None,
+                        *, dry_run: bool = False) -> Optional[Tuple[str, str]]:
+    if not base or "structure" not in cfg:
+        return None
+    repo = cfg["repo"]
+    if preamble is None:
+        base = resolve_run_base(repo, base)
+        preamble_path = os.environ.get("PREAMBLE") or os.path.join(cfg["home"], "preamble.txt")
+        try:
+            with open(preamble_path, encoding="utf-8") as f:
+                preamble = f.read()
+        except OSError as e:
+            die("cannot read local preamble %s: %s" % (preamble_path, e))
+    commands = load_static_checks(cfg)
+    check_paths = dict.fromkeys(arg for command in commands for arg in command[1:] if arg.endswith(".py"))
+    tree = git(repo, "ls-tree", "-r", "-z", "--full-tree", "--name-only", base)
+    if tree.returncode:
+        die("cannot list structure checks at %s: %s" % (base, tree.stderr.strip()))
+    paths = tree.stdout.split("\0")[:-1]
+    patterns = ["/" + pattern for pattern in cfg["structure"]["rule_globs"]]
+    rules = []
+    for path in paths:
+        rule = PurePosixPath("/" + path)
+        if not any(rule.match(pattern) for pattern in patterns):
+            continue
+        source = git(repo, "show", "%s:%s" % (base, path))
+        if source.returncode:
+            die("cannot read structure check at %s:%s: %s" % (base, path, source.stderr.strip()))
+        doc = ast.get_docstring(ast.parse(source.stdout, filename=path))
+        rules.append("- %s: %s\n" % (path, trunc(doc, 300) if doc is not None else "(no docstring)"))
+    if not dry_run:
+        os.makedirs(tdir, exist_ok=True)
+        with open(os.path.join(tdir, STRUCTURE_RULES_LOG), "w", encoding="utf-8") as f:
+            f.writelines(rules)
+    section = [
+        "## Structure rules and static gate",
+        "Read `%s` before editing." % os.path.join(run_dir, STRUCTURE_RULES_LOG),
+        "Run every command below from the repository root before your final message. Fix failures caused by your changes "
+        "and report each command and its counts. Report failures that also occur on the base tree as pre-existing and leave them unchanged.",
+        "",
+        *["- `%s`" % shlex.join(command) for command in commands],
+    ]
+    present = set(paths)
+    missing = [path for path in check_paths if PurePosixPath(path).as_posix() not in present]
+    if missing:
+        section += ["", "Missing on the base tree:", *["- `%s`" % path for path in missing]]
+    return base, preamble.rstrip("\n") + "\n\n" + "\n".join(section) + "\n"
+
+
 def worktree_checks(a: argparse.Namespace, cfg: Cfg, runs: List[Dict[str, str]], warns: List[str]) -> str:
     wt = os.path.abspath(a.wt) if a.wt else wt_for(cfg, a.branch)
     if cfg.get("_generic") and not a.wt:
@@ -641,7 +743,9 @@ def cmd_run(a: argparse.Namespace) -> None:
         wt = "" if triage else worktree_checks(a, cfg, runs, warns)
         port = "" if triage else port_check(a, cfg, tdir, wt)
         require_stall_watch(os.path.join(cfg["home"], cfg["launcher"]))
-        cmd = [os.path.join(cfg["home"], cfg["launcher"]), a.task, a.base or "", a.branch or "", a.model, a.effort] + ([mode] if mode else [])
+        run_dir = os.path.realpath(tdir)
+        base, preamble = assemble_run_prompt(cfg, a.base, tdir, run_dir, dry_run=a.dry_run) or (a.base or "", None)
+        cmd = [os.path.join(cfg["home"], cfg["launcher"]), a.task, base, a.branch or "", a.model, a.effort] + ([mode] if mode else [])
         env_add = {}
         if cfg.get("_generic"):
             env_add.update(REPO_PATH=cfg["repo"], WT_PARENT=cfg["wt_parent"], RUN_KIND=kind)
@@ -649,6 +753,8 @@ def cmd_run(a: argparse.Namespace) -> None:
             env_add["STALLSEC"] = str(a.stall_sec)
         if a.wt:
             env_add["WT_OVERRIDE"] = wt
+        if preamble is not None:
+            env_add["PREAMBLE"] = os.path.join(run_dir, "tmp", "preamble.txt")
         snap = os.path.join(tdir, "refs-before.txt")
         log = os.path.join(tdir, "launch.log")
         shown = " ".join(["%s=%s" % (k, shlex.quote(v)) for k, v in env_add.items()] + [shlex.quote(c) for c in cmd])
@@ -665,6 +771,10 @@ def cmd_run(a: argparse.Namespace) -> None:
         rec_mod.render_task(rec)
         con.close()
         os.makedirs(tdir, exist_ok=True)
+        if preamble is not None:
+            os.makedirs(os.path.dirname(env_add["PREAMBLE"]), exist_ok=True)
+            with open(env_add["PREAMBLE"], "w", encoding="utf-8") as f:
+                f.write(preamble)
         if not triage:
             hs = heads(cfg["repo"])
             with open(snap, "w", encoding="utf-8") as f:
@@ -2357,9 +2467,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
     repo_dir = os.path.basename(cfg["repo"])
     if os.path.exists(os.path.join(tdir, "events.jsonl")) or load_meta(tdir).get("host"):
         die("%s already holds a run; next: use a new task name such as %s-fix1" % (tdir, a.task))
-    base_sha = git(cfg["repo"], "rev-parse", "--verify", "--quiet", a.base + "^{commit}").stdout.strip()
-    if not base_sha:
-        die("base %s does not resolve in %s; next: git -C %s fetch origin, or pass a sha" % (a.base, cfg["repo"], shlex.quote(cfg["repo"])))
+    base_sha = resolve_run_base(cfg["repo"], a.base)
     sibs = [parse_sibling(s, repo_dir) for s in getattr(a, "sibling", None) or []]
     wt = os.path.abspath(a.wt) if a.wt else wt_for(cfg, a.branch)
     wait = True if getattr(a, "wait", None) is None else a.wait
@@ -2408,7 +2516,9 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
         with open(os.path.join(tdir, "refs-before.txt"), "w", encoding="utf-8") as f:
             f.write("".join("%s %s\n" % (k, v) for k, v in sorted(hs.items())))
         webapp = a.repo == "webapp"
-        prompt = host_prompt(cfg, a.host, rdir, repo_dir, webapp)
+        preamble = host_prompt(cfg, a.host, rdir, repo_dir, webapp)
+        gate = assemble_run_prompt(cfg, base_sha, tdir, rdir, preamble)
+        prompt = gate[1] if gate else preamble
         script = run_script(h, a, home, rdir, repo_dir)
         require_stall_watch_text(script)
         import tempfile
@@ -2417,6 +2527,9 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
             extra: List[Tuple[str, bytes, int]] = []
             if webapp:
                 shipped_text, extra = ship_inputs(cfg, a.task, text, rdir)
+            if gate:
+                with open(os.path.join(tdir, STRUCTURE_RULES_LOG), "rb") as f:
+                    extra.append((STRUCTURE_RULES_LOG, f.read(), 0o644))
             files = [("task.md", shipped_text.encode("utf-8"), 0o644), ("prompt.txt", prompt.encode("utf-8"), 0o644),
                      ("run.sh", script.encode("utf-8"), 0o755)] + extra
             for name, path, sha in [(repo_dir, cfg["repo"], base_sha)] + [(n, p, s) for n, p, s in sibs]:
@@ -2876,6 +2989,12 @@ def main() -> None:
     p.add_argument("--issue", nargs="+", type=int, help="issue numbers -> <N>.json (body and comments)")
     p.add_argument("--pr-files", nargs="+", type=int, help="PR numbers -> inflight-pr-files.txt as '#<pr> <path>'")
     p.set_defaults(fn=cmd_inputs)
+
+    p = sub.add_parser("static-checks", help="List or run a repository's static structure checks.")
+    p.add_argument("--repo", required=True, type=repo_key, choices=sorted(REPOS), help="project key from %s" % REGISTRY_PATH)
+    p.add_argument("--wt", required=True, help="worktree directory")
+    p.add_argument("--run", action="store_true", help="run each check and report its exit code and wall time")
+    p.set_defaults(fn=cmd_static_checks)
 
     p = add("run", "Read the task from the records store, validate, snapshot local branch refs, then run the launcher; use a background shell.")
     p.add_argument("--base", help="base ref or sha for a new worktree")
