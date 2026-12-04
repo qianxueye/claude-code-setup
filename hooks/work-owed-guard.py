@@ -144,6 +144,13 @@ def _claim(item):
         return ""
 
 
+def _run_meta(item):
+    """The run's run-meta.json as an object; anything else counts as no metadata."""
+    d = _run_dir(item)
+    meta = _load(os.path.join(d, "run-meta.json"), {}) if d else {}
+    return meta if isinstance(meta, dict) else {}
+
+
 def _route(kind, key):
     """Role of the first routing rule of this kind whose match text occurs in key, else the kind's default."""
     spec = (cfg()["routing"] or {}).get(kind) or {}
@@ -156,13 +163,18 @@ def _route(kind, key):
 def owner_of(item):
     """The single owner (a role or a session id) of one item; an owner with no live session falls to fallback_role.
 
-    Resolved at stop time: a hand-off (a new CLAIMED file) moves the block to the new owner."""
+    Resolved at stop time: a hand-off (a new CLAIMED file) moves the block to the new owner; a run with no claim belongs to the
+    owner its run-meta.json records, as `codex-local.py report` reads it, not to the lane its host routes to."""
     fallback, roles, live = cfg()["fallback_role"], _roles(), live_sessions()
     if item.get("kind") == "wait":
         return fallback
-    meta = _load(os.path.join(_run_dir(item), "run-meta.json"), {}) or {} if _run_dir(item) else {}
+    meta = _run_meta(item)
     key = item.get("route_key") or meta.get("host") or item.get("branch") or ""
-    for label in (_claim(item), item.get("owner_hint"), _route(item.get("kind"), key)):
+    raw = meta.get("owner") if isinstance(meta.get("owner"), str) else ""
+    entry = roles.get(raw)   # one registry snapshot: a registered role keeps its exact spelling (names may hold spaces), anything else is trimmed
+    recorded = raw if isinstance(entry, dict) and entry.get("session") else raw.strip()
+    # A claim is the recorded hand-off and stands alone (a gone recipient takes the fallback); without one the run-meta owner is next.
+    for label in (_claim(item) or recorded, item.get("owner_hint"), _route(item.get("kind"), key)):
         sid = _session_of(label, roles)
         if label and sid and sid in live:
             return label
