@@ -545,7 +545,7 @@ def script_web(files, specs):
          'echo "typecheck $(( $(tick) - s ))s"']
     if related:
         L += ["s=$(tick)", "echo '== vitest related'",
-              "npx vitest related --run --reporter=dot --passWithNoTests --testTimeout=60000 %s || exit 1" % " ".join(map(shlex.quote, related)),
+              "npx vitest related --run --reporter=dot --passWithNoTests --testTimeout=60000 --maxWorkers=4 %s || exit 1" % " ".join(map(shlex.quote, related)),
               'echo "vitest related $(( $(tick) - s ))s"']
     if specs:
         L += ["ensure_chromium", "s=$(tick)", "echo '== build'", "npm run build || exit 1", "export E2E_PORT=$(free_port)",
@@ -565,7 +565,7 @@ def script_test(kind, args):
         return ("ensure_py\nJX=%s\n.venv/bin/python -m pytest %s %s; rc=$?\npython3 - \"$JX\" <<'NCPY'\n%sNCPY\n%sexit $rc\n"
                 % (jx, "" if given else '--junitxml="$JX"', a, JUNIT_SUM, "" if given else 'rm -f "$JX"\n'))
     if kind == "vitest":
-        return "ensure_web\ncd webadmin || exit 1\nnpx vitest run %s\n" % strip
+        return "ensure_web\ncd webadmin || exit 1\nnpx vitest run --maxWorkers=4 %s\n" % strip
     return ("ensure_web\nensure_chromium\ncd webadmin || exit 1\nnpm run build || exit 1\nexport E2E_PORT=$(free_port)\n"
             "npx playwright test %s\n" % strip)
 
