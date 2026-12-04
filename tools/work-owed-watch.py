@@ -133,8 +133,15 @@ def run(now, source, forget=True):
     for rule, item in got.get("suppressed") or []:
         suppress(rule, item)
     failed = got.get("failed") or []
+    raw = list(got.get("items") or [])
+    down = {f.split(":")[0] for f in failed}
+    have = {i["id"] for i in raw}
+    for i in (g._load(g.cfg()["report"], {}) or {}).get("items") or []:
+        if i.get("collector") in down and i["id"] not in have:
+            raw.append(dict(i, unverified=True))  # a failed read never drops an overdue item: keep it, marked unknown
+            suppress("collector failed (%s): item carried unverified from the previous pass" % i["collector"], i["id"])
     st = g._load(g.path("watch-state.json"), {}) or {}
-    items = build_items(got.get("items") or [])
+    items = build_items(raw)
     gate_suppressions(st, items)
     stamp_seen(st, items, now, healthy=not failed, forget=forget)
     doc = {"at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "items": items, "escalations": escalations(st, items, healthy=not failed),

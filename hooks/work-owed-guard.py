@@ -25,8 +25,7 @@ DEFAULTS = {
     "fallback_role": "coordinator",
     "routing": {},  # kind -> {"rules": [{"match": [text], "role": r}], "default": r}
     "refusal_cap": 3,  # refusals per turn (a stop_hook_active chain) before the stop ends and the items escalate
-    "refusal_window_cap": 9,  # refusals per session per repeat_min, whatever stop_hook_active says
-    "repeat_min": 20,  # window of the refusal ceiling
+    "stop_budget_s": 20,  # total time one stop may spend verifying items; keep it under the hook timeout
     "report_stale_min": 40,  # an older report is not judged
     "branch_min_age_min": 60,  # a branch or leftover item younger than this (since first seen) is not owed yet
     "seen_keep_min": 45,  # an item absent this long, with every collector healthy, loses its first-seen time
@@ -125,9 +124,19 @@ def _run_dir(item):
     return os.path.join(base, item.get("task") or item.get("id", "").split(":", 1)[-1]) if base and item.get("kind") == "run" else ""
 
 
+def _started_since(path, at):
+    """True when the run's run-meta.json records a start at or after at; the file's mtime is not read."""
+    try:
+        return float((_load(path, {}) or {}).get("started") or 0) >= at
+    except (TypeError, ValueError):
+        return False
+
+
 def _claim(item):
     """Owner named by the run's CLAIMED file: the recorded hand-off."""
     d = _run_dir(item)
+    if not d:
+        return ""
     try:
         with open(os.path.join(d, "CLAIMED")) as fh:
             return (fh.read().split() or [""])[0]
@@ -197,8 +206,7 @@ def _run_started_on(item, at):
         names = [n for n in os.listdir(base) if n.startswith("%s-" % item.get("pr"))]
     except OSError:
         return False
-    return any(os.path.getmtime(os.path.join(base, n, "run-meta.json")) >= at
-               for n in names if os.path.exists(os.path.join(base, n, "run-meta.json")))
+    return any(_started_since(os.path.join(base, n, "run-meta.json"), at) for n in names)
 
 
 def moved(item, at):
@@ -228,7 +236,23 @@ def owned_items(sid, now):
     rep, at = _fresh_report(now)
     if not rep or not sid:
         return []
-    return [i for i in rep.get("items") or [] if _owed_item(i) and owner_session(i) == sid and not moved(i, at)]
+    end, out = time.time() + cfg()["stop_budget_s"], []
+    try:
+        source().deadline = end
+    except AttributeError:
+        pass
+    for i in rep.get("items") or []:
+        if not _owed_item(i) or owner_session(i) != sid:
+            continue
+        try:
+            if time.time() < end and moved(i, at):
+                continue
+            unverified = time.time() >= end
+        except Exception as e:
+            record_error("moved", e)
+            unverified = True
+        out.append(dict(i, unverified=True) if unverified else i)
+    return out
 
 
 def item_state_path(item_id):
@@ -250,14 +274,14 @@ def _count_refusal(items, sid, now, escalate):
 
 
 def _items_text(items):
-    return "; ".join("%s (%s min): %s" % (i["id"], i.get("age_min", i.get("minutes")) if i.get("age_min", i.get("minutes")) is not None else "?",
-                                           i.get("next", "")) for i in items[:12])
+    return "; ".join("%s (%s min)%s: %s" % (i["id"], i.get("age_min", i.get("minutes")) if i.get("age_min", i.get("minutes")) is not None else "?",
+                                             " [could not verify]" if i.get("unverified") else "", i.get("next", "")) for i in items[:12])
 
 
 def enforce_reason(payload, now):
-    """Refusal while this session owns overdue items: refusal_cap per turn, refusal_window_cap per window.
+    """Refusal while this session owns overdue items, at most refusal_cap times within one turn.
 
-    Past a cap the stop ends and the items escalate; every later turn is refused again until they move."""
+    Past the cap the stop ends and the items escalate; every later turn is refused again until they move."""
     sid, c = payload.get("session_id") or "", cfg()
     if not sid or sid not in live_sessions() or os.path.exists(path("HOLD")):
         return None
@@ -272,18 +296,18 @@ def enforce_reason(payload, now):
     if not os.path.exists(path("ENFORCE-ON")):
         _log("would-refuse session=%s items=%s" % (sid, key))
         return None
-    ent = enf.get(sid) or {}
-    chain = int(ent.get("chain") or 0) if payload.get("stop_hook_active") else 0
-    window = [t for t in ent.get("window") or [] if isinstance(t, (int, float)) and now - t < c["repeat_min"] * 60]
-    if chain >= c["refusal_cap"] or len(window) >= c["refusal_window_cap"]:
+    ent = enf.get(sid)
+    # A continued turn with no recorded chain means the counter could not be stored: end the turn instead of refusing forever.
+    chain = (int(ent.get("chain") or 0) if ent else c["refusal_cap"]) if payload.get("stop_hook_active") else 0
+    if chain >= c["refusal_cap"]:
         _count_refusal(items, sid, now, escalate=True)
-        _log("refusal-cap-escalated session=%s chain=%d window=%d items=%s" % (sid, chain, len(window), key))
+        _log("refusal-cap-escalated session=%s chain=%d items=%s" % (sid, chain, key))
         return None
-    enf[sid] = {"key": key, "chain": chain + 1, "window": window + [now]}
+    enf[sid] = {"key": key, "chain": chain + 1}
     try:
         _save(path("state.json"), st)
-    except OSError:
-        pass
+    except OSError as e:
+        record_error("state write", e)
     _count_refusal(items, sid, now, escalate=False)
     _log("block session=%s n=%d items=%s" % (sid, chain + 1, key))
     return ("Work owed by this session: %s. Act on each now; only the item's own state change releases it: a commit or push "

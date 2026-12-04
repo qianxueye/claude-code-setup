@@ -9,8 +9,7 @@
     "leftover": {"rules": [], "default": "closeout"}
   },
   "refusal_cap": 3,
-  "refusal_window_cap": 9,
-  "repeat_min": 20,
+  "stop_budget_s": 20,
   "report_stale_min": 40,
   "branch_min_age_min": 60,
   "gh_queue": {

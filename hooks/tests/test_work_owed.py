@@ -183,13 +183,24 @@ def test_the_cap_escalates_instead_of_going_silent(env):
     assert w.escalations(st, []) == [] and [e["id"] for e in w.escalations(st, [], healthy=False)] == ["run:r11"]
 
 
-def test_the_window_ceiling_ends_stops_even_when_every_stop_reports_a_fresh_turn(env):
+def test_an_escalated_unmoved_item_is_refused_on_every_later_turn(env):
     g, w, tmp = env
     run_dir(tmp, "r1", **{"CLAIMED": S1})
     publish(g, at("10:00"), [{"id": "run:r1", "kind": "run", "branch": "fix/r1", "minutes": 30, "next": "collect"}])
     now = at("10:01").timestamp()
-    got = [bool(g.stop_reason({"session_id": S1}, now=now + k)) for k in range(g.cfg()["refusal_window_cap"] + 2)]
-    assert got == [True] * g.cfg()["refusal_window_cap"] + [False, False]
+    for turn in range(6):
+        got = [bool(g.stop_reason({"session_id": S1, "stop_hook_active": k > 0}, now=now + turn * 60 + k)) for k in range(4)]
+        assert got == [True, True, True, False]
+
+
+def test_a_failed_counter_write_does_not_change_the_decision_or_refuse_forever(env):
+    g, w, tmp = env
+    run_dir(tmp, "r1", **{"CLAIMED": S1})
+    publish(g, at("10:00"), [{"id": "run:r1", "kind": "run", "branch": "fix/r1", "minutes": 30, "next": "collect"}])
+    (tmp / "state.json").mkdir()  # every state write fails
+    now = at("10:01").timestamp()
+    assert g.stop_reason({"session_id": S1}, now=now)  # a fresh turn is still refused
+    assert g.stop_reason({"session_id": S1, "stop_hook_active": True}, now=now + 1) is None  # the turn ends: no chain was stored
 
 
 def test_a_hand_off_moves_the_block_to_the_new_owner_and_is_counted(env):
@@ -251,7 +262,7 @@ def test_each_release_path_is_a_state_the_gate_verifies_itself(env, move, releas
     elif move == "branch-deleted":
         src.tips["fix/301"] = ""
     elif move == "run-started":
-        run_dir(tmp, "301-r2", **{"run-meta.json": {"branch": "fix/301"}})
+        run_dir(tmp, "301-r2", **{"run-meta.json": {"branch": "fix/301", "started": later.timestamp()}})
     if move != "unknown-read":
         src.prs[301] = state
     assert (stop(g, later, S1) is None) is released
@@ -342,4 +353,73 @@ def test_zero_open_prs_is_a_known_state_and_a_failed_gh_read_is_not(env, monkeyp
     assert got["failed"] == [] and [i["id"] for i in got["items"]] == ["branch:fix/a"]  # #102 is not open: the wait is void
     src._prs, gh["rc"] = "unread", 1
     got = src.collect(at("20:00"))
-    assert got["failed"] == ["open PR read"] and got["items"] == []  # unknown: the wait on #102 still holds
+    assert got["failed"] == ["stale PR check: open PR list unreadable or truncated"] and got["items"] == []  # unknown: the wait on #102 still holds
+
+
+def test_a_failed_read_keeps_the_previous_items_of_that_collector_marked_unknown(env):
+    g, w, tmp = env
+    item = {"id": "pr:101", "kind": "pr", "pr": 101, "branch": "fix/x", "head": "abc1234", "minutes": 120, "collector": "stale PR check",
+            "owner_hint": "lane-1", "next": "land it"}
+
+    class Src:
+        def __init__(self, items, failed):
+            self.items, self.failed = items, failed
+
+        def collect(self, now):
+            return {"items": self.items, "suppressed": [], "failed": self.failed}
+    w.run(at("10:00"), Src([item], []))
+    doc = w.run(at("10:10"), Src([], ["stale PR check: gh timed out"]))
+    assert [(i["id"], i.get("unverified")) for i in doc["items"]] == [("pr:101", True)]
+    assert any(s["rule"].startswith("collector failed (stale PR check)") and s["item"] == "pr:101" for s in doc["suppressed"])
+    assert "pr:101" in stop(g, at("10:10"), S1)
+    assert w.run(at("10:20"), Src([], []))["items"] == []  # a healthy pass that no longer lists it drops it
+
+
+def test_a_pr_missing_from_the_open_list_is_closed_only_after_gh_view_says_so(env, monkeypatch):
+    g, w, tmp = env
+    src = source_with(tmp, [], monkeypatch)
+    src._prs = [{"number": 1, "headRefName": "a", "headRefOid": "x"}]
+    reply = {"rc": 1, "out": ""}
+    monkeypatch.setattr(src, "_run", lambda argv, t=30: type("R", (), {"stdout": reply["out"], "returncode": reply["rc"]})())
+    assert src.pr_state(7) is None and src.pr_state(1)["state"] == "OPEN"
+    src._views.clear()
+    reply.update(rc=0, out='{"state": "MERGED", "isDraft": false, "headRefOid": "y"}')
+    assert src.pr_state(7)["state"] == "MERGED"
+    src._prs, src.c["list_limit"] = "unread", 2
+    reply["out"] = '[{"number": 1}, {"number": 2}]'
+    assert src.open_prs() is None  # a full page may be truncated: unknown
+
+
+def test_an_item_that_cannot_be_verified_within_the_budget_is_refused_not_released(env):
+    g, w, tmp = env
+    conf = json.loads((tmp / "config.json").read_text())
+    (tmp / "config.json").write_text(json.dumps(dict(conf, stop_budget_s=0)))
+    g._SOURCE[0].prs[301] = {"state": "MERGED"}
+    publish(g, at("12:00"), [pr_item()])
+    assert "[could not verify]" in stop(g, at("12:01"), S1)
+
+
+def test_branch_activity_reads_the_reflog_time_not_digits_of_the_branch_name(env, monkeypatch):
+    g, w, tmp = env
+    src = source_with(tmp, [], monkeypatch)
+    out = {"log": "", "reflog": "origin/fix/1700000000-x@{1700000500}\n"}
+    monkeypatch.setattr(src, "_git", lambda *a, **k: type("R", (), {"stdout": out["log" if a[0] == "log" else "reflog"], "returncode": 0})())
+    assert src.branch_activity("fix/1700000000-x") == 1700000500
+    out["reflog"] = "origin/fix/1700000000-x\n"
+    assert src.branch_activity("fix/1700000000-x") == 0
+
+
+def test_a_run_meta_rewrite_is_not_a_run_start(env):
+    g, w, tmp = env
+    run_dir(tmp, "301-r1", **{"run-meta.json": {"branch": "fix/301", "started": at("09:00").timestamp(), "ended_at": at("12:30").timestamp()}})
+    publish(g, at("12:00"), [pr_item()])
+    assert "pr:301" in stop(g, at("12:31"), S1)  # the file was written after the report, but the run started before it
+
+
+def test_a_claimed_file_in_the_working_directory_is_not_a_claim(env, monkeypatch, tmp_path_factory):
+    g, w, tmp = env
+    cwd = tmp_path_factory.mktemp("cwd")
+    (cwd / "CLAIMED").write_text(S2)
+    monkeypatch.chdir(cwd)
+    publish(g, at("12:00"), [pr_item()])
+    assert "pr:301" in stop(g, at("12:00"), S1) and stop(g, at("12:00"), S2) is None

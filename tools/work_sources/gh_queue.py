@@ -9,6 +9,7 @@ import json
 import os
 import re
 import subprocess
+import time
 
 LINE = re.compile(r"^\s*-?\s*(\S+)\. \[(\w+)([^\]]*)\]\s*(\{[^}]*\})?\s*(.*)$")
 NOTE_OWNER = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\dZ \(([a-z][a-z0-9-]*)\)")
@@ -24,6 +25,7 @@ DEFAULTS = {
     "unpushed_min": 60,  # minutes since the last commit before a committed, unpushed branch is owed
     "uncollected_min": 15,  # minutes a finished run may wait for collection
     "run_start_grace_min": 90,  # a run started on a PR holds it this long, once; it never resets the PR's age
+    "list_limit": 1000,  # open PRs read per call; a full page means the list may be truncated, which counts as unknown
     "skip_prefixes": ["batch/", "backup/", "verify/"],
 }
 
@@ -39,9 +41,13 @@ class Source:
             self.c[k] = os.path.expanduser(self.c[k])
         self.runs_dir = cfg.get("runs_dir") or ""
         self._prs = "unread"
+        self._views = {}
+        self.deadline = None  # set by the gate: epoch by which every call must have returned
         self.sup = []
 
     def _run(self, argv, timeout=30):
+        if self.deadline is not None:
+            timeout = min(timeout, max(0.5, self.deadline - time.time()))
         try:
             return subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=timeout)
         except (OSError, subprocess.SubprocessError):
@@ -53,32 +59,38 @@ class Source:
     def open_prs(self):
         """Open PRs from one gh call per process; None when gh failed or its output is unreadable (unknown, never "all closed")."""
         if self._prs == "unread":
-            r = self._run(["gh", "pr", "list", "-R", self.c["repo"], "--state", "open", "--limit", "300", "--json",
+            r = self._run(["gh", "pr", "list", "-R", self.c["repo"], "--state", "open", "--limit", str(self.c["list_limit"]), "--json",
                            "number,isDraft,headRefOid,headRefName,createdAt,baseRefName"], self.c["gh_budget_s"])
             try:
                 rows = json.loads(r.stdout) if r is not None and r.returncode == 0 else None
             except ValueError:
                 rows = None
-            self._prs = rows if isinstance(rows, list) else None
+            self._prs = rows if isinstance(rows, list) and len(rows) < self.c["list_limit"] else None
         return self._prs
 
     def pr_state(self, number):
-        prs = self.open_prs()
-        if prs is None:
-            return None
-        return next((dict(p, state="OPEN") for p in prs if p["number"] == int(number)), {"state": "CLOSED"})
+        """OPEN from the open list; a number missing from it is confirmed with `gh pr view` before it counts as merged or closed."""
+        number = int(number)
+        hit = next((dict(p, state="OPEN") for p in self.open_prs() or [] if p["number"] == number), None)
+        if hit or number in self._views:
+            return hit or self._views[number]
+        r = self._run(["gh", "pr", "view", str(number), "-R", self.c["repo"], "--json", "state,isDraft,headRefOid"], self.c["gh_budget_s"])
+        try:
+            doc = json.loads(r.stdout) if r is not None and r.returncode == 0 else None
+        except ValueError:
+            doc = None
+        self._views[number] = doc if isinstance(doc, dict) and doc.get("state") else None
+        return self._views[number]
 
     def branch_tip(self, branch):
         r = self._git("rev-parse", "--verify", "-q", "refs/heads/" + branch)
         return None if r is None else r.stdout.strip() if r.returncode == 0 else "" if r.returncode == 1 else None
 
     def branch_activity(self, branch):
-        out = []
-        for args in (("log", "-1", "--format=%ct", "refs/heads/" + branch),
-                     ("reflog", "show", "--date=unix", "--format=%gd", "-1", "refs/remotes/origin/" + branch)):
-            r = self._git(*args)
-            out += [int(d) for d in re.findall(r"\d{10}", r.stdout)] if r is not None else []
-        return max(out, default=0)
+        log = self._git("log", "-1", "--format=%ct", "refs/heads/" + branch)
+        push = self._git("reflog", "show", "--date=unix", "--format=%gd", "-1", "refs/remotes/origin/" + branch)
+        out = [int(log.stdout.strip())] if log is not None and log.stdout.strip().isdigit() else []
+        return max(out + [int(x) for x in re.findall(r"@\{(\d+)\}\s*$", push.stdout.strip())] if push is not None else out, default=0)
 
     def queue_lines(self):
         try:
@@ -176,13 +188,18 @@ class Source:
         Named by a live queue line: a branch item. Named by none: a leftover. Held: stacked on another unpushed branch or an open PR,
         an unresolved [wait], a ruling that resolves."""
         r = self._git("for-each-ref", "refs/heads", "--format=%(refname:short)|%(objectname)|%(committerdate:unix)", slow=True)
+        if r is None or r.returncode != 0:
+            raise RuntimeError("git for-each-ref failed")
         mine = {}
-        for row in (r.stdout.splitlines() if r is not None else []):
+        for row in r.stdout.splitlines():
             b, _, rest = row.partition("|")
             sha, _, ts = rest.partition("|")
             if b in ("main", "HEAD") or b.startswith(tuple(self.c["skip_prefixes"])) or not ts.isdigit():
                 continue
-            own = set((self._git("rev-list", b, "--not", "--remotes", slow=True).stdout or "").split())
+            rl = self._git("rev-list", b, "--not", "--remotes", slow=True)
+            if rl is None or rl.returncode != 0:
+                raise RuntimeError("git rev-list failed for " + b)
+            own = set(rl.stdout.split())
             if own:
                 mine[b] = (sha, int(ts), own)
         out = []
@@ -244,13 +261,13 @@ class Source:
         prs = self.open_prs()
         open_nums = None if prs is None else {p["number"] for p in prs}
         if prs is None:
-            failed.append("open PR read")
-        for name, fn in (("stale PR check", lambda: self.stale_prs(now, prs or [], lines)),
+            failed.append("stale PR check: open PR list unreadable or truncated")
+        for name, fn in (("stale PR check", lambda: self.stale_prs(now, prs, lines) if prs is not None else []),
                          ("unpushed branch check", lambda: self.unpushed_branches(now, lines, open_nums)),
                          ("uncollected run check", lambda: self.uncollected_runs(now)),
                          ("coordinator wait check", lambda: self.coordinator_waits(lines))):
             try:
-                items += fn()
+                items += [dict(i, collector=name) for i in fn()]
             except Exception as e:
                 failed.append("%s: %s" % (name, str(e)[:100]))
         return {"items": items, "suppressed": self.sup, "failed": failed}

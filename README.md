@@ -50,11 +50,11 @@
 ## 安装
 
 ```bash
-mkdir -p ~/.claude/local-plugins && cp -R plugins/. ~/.claude/local-plugins/
+mkdir -p ~/.claude/local-plugins ~/.claude/hooks ~/.claude/tools && cp -R plugins/. ~/.claude/local-plugins/
 cp hooks/*.py ~/.claude/hooks/
 cp tools/*.py tools/codex-sandbox-deny.txt ~/.claude/tools/
 cp -R tools/work_sources ~/.claude/tools/
-mkdir -p ~/.claude/work-owed && cp config/work-owed.example.json ~/.claude/work-owed/config.json
+mkdir -p ~/.claude/work-owed/runs && cp -n config/work-owed.example.json ~/.claude/work-owed/config.json
 cp config/statusline.py ~/.claude/
 ```
 
@@ -85,7 +85,8 @@ cp config/statusline.py ~/.claude/
 - 释放：只有守卫自己能核实的状态变化才释放一项：提交或推送、合并、关闭、标记 ready、新的 head、分支被删、运行开始或退役。消息、队列备注、台账行都不释放。
 - 交接：运行目录里的 `CLAIMED` 文件写入新负责人，阻拦随之转给新负责人。负责人在停止时即时解析，不读报告里旧的标注。
 - 等待：`[wait]` 行只在依赖未解决时有效（依赖是开着的 PR、没标 done 的队列行；PR 状态读不到时按未解决处理）。`[later]` 行引用一个有效的 `ruling:<id>` 时，其分支被搁置。
-- 上限：一轮内拒绝超过 `refusal_cap` 次后放行这次停止，但该项标为已升级，之后每一轮停止都会再次被拒绝，直到它动起来。
+- 上限：一轮内拒绝超过 `refusal_cap` 次后放行这次停止，但该项标为已升级，之后每一轮停止都会再次被拒绝，直到它动起来。计数写不进去时，同一轮的续停直接放行，新的一轮仍然拒绝。
+- 读取失败不丢项：来源某个采集器失败时，报告保留它上一轮的项并标 `unverified`，在 `suppressed` 里列出。
 - 可见性：报告里的 `suppressed` 列出所有被隐藏的项和原因，`escalations` 列出所有升级项。
 - 年龄：从首次看到起算（`age_min`），`minutes` 是来源报告的距上次动作的时间。
 - 未知不放行：`gh` 或 `git` 读取失败时来源返回 `None` 或 `0`，该项保持阻拦。守卫自身异常时放行并记入 `guard-errors.log`，报告列在 `suppressed`。
@@ -99,7 +100,7 @@ cp config/statusline.py ~/.claude/
 
 ### 配置（都是普通配置，有默认值）
 
-`state_dir`、`report`、`runs_dir`、`source`、`fallback_role`、`routing`（按工作项类型分发：`rules` 里 `match` 文字出现在路由键中则用该 `role`，否则用 `default`）、`refusal_cap`（3）、`refusal_window_cap`（9）、`repeat_min`（20）、`report_stale_min`（40）、`branch_min_age_min`（60，分支和遗留项从首次看到起算）、`seen_keep_min`（45）。示例来源的 `gh_queue` 段：`repo`、`clone`、`queue_file`、`rulings_file`、`stale_pr_min`、`unpushed_min`、`uncollected_min`、`run_start_grace_min`、`gh_budget_s`（8）、`git_budget_s`（5）。
+`state_dir`、`report`、`runs_dir`、`source`、`fallback_role`、`routing`（按工作项类型分发：`rules` 里 `match` 文字出现在路由键中则用该 `role`，否则用 `default`）、`refusal_cap`（3，一轮内最多拒绝的次数）、`stop_budget_s`（20，一次停止用于核实的总时间，超出的项按「无法核实」拒绝而不是放行）、`report_stale_min`（40）、`branch_min_age_min`（60，分支和遗留项从首次看到起算）、`seen_keep_min`（45）。示例来源的 `gh_queue` 段：`repo`、`clone`、`queue_file`、`rulings_file`、`stale_pr_min`、`unpushed_min`、`uncollected_min`、`run_start_grace_min`、`gh_budget_s`（8）、`git_budget_s`（5）。
 
 守卫在停止时会调用来源的 `pr_state`、`branch_tip`、`branch_activity`。这些调用的超时之和要明显小于 hook 超时（示例为 30 秒），否则 hook 被杀掉就无法拒绝。
 
@@ -117,6 +118,14 @@ cp config/statusline.py ~/.claude/
 示例来源读取的队列文件，每行一项：`<id>. [<标记> <目标>] {k=v} <时间> (<角色>): <备注> | <更早的备注>`。标记为 `run`、`wait`、`ask`（等协调者回答）、`later`、`done`；目标是 `#N`（PR）或别的行 id。运行目录 `runs_dir/<名字>/` 里：`run-meta.json` 含 `branch`、`started`、`ended_at`（epoch 秒）；`CLAIMED` 写当前负责人，交接就是改写它；`RETIRED` 或 `STOPPED` 表示这次运行已退役。
 
 示例来源没有做的事：不设置 `busy`（守卫支持，来源可自行设置）；`[wait]` 只搁置分支，不搁置 PR；没有唤醒、心跳、合并队列搁置和运行事件上报。
+
+### 运行前必须具备
+
+- 已登录的 `gh`（`gh auth status` 通过），以及 `gh_queue.repo` 对应仓库的本地克隆 `gh_queue.clone`。
+- 配置文件 `~/.claude/work-owed/config.json`（或 `WORK_OWED_CONFIG`）：`repo`、`clone`、`queue_file`、`runs_dir` 要改成自己的值；`rulings_file` 可选，不存在即没有有效裁定。
+- 队列文件 `queue_file` 和运行目录 `runs_dir`（安装命令已建好 `runs`，队列文件由你维护）。
+- 每个会话的环境变量 `CLAUDE_CODE_SESSION_ID`，并已用 `--role` 登记角色；没有登记会话的角色，其项落到 `fallback_role`。
+- 报告生成器已运行过一次（守卫只读报告），并在 `state_dir` 建了 `ENFORCE-ON`（不建则只写日志）。
 
 ### 注册
 
