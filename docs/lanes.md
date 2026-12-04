@@ -32,9 +32,17 @@
 通用规则：
 
 - 一个工作项同一时刻只有一个负责人。
-- 交接只用可核实的动作：改写运行目录里的 `CLAIMED`，或更新队列行。一条消息不算交接。
+- 交接只用可核实的动作。运行的交接必须改写该运行目录里的 `CLAIMED`（守卫先看 `CLAIMED`，再看 `run-meta.json` 的 owner，队列行不能转移运行）；只有归属由队列控制的项，才改队列行。一条消息不算交接。
 - 一个 lane 遇到不属于自己的项，转给路由指定的角色，不自己做。
 - 报告写在最终消息里，需要保存的文字交给项目的记录系统。
+
+## 谁来决定开哪些 lane
+
+开哪些 lane 由负责的协调者会话决定，不每次问用户。用户已长期批准这一做法，并可随时推翻。
+
+- 每个项目或阶段开始时，协调者按 `templates/lanes/lane-plan.md` 提出 lane 方案：角色、用途、中英双语标题（如 `lane: codex-manager (Codex 派发 / Codex dispatch)`）、模型和推理强度，然后直接启动这些 lane。
+- 方案用中文或英文给出均可，写进项目的记录系统，不另建文件。
+- 用户改了方案，以用户的为准；协调者按改后的方案增减 lane。
 
 ## 项目如何选角色
 
@@ -47,7 +55,7 @@
 
 1. 会话标题用 `lane: <role> (<用途>)`，或在环境里设 `LANE_ROLE=<role>`。
 2. 在 `settings.json` 里加 SessionStart hook（示例见 `config/settings.example.json` 的 `SessionStart` 段）。会话启动时 `tools/lane-register.py` 取 hook 输入里的 `session_id`，角色按 `--role`、`LANE_ROLE`、会话标题的顺序取第一个非空的，写入 `roles.json`。标题从 hook 输入的 `transcript_path` 里最新的 `custom-title` 读取。
-3. 写入先加文件锁，再写临时文件并 `os.replace`，其他角色的条目原样保留。取不到角色的普通会话什么也不写。
+3. `roles.json` 存在但不是带 `roles` 映射的对象时，`lane-register.py` 拒绝写入并退出 2，原文件不动。写入先加文件锁，再写临时文件并 `os.replace`，其他角色的条目原样保留。取不到角色的普通会话什么也不写。
 4. 把 `templates/lanes/<role>.md` 作为该会话的第一条消息。
 5. 随时运行 `python3 tools/lane-register.py --check`：列出路由和 `fallback_role` 引用了、但没有登记会话的角色；有遗漏时退出码为 1。
 
@@ -57,14 +65,14 @@
 
 ## 收尾
 
-触发：用量达到配置的百分比（`tools/usage-threshold-warn.py` 读 `seven_day.used_percentage`，达到阈值退出码为 3，可由定时任务或状态栏调用），或用户下令。
+触发：用量达到配置的百分比（`tools/usage-threshold-warn.py` 读 `rate_limits.seven_day.used_percentage`，兼容根上的 `seven_day.used_percentage`，达到阈值退出码为 3，可由定时任务或状态栏调用），或用户下令。
 
 `python3 tools/lane-wind-down.py [--dry-run]`（默认就是 dry run，不写任何文件；路径和过期时间读守卫的配置 `WORK_OWED_CONFIG`）输出：
 
-1. 协调者要自己停的定时任务和监控。工具不能调用 harness 的工具，只列出来；用 `--cron`、`--monitor` 补上具体名称。
-2. 发给每个已登记 lane（不含协调者自己）的停止消息：只做手上的活，不开新工作，没开始的包保持等待。
-3. 恢复记录骨架：已知部分（要重启的 lane、收尾时仍欠的项）已填，链顺序、待决问题、分诊进度留 `TODO` 由协调者填。默认只打印；加 `--apply --resume-file <路径>` 才写文件。
-4. 仍欠的工作：读 `work-owed-watch.py` 写的 `report.json`。报告缺失或超过 40 分钟，明确标为未知，不当作没有。
+1. 协调者要自己做的事：先建 `HOLD-DISPATCH`（在派工守卫的状态目录下，否则 Stop hook 仍会要求派新活），再取消定时任务、停监控；恢复时删除 `HOLD-DISPATCH`。工具不能调用 harness 的工具，只列出来；用 `--cron`、`--monitor` 补上具体名称。
+2. 发给每个已登记会话（同一会话只列一行，持有协调者角色的会话不列）的停止消息；`roles.json` 读不出来时标为 `RECIPIENTS UNKNOWN`，先修复或手工逐个通知，不当作没有 lane：只做手上的活，不开新工作，没开始的包保持等待。
+3. 恢复记录骨架：已知部分（要重启的 lane、收尾时仍欠的项）已填，链顺序、待决问题、分诊进度留 `TODO` 由协调者填。默认只打印；加 `--apply --resume-file <路径>` 才写文件，目标文件已存在时拒绝覆盖（退出 2），确要替换再加 `--overwrite`。
+4. 仍欠的工作：读 `work-owed-watch.py` 写的 `report.json`。报告缺失、过期，或报告的 `suppressed` 里有采集器失败，明确标为未知，不当作没有；带 `unverified` 的项会标出。
 5. 确认清单：每个 lane 回复 idle，或它剩下的工作已写进恢复记录；上面每个项都有负责人。
 
 协调者按输出执行：取消定时任务、停监控、逐个发送停止消息、把恢复记录交给记录系统，最后确认没有 lane 还在工作。恢复时按恢复记录重启 lane，再取消停止状态。

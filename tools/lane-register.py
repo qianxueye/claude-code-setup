@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import importlib.util
 import json
 import os
 import re
@@ -14,22 +15,25 @@ import sys
 import tempfile
 import time
 
-TITLE = re.compile(r"lane:\s*([A-Za-z0-9][A-Za-z0-9_.-]*)", re.I)
+HERE = os.path.dirname(os.path.abspath(__file__))
+GUARD = os.environ.get("WORK_OWED_GUARD") or os.path.join(HERE, "..", "hooks", "work-owed-guard.py")
+TITLE = re.compile(r"(?<![A-Za-z0-9])lane:\s*([A-Za-z0-9][A-Za-z0-9_.-]*)", re.I)
+
+
+def guard_cfg():
+    """The stop guard's own config (paths, routing, fallback_role with its defaults), read through the guard module."""
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location("work_owed_guard", GUARD)
+    g = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(g)
+    return g.cfg()
 
 
 def state_dir():
-    """Directory holding roles.json: LANE_STATE_DIR, else the work-owed config's state_dir, else ~/.claude/work-owed."""
+    """Directory holding roles.json: LANE_STATE_DIR, else the guard config's state_dir."""
     if os.environ.get("LANE_STATE_DIR"):
         return os.path.expanduser(os.environ["LANE_STATE_DIR"])
-    cfg = os.environ.get("WORK_OWED_CONFIG") or os.path.expanduser("~/.claude/work-owed/config.json")
-    try:
-        with open(cfg) as f:
-            sd = json.load(f).get("state_dir")
-        if sd:
-            return os.path.expanduser(sd)
-    except (OSError, ValueError, AttributeError):
-        pass
-    return os.path.expanduser("~/.claude/work-owed")
+    return guard_cfg()["state_dir"]
 
 
 def role_from_title(title):
@@ -66,13 +70,14 @@ def read_hook_input(stream):
 
 
 def resolve(args, env, hook):
-    """(role, session id, source of the role); the explicit flag wins, then env, then the title."""
+    """(role, session id, source of the role); the explicit flag wins, then env, then the title (read only when needed)."""
     sid = args.session or hook.get("session_id") or env.get("CLAUDE_CODE_SESSION_ID", "")
-    title = args.title or env.get("LANE_SESSION_TITLE") or title_from_transcript(hook.get("transcript_path")) or ""
-    for src, val in (("--role", args.role), ("LANE_ROLE", env.get("LANE_ROLE", "")), ("title", role_from_title(title))):
+    for src, val in (("--role", args.role), ("LANE_ROLE", env.get("LANE_ROLE", ""))):
         if val:
             return val.strip(), sid, src
-    return "", sid, ""
+    title = args.title or env.get("LANE_SESSION_TITLE") or title_from_transcript(hook.get("transcript_path")) or ""
+    role = role_from_title(title)
+    return (role, sid, "title") if role else ("", sid, "")
 
 
 def register(roles_path, role, session, now=None):
@@ -87,10 +92,10 @@ def register(roles_path, role, session, now=None):
             doc = {}
         except (OSError, ValueError) as e:
             raise RuntimeError("roles.json is unreadable, refusing to overwrite it: %s" % e)
-        roles = doc.get("roles") if isinstance(doc, dict) and isinstance(doc.get("roles"), dict) else {}
+        if not isinstance(doc, dict) or not isinstance(doc.get("roles", {}), dict):
+            raise RuntimeError("roles.json is not a registry object with a roles map, refusing to overwrite it")
+        roles = doc.setdefault("roles", {})
         roles[role] = {"session": session, "at": now if now is not None else time.time()}
-        doc = dict(doc) if isinstance(doc, dict) else {}
-        doc["roles"] = roles
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(roles_path) or ".", prefix=".roles.")
         with os.fdopen(fd, "w") as f:
             json.dump(doc, f, indent=1)
@@ -137,11 +142,10 @@ def main(argv=None, env=None, stdin=None):
     p.add_argument("--state-dir")
     p.add_argument("--check", action="store_true", help="list roles referenced by routing but not registered; exit 1 if any")
     a = p.parse_args(argv)
-    sd = os.path.expanduser(a.state_dir) if a.state_dir else state_dir()
-    roles_path = os.path.join(sd, "roles.json")
     if a.check:
-        cfg_path = env.get("WORK_OWED_CONFIG") or os.path.join(sd, "config.json")
-        missing = unregistered(load_json(cfg_path), load_json(roles_path))
+        sd = os.path.expanduser(a.state_dir) if a.state_dir else state_dir()
+        roles_path = os.path.join(sd, "roles.json")
+        missing = unregistered(guard_cfg(), load_json(roles_path))
         for r in missing:
             print("unregistered role: %s" % r)
         if not missing:
@@ -153,8 +157,9 @@ def main(argv=None, env=None, stdin=None):
     if not sid:
         print("lane-register: no session id (CLAUDE_CODE_SESSION_ID, hook input or --session)", file=sys.stderr)
         return 2
+    sd = os.path.expanduser(a.state_dir) if a.state_dir else state_dir()
     try:
-        register(roles_path, role, sid)
+        register(os.path.join(sd, "roles.json"), role, sid)
     except RuntimeError as e:
         print("lane-register: %s" % e, file=sys.stderr)
         return 2

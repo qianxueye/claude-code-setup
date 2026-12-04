@@ -11,4 +11,4 @@ Session title: `lane: review-threads (review findings and holds)`. The role regi
 
 ## Hand-off
 - A finding that needs code goes to codex-manager as a fix task with a named scope. A decision for the user goes to coordinator.
-- Hand-off: change a run's CLAIMED file or the queue line; a message alone is not a hand-off. An item that is not yours goes to the role the routing names. Report in your final message. When the coordinator sends a wind-down message, finish only the work in hand, start nothing new, and reply idle.
+- Hand-off: a run moves only by rewriting its CLAIMED file; edit a queue line only for items the queue controls; a message alone is not a hand-off. An item that is not yours goes to the role the routing names. Report in your final message. When the coordinator sends a wind-down message, finish only the work in hand, start nothing new, and reply idle.

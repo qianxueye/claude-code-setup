@@ -148,8 +148,9 @@ cp config/statusline.py ~/.claude/
 - `docs/lanes.md`：lane 模型、各角色章程（负责什么、绝不做什么、如何交接）、项目如何选角色、启动与收尾流程。
 - `templates/lanes/<role>.md`：每个角色的简报，作为该会话的第一条消息。
 - `tools/lane-register.py`：SessionStart hook。把当前会话登记为角色（角色取自 `--role`、环境变量 `LANE_ROLE` 或标题 `lane: <role>`），原子写入 `roles.json`，保留其他角色；标题从会话记录读取，刚启动的会话可能还没有标题，可靠做法是设 `LANE_ROLE`。`--check` 列出路由引用了但没有登记的角色。`config/settings.example.json` 里有 `SessionStart` 示例。
-- `tools/lane-wind-down.py`：收尾计划，默认 dry run（`--dry-run` 显式写出也可）。列出协调者要停的定时任务和监控、发给每个 lane 的停止消息、恢复记录骨架，并读欠账报告列出仍欠的项。`--apply --resume-file` 才写恢复记录。
-- `tools/usage-threshold-warn.py`：读限额 JSON 的 `seven_day.used_percentage`，达到阈值（默认 85，`LANE_WARN_AT` 可改）退出码为 3。
+- `tools/lane-wind-down.py`：收尾计划，默认 dry run（`--dry-run` 显式写出也可）。列出协调者要停的定时任务和监控、发给每个 lane 的停止消息、恢复记录骨架，并读欠账报告列出仍欠的项。`--apply --resume-file` 才写恢复记录（文件已存在则拒绝，`--overwrite` 才替换）。
+- `templates/lanes/lane-plan.md`：协调者每个项目或阶段提出的 lane 方案模板（中英双语）。
+- `tools/usage-threshold-warn.py`：读限额 JSON 的 `rate_limits.seven_day.used_percentage`（兼容根上的 `seven_day`），达到阈值（默认 85，`LANE_WARN_AT` 可改）退出码为 3。
 - 测试：`python3 -m pytest tools/test_lanes.py`。
 
 ## 本地敏感信息不提交

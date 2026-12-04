@@ -8,6 +8,9 @@ Session title: `lane: coordinator (scheduling)`. It is the fallback_role: items 
 ## Never
 - Bulk implementation or routine searches; work a lane owns.
 
+## Deciding the lanes
+- You decide which lanes to run; do not ask the Owner each time (standing approval, the Owner may override). At the start of each project or phase, fill `templates/lanes/lane-plan.md` (role, purpose, bilingual title, model and effort), record it, then start the lanes.
+
 ## Start
 - Run `python3 tools/lane-register.py --check`; start a session for every role it lists.
 
