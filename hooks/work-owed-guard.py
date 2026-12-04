@@ -6,6 +6,7 @@ Paths, roles, routing and thresholds come from one JSON config (WORK_OWED_CONFIG
 """
 from __future__ import annotations
 
+import calendar
 import datetime
 import hashlib
 import importlib.util
@@ -151,22 +152,54 @@ def _run_meta(item):
     return meta if isinstance(meta, dict) else {}
 
 
-def _transfer(item):
-    """Recipient of the newest structurally valid HANDOFFS.jsonl entry, "" when the run has none (bad lines are skipped)."""
-    d = _run_dir(item)
+def _mtime(path):
     try:
-        with open(os.path.join(d, "HANDOFFS.jsonl")) as fh:
-            lines = fh.read().splitlines()
+        return os.path.getmtime(path)
     except OSError:
-        return ""
-    for ln in reversed(lines):
+        return 0.0
+
+
+def _handoffs(d):
+    """(time, recipient) of every structurally valid HANDOFFS.jsonl row; rows are decoded one by one, so a damaged one is skipped."""
+    try:
+        with open(os.path.join(d, "HANDOFFS.jsonl"), "rb") as fh:
+            rows = fh.read().splitlines()
+    except OSError:
+        return []
+    fallback, out = _mtime(os.path.join(d, "HANDOFFS.jsonl")), []
+    for raw in rows:
         try:
-            to = json.loads(ln).get("to")
+            row = json.loads(raw.decode("utf-8"))
+            to = row.get("to")
         except (ValueError, AttributeError):
             continue
-        if isinstance(to, str) and to.strip():
-            return to.strip()
-    return ""
+        if not (isinstance(to, str) and to.strip()):
+            continue
+        try:
+            at = calendar.timegm(time.strptime(row["at"], "%Y-%m-%dT%H:%M:%SZ"))
+        except (KeyError, TypeError, ValueError):
+            at = fallback
+        out.append((float(at), to.strip()))
+    return out
+
+
+def _newest_owner(item):
+    """The newest ownership record of a run: the run-meta.json owner, a CLAIMED rewrite or a logged hand-off, by time.
+
+    A tie goes to the hand-off log, then CLAIMED, then run-meta. A claim written at launch is older than the run-meta
+    that records the same launch, so it does not outrank a different run-meta owner."""
+    d = _run_dir(item)
+    if not d:
+        return ""
+    found = []
+    owner = _run_meta(item).get("owner")
+    if isinstance(owner, str) and owner.strip():
+        found.append((_mtime(os.path.join(d, "run-meta.json")), 0, owner.strip()))
+    claim = _claim(item)
+    if claim:
+        found.append((_mtime(os.path.join(d, "CLAIMED")), 1, claim))
+    found += [(at, 2, to) for at, to in _handoffs(d)]
+    return max(found)[2] if found else ""
 
 
 def _route(kind, key):
@@ -181,16 +214,15 @@ def _route(kind, key):
 def owner_of(item):
     """The single owner (a role or a session id) of one item; an owner with no live session falls to fallback_role.
 
-    Resolved at stop time: a hand-off (a HANDOFFS.jsonl entry, else a rewritten CLAIMED file) moves the block to the new owner;
-    without a recorded transfer the run-meta.json owner is the next source, as `codex-local.py report` reads it."""
+    Resolved at stop time: the newest of the run-meta.json owner, a rewritten CLAIMED file and a logged hand-off owns the run,
+    as `codex-local.py report` reads it; when that owner has no live session the block takes the hint, the routing default or the fallback."""
     fallback, roles, live = cfg()["fallback_role"], _roles(), live_sessions()
     if item.get("kind") == "wait":
         return fallback
     meta = _run_meta(item)
     key = item.get("route_key") or meta.get("host") or item.get("branch") or ""
-    moved = _transfer(item)   # a recorded transfer stands even when its recipient is gone: the stale claim is not revived
-    meta_owner = meta.get("owner") if isinstance(meta.get("owner"), str) else ""
-    for label in ((moved,) if moved else (_claim(item), meta_owner)) + (item.get("owner_hint"), _route(item.get("kind"), key)):
+    newest = _newest_owner(item)   # the newest record stands even when its recipient is gone: an older owner is not revived
+    for label in ((newest,) if newest else ()) + (item.get("owner_hint"), _route(item.get("kind"), key)):
         sid = _session_of(label, roles)
         if label and sid and sid in live:
             return label
