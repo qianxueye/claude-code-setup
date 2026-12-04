@@ -229,9 +229,25 @@ def test_a_run_without_a_claim_belongs_to_its_run_meta_owner_not_the_routing_def
     assert g.owner_of(_owner_run(tmp, **{"run-meta.json": {"owner": S2, "claude_session": S1}})) == S2
 
 
-def test_a_run_meta_owner_is_read_as_its_first_token_like_a_claim(env):
+def test_a_registered_role_name_with_spaces_keeps_its_exact_spelling_and_a_shorter_role_is_not_confused_with_it(env):
     g, w, tmp = env
-    assert g.owner_of(_owner_run(tmp, **{"run-meta.json": {"owner": " " + S2 + " "}})) == S2
+    s3 = "33333333-3333-3333-3333-333333333333"
+    roles = json.loads((tmp / "roles.json").read_text())
+    roles["roles"]["release ops"] = {"session": S2}
+    roles["roles"]["release"] = {"session": s3}
+    roles["roles"][" lane-2 "] = {"session": s3}
+    (tmp / "roles.json").write_text(json.dumps(roles))
+    assert g.owner_of(_owner_run(tmp, **{"run-meta.json": {"owner": "release ops"}})) == "release ops"
+    (tmp / "runs" / "r1" / "run-meta.json").write_text(json.dumps({"owner": " lane-2 "}))
+    assert g.owner_of({"id": "run:r1", "kind": "run", "task": "r1"}) == " lane-2 "
+
+
+def test_a_padded_label_whose_exact_role_has_no_session_is_trimmed_to_the_real_role(env):
+    g, w, tmp = env
+    roles = json.loads((tmp / "roles.json").read_text())
+    roles["roles"][" lane-2 "] = {}
+    (tmp / "roles.json").write_text(json.dumps(roles))
+    assert g.owner_of(_owner_run(tmp, **{"run-meta.json": {"owner": " lane-2 "}})) == "lane-2"
 
 
 def test_a_session_id_with_a_trailing_newline_in_run_meta_resolves_to_that_session(env):

@@ -171,7 +171,8 @@ def owner_of(item):
     meta = _run_meta(item)
     key = item.get("route_key") or meta.get("host") or item.get("branch") or ""
     raw = meta.get("owner") if isinstance(meta.get("owner"), str) else ""
-    recorded = (raw.split() or [""])[0]   # the first token, as the CLAIMED reader takes it
+    entry = roles.get(raw)   # one registry snapshot: a registered role keeps its exact spelling (names may hold spaces), anything else is trimmed
+    recorded = raw if isinstance(entry, dict) and entry.get("session") else raw.strip()
     # A claim is the recorded hand-off and stands alone (a gone recipient takes the fallback); without one the run-meta owner is next.
     for label in (_claim(item) or recorded, item.get("owner_hint"), _route(item.get("kind"), key)):
         sid = _session_of(label, roles)
