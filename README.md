@@ -24,11 +24,13 @@
   - 在 `DISPATCH_GUARD_STATE_DIR` 下建 `HOLD-DISPATCH` 文件即可停止拦截；周用量到 99% 也会放行。
   - `--heartbeat` 给定时任务用：输出 `OK`，或 `WAKE` 加要唤醒的会话。
   - 路径可用 `DISPATCH_GUARD_STATE_DIR`、`DISPATCH_GUARD_REPORT`、`DISPATCH_GUARD_RATE_FILE`、`DISPATCH_GUARD_LOG` 覆盖。
+- `work-owed-guard.py`：欠账 Stop 守卫，见下文「欠账 Stop 守卫」。
 - `tests/`：hook 的测试，单独能跑。
 
 ### 派工给 Codex `tools/` 和 `skills/`
 - `codex-local.py`：把任务派给本机或 SSH 节点上的 Codex，之后收报告、提交改动。
   - 每次派工在开始和结束时各写一条运行上报到 `INFLIGHT_EVENTS_DIR`（默认 `~/.cache/inflight/events`），供 inflight 看板的采集器读取；写入失败不影响派工。
+- `work-owed-watch.py`、`work_sources/gh_queue.py`：欠账守卫的报告生成器和一个示例工作来源（`gh` 加队列文件）。
 - `codex-stall-watch.py`：Codex 卡住时发现并处理。
 - `node-check.py`：在空闲的构建节点上跑定向测试、预检和前端检查。节点名用 `NODE_CHECK_NODES`（逗号分隔）、本机名用 `NODE_CHECK_LOCAL` 设定。
   - 每次运行在同步前清理该节点的工作目录：删除闲置超过 `NODE_CHECK_WT_IDLE_HOURS`（默认 12）小时的目录；剩余空间低于 `NODE_CHECK_WT_MIN_FREE_GB`（默认 100）GB 时，从最久未用的开始删。当前运行和其他运行正在用的目录不删。
@@ -38,6 +40,7 @@
 
 ### 配置 `config/`
 - `statusline.py`、`statusline-command.sh`：状态栏。
+- `work-owed.example.json`：欠账守卫的配置示例。
 - `settings.example.json`：主题、状态栏、hooks 和插件启用项的示例，自己合并进 `~/.claude/settings.json`。
 
 ### 脚本 `scripts/`
@@ -50,6 +53,8 @@
 mkdir -p ~/.claude/local-plugins && cp -R plugins/. ~/.claude/local-plugins/
 cp hooks/*.py ~/.claude/hooks/
 cp tools/*.py tools/codex-sandbox-deny.txt ~/.claude/tools/
+cp -R tools/work_sources ~/.claude/tools/
+mkdir -p ~/.claude/work-owed && cp config/work-owed.example.json ~/.claude/work-owed/config.json
 cp config/statusline.py ~/.claude/
 ```
 
@@ -69,6 +74,63 @@ cp config/statusline.py ~/.claude/
 带 `--base` 的任务从该提交提取模块说明，写入 `structure-rules.log`，并在本机和节点的任务提示里附上检查命令。节点会收到同一份日志。省略 `structure` 即跳过这一步。
 
 用 `codex-local.py static-checks --repo project-a --wt <dir>` 列出命令。加 `--run` 会在该目录依次执行，优先使用 `.venv/bin/python`，否则用 `python3`。输出包含每条命令的退出码和耗时，任一检查失败时命令退出码为 1。
+
+## 欠账 Stop 守卫
+
+会话停下之前，检查它名下有没有超期未动的工作项，有就拒绝结束这一轮。
+
+### 设计
+
+- 工作项：已结束但没收的运行、停滞的 PR、没推送的分支、没有队列行的遗留分支、等协调者回答的队列项。每个工作项只有一个负责人（角色或会话 id）。
+- 释放：只有守卫自己能核实的状态变化才释放一项：提交或推送、合并、关闭、标记 ready、新的 head、分支被删、运行开始或退役。消息、队列备注、台账行都不释放。
+- 交接：运行目录里的 `CLAIMED` 文件写入新负责人，阻拦随之转给新负责人。负责人在停止时即时解析，不读报告里旧的标注。
+- 等待：`[wait]` 行只在依赖未解决时有效（依赖是开着的 PR、没标 done 的队列行；PR 状态读不到时按未解决处理）。`[later]` 行引用一个有效的 `ruling:<id>` 时，其分支被搁置。
+- 上限：一轮内拒绝超过 `refusal_cap` 次后放行这次停止，但该项标为已升级，之后每一轮停止都会再次被拒绝，直到它动起来。
+- 可见性：报告里的 `suppressed` 列出所有被隐藏的项和原因，`escalations` 列出所有升级项。
+- 年龄：从首次看到起算（`age_min`），`minutes` 是来源报告的距上次动作的时间。
+- 未知不放行：`gh` 或 `git` 读取失败时来源返回 `None` 或 `0`，该项保持阻拦。守卫自身异常时放行并记入 `guard-errors.log`，报告列在 `suppressed`。
+
+### 文件
+
+- `hooks/work-owed-guard.py`：Stop hook。`--role NAME` 把当前会话（`CLAUDE_CODE_SESSION_ID`）登记为角色 NAME。
+- `tools/work-owed-watch.py`：按定时（5 到 15 分钟）运行，调用工作来源，写出报告。`--report` 只打印，不写状态。
+- `tools/work_sources/gh_queue.py`：示例工作来源。
+- `config/work-owed.example.json`：配置示例，复制为 `~/.claude/work-owed/config.json`，或用 `WORK_OWED_CONFIG` 指定路径。
+
+### 配置（都是普通配置，有默认值）
+
+`state_dir`、`report`、`runs_dir`、`source`、`fallback_role`、`routing`（按工作项类型分发：`rules` 里 `match` 文字出现在路由键中则用该 `role`，否则用 `default`）、`refusal_cap`（3）、`refusal_window_cap`（9）、`repeat_min`（20）、`report_stale_min`（40）、`branch_min_age_min`（60，分支和遗留项从首次看到起算）、`seen_keep_min`（45）。示例来源的 `gh_queue` 段：`repo`、`clone`、`queue_file`、`rulings_file`、`stale_pr_min`、`unpushed_min`、`uncollected_min`、`run_start_grace_min`、`gh_budget_s`（8）、`git_budget_s`（5）。
+
+守卫在停止时会调用来源的 `pr_state`、`branch_tip`、`branch_activity`。这些调用的超时之和要明显小于 hook 超时（示例为 30 秒），否则 hook 被杀掉就无法拒绝。
+
+`state_dir` 下的开关文件：`ENFORCE-ON` 存在时才真正拒绝（缺失时只写日志 `would-refuse`）；`HOLD` 存在时暂停全部拒绝。
+
+### 工作来源接口
+
+`source` 指向一个 Python 文件，里面的 `Source(cfg)` 提供：
+
+- `collect(now)`：返回 `{"items": [...], "suppressed": [(规则, 项)], "failed": [采集器名]}`。项含 `id`、`kind`（`run`、`pr`、`branch`、`leftover`、`wait`）、`minutes`、`branch`、`sha`、`pr`、`head`、`draft`、`busy`、`owner_hint`、`route_key`、`next`。
+- `pr_state(number)`：`{"state": "OPEN"|"CLOSED", "isDraft", "headRefOid"}`，未知返回 `None`。
+- `branch_tip(branch)`：sha；分支已不存在返回 `""`；未知返回 `None`。
+- `branch_activity(branch)`：最新提交或推送的 epoch 秒，未知返回 `0`。
+
+示例来源读取的队列文件，每行一项：`<id>. [<标记> <目标>] {k=v} <时间> (<角色>): <备注> | <更早的备注>`。标记为 `run`、`wait`、`ask`（等协调者回答）、`later`、`done`；目标是 `#N`（PR）或别的行 id。运行目录 `runs_dir/<名字>/` 里：`run-meta.json` 含 `branch`、`started`、`ended_at`（epoch 秒）；`CLAIMED` 写当前负责人，交接就是改写它；`RETIRED` 或 `STOPPED` 表示这次运行已退役。
+
+示例来源没有做的事：不设置 `busy`（守卫支持，来源可自行设置）；`[wait]` 只搁置分支，不搁置 PR；没有唤醒、心跳、合并队列搁置和运行事件上报。
+
+### 注册
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "/usr/bin/python3 $HOME/.claude/hooks/work-owed-guard.py", "timeout": 30}]}
+    ]
+  }
+}
+```
+
+每个会话在开始时运行一次 `python3 ~/.claude/hooks/work-owed-guard.py --role <角色名>`。报告生成器用 cron 或 launchd 定时运行 `python3 ~/.claude/tools/work-owed-watch.py`。测试：`python3 -m pytest hooks/tests/test_work_owed.py`。
 
 ## 本地敏感信息不提交
 

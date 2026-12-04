@@ -1,0 +1,256 @@
+"""Example work source for the work-owed gate: open PRs from `gh`, local git branches, run directories and a queue file.
+
+Interface and queue-file format: README section "欠账 Stop 守卫". Unknown never releases: a failed read returns None or 0.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+
+LINE = re.compile(r"^\s*-?\s*(\S+)\. \[(\w+)([^\]]*)\]\s*(\{[^}]*\})?\s*(.*)$")
+NOTE_OWNER = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\dZ \(([a-z][a-z0-9-]*)\)")
+RULING = re.compile(r"\bruling:([\w.-]+)")
+DEFAULTS = {
+    "repo": "your-account/your-repo",  # gh -R value
+    "clone": "",  # local clone used for branch reads; empty means the current directory
+    "queue_file": "",
+    "rulings_file": "",  # JSON list of ruling ids that currently resolve
+    "gh_budget_s": 8,  # timeout of the gh call; the gate runs it, so keep it well under the hook timeout
+    "git_budget_s": 5,  # timeout of each git call the gate makes
+    "stale_pr_min": 60,  # minutes without a head commit or push before an open PR is stale
+    "unpushed_min": 60,  # minutes since the last commit before a committed, unpushed branch is owed
+    "uncollected_min": 15,  # minutes a finished run may wait for collection
+    "run_start_grace_min": 90,  # a run started on a PR holds it this long, once; it never resets the PR's age
+    "skip_prefixes": ["batch/", "backup/", "verify/"],
+}
+
+
+def _names(text, names):
+    return any(re.search(r"(?<![\w/.#-])" + re.escape(n) + r"(?![\w/-])", text) for n in names if n)
+
+
+class Source:
+    def __init__(self, cfg):
+        self.c = dict(DEFAULTS, **(cfg.get("gh_queue") or {}))
+        for k in ("clone", "queue_file", "rulings_file"):
+            self.c[k] = os.path.expanduser(self.c[k])
+        self.runs_dir = cfg.get("runs_dir") or ""
+        self._prs = "unread"
+        self.sup = []
+
+    def _run(self, argv, timeout=30):
+        try:
+            return subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    def _git(self, *args, slow=False):
+        return self._run(["git", "-C", self.c["clone"] or ".", *args], 60 if slow else self.c["git_budget_s"])
+
+    def open_prs(self):
+        """Open PRs from one gh call per process; None when gh failed or its output is unreadable (unknown, never "all closed")."""
+        if self._prs == "unread":
+            r = self._run(["gh", "pr", "list", "-R", self.c["repo"], "--state", "open", "--limit", "300", "--json",
+                           "number,isDraft,headRefOid,headRefName,createdAt,baseRefName"], self.c["gh_budget_s"])
+            try:
+                rows = json.loads(r.stdout) if r is not None and r.returncode == 0 else None
+            except ValueError:
+                rows = None
+            self._prs = rows if isinstance(rows, list) else None
+        return self._prs
+
+    def pr_state(self, number):
+        prs = self.open_prs()
+        if prs is None:
+            return None
+        return next((dict(p, state="OPEN") for p in prs if p["number"] == int(number)), {"state": "CLOSED"})
+
+    def branch_tip(self, branch):
+        r = self._git("rev-parse", "--verify", "-q", "refs/heads/" + branch)
+        return None if r is None else r.stdout.strip() if r.returncode == 0 else "" if r.returncode == 1 else None
+
+    def branch_activity(self, branch):
+        out = []
+        for args in (("log", "-1", "--format=%ct", "refs/heads/" + branch),
+                     ("reflog", "show", "--date=unix", "--format=%gd", "-1", "refs/remotes/origin/" + branch)):
+            r = self._git(*args)
+            out += [int(d) for d in re.findall(r"\d{10}", r.stdout)] if r is not None else []
+        return max(out, default=0)
+
+    def queue_lines(self):
+        try:
+            with open(self.c["queue_file"]) as fh:
+                return fh.read().splitlines()
+        except OSError:
+            return []
+
+    def ruling_current(self, rid):
+        try:
+            with open(self.c["rulings_file"]) as fh:
+                return rid in json.load(fh)
+        except (OSError, ValueError, TypeError):
+            return False
+
+    def wait_holds(self, line, lines, open_nums):
+        """True while a [wait] line names a dependency that is unresolved: an open PR or a queue line not marked done.
+
+        open_nums None (unknown) holds, because unknown never releases a wait."""
+        m = LINE.match(line)
+        if not m or m.group(2) != "wait":
+            return False
+        targets = m.group(3).split()
+        prs = {int(t[1:]) for t in targets if re.fullmatch(r"#\d+", t)}
+        ids = [t for t in targets if not t.startswith("#")]
+        open_ids = {x.group(1) for x in map(LINE.match, lines) if x and x.group(2) != "done"}
+        return any(t in open_ids for t in ids) or (bool(prs) and (open_nums is None or bool(prs & set(open_nums))))
+
+    def deferred_by(self, lines, names):
+        """Rule text when a [later] line naming the branch cites a ruling that resolves in its newest note, else ''."""
+        for line in lines:
+            m = LINE.match(line)
+            if m and m.group(2) == "later" and _names(line, names):
+                for rid in RULING.findall(m.group(5).split(" | ")[0]):
+                    if self.ruling_current(rid):
+                        return "deferred by ruling " + rid
+        return ""
+
+    def run_starts(self):
+        """(branch, job, started epoch) for every run directory with a run-meta.json."""
+        out = []
+        try:
+            names = os.listdir(self.runs_dir)
+        except OSError:
+            return out
+        for n in names:
+            try:
+                with open(os.path.join(self.runs_dir, n, "run-meta.json")) as fh:
+                    m = json.load(fh)
+                out.append((m.get("branch") or "", n, float(m["started"])))
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        return out
+
+    def stale_prs(self, now, prs, lines, runs_started=None):
+        """Open PRs with no head commit or push for stale_pr_min minutes, as pr items; held PRs are listed as suppressed."""
+        starts = self.run_starts() if runs_started is None else runs_started
+        by_head = {p["headRefName"]: p for p in prs}
+        last = {}
+        for p in prs:
+            n, br = p["number"], p["headRefName"]
+            named = [x for x in lines if (m := LINE.match(x)) and m.group(2) != "done" and (_names(x, [br]) or re.search(r"\bpr=#%d\b" % n, m.group(4) or ""))]
+            deferred = self.deferred_by(named, [br] + ["#%d" % n])
+            grace = [job for b, job, t in starts if (b == br or job.startswith("%d-" % n)) and (now.timestamp() - t) / 60 < self.c["run_start_grace_min"]]
+            if deferred or grace:
+                self.sup.append((deferred or "run-start grace (%s, %d min)" % (grace[0], self.c["run_start_grace_min"]), "pr:%d" % n))
+                continue
+            ct = self._git("show", "-s", "--format=%ct", p["headRefOid"], slow=True)
+            head = int(ct.stdout.strip()) if ct is not None and ct.stdout.strip().isdigit() else 0
+            try:
+                created = dt.datetime.strptime(p["createdAt"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc).timestamp()
+            except (KeyError, ValueError):
+                created = 0
+            t = max(head, self.branch_activity(br), created)
+            last[n] = (int((now.timestamp() - t) / 60), "head commit or push" if t > created else "PR opened") if t else (None, "no readable progress")
+        stale = {n for n, (m, _) in last.items() if m is None or m > self.c["stale_pr_min"]}
+        out = []
+        for n in sorted(stale):
+            p = next(x for x in prs if x["number"] == n)
+            base = by_head.get(p.get("baseRefName"))
+            if base and base["number"] != n and base["number"] in last:
+                self.sup.append(("waits on %s open PR #%d" % ("a stale" if base["number"] in stale else "a moving", base["number"]), "pr:%d" % n))
+                continue
+            named = [x for x in lines if _names(x, [p["headRefName"]]) or re.search(r"\bpr=#%d\b" % n, x)]
+            owner = next((o.group(1) for x in named if (o := NOTE_OWNER.search(x))), "")
+            out.append({"id": "pr:%d" % n, "kind": "pr", "pr": n, "head": (p.get("headRefOid") or "")[:7], "draft": bool(p.get("isDraft")),
+                        "branch": p["headRefName"], "minutes": last[n][0], "last": last[n][1], "owner_hint": owner,
+                        "next": "PR #%d has no progress (%s): start its round, push, land it or mark it ready; "
+                                "a queue note or a ledger line is no progress" % (n, last[n][1])})
+        return sorted(out, key=lambda x: -(x["minutes"] if x["minutes"] is not None else 10 ** 9))
+
+    def unpushed_branches(self, now, lines, open_nums):
+        """Committed local branches with commits on no remote, older than unpushed_min.
+
+        Named by a live queue line: a branch item. Named by none: a leftover. Held: stacked on another unpushed branch or an open PR,
+        an unresolved [wait], a ruling that resolves."""
+        r = self._git("for-each-ref", "refs/heads", "--format=%(refname:short)|%(objectname)|%(committerdate:unix)", slow=True)
+        mine = {}
+        for row in (r.stdout.splitlines() if r is not None else []):
+            b, _, rest = row.partition("|")
+            sha, _, ts = rest.partition("|")
+            if b in ("main", "HEAD") or b.startswith(tuple(self.c["skip_prefixes"])) or not ts.isdigit():
+                continue
+            own = set((self._git("rev-list", b, "--not", "--remotes", slow=True).stdout or "").split())
+            if own:
+                mine[b] = (sha, int(ts), own)
+        out = []
+        live = [x for x in lines if (m := LINE.match(x)) and m.group(2) != "done"]
+        for b, (sha, ts, own) in mine.items():
+            age = int((now.timestamp() - ts) / 60)
+            if age <= self.c["unpushed_min"]:
+                continue
+            parent = next((c for c, (csha, _, _) in mine.items() if c != b and csha != sha and csha in own), None)
+            if parent:
+                self.sup.append(("built on unpushed branch %s" % parent, "branch:" + b))
+                continue
+            named = [x for x in live if _names(x, [b])]
+            deferred = self.deferred_by(named, [b])
+            stacked = {int(x) for line in named for x in re.findall(r"stacked on #(\d+)", line)} & set(open_nums or ())
+            held = [LINE.match(x).group(1) for x in named if self.wait_holds(x, lines, open_nums)]
+            if deferred or stacked or held:
+                self.sup.append((deferred or ("stacked on open #%d" % min(stacked) if stacked else "wait %s unresolved" % held[0]), "branch:" + b))
+                continue
+            owner = next((o.group(1) for x in named if (o := NOTE_OWNER.search(x))), "")
+            if named:
+                out.append({"id": "branch:" + b, "kind": "branch", "branch": b, "sha": sha, "minutes": age, "owner_hint": owner,
+                            "next": "branch %s is committed but on no remote: push it as a PR (stacked if needed) or fold it" % b})
+            else:
+                out.append({"id": "branch:" + b, "kind": "leftover", "leftover": "no-line", "branch": b, "sha": sha, "minutes": age,
+                            "next": "leftover %s has no queue line: route it in a live queue line with an owner, or push, land or delete it" % b})
+        return sorted(out, key=lambda x: -x["minutes"])
+
+    def uncollected_runs(self, now):
+        """Finished runs (run-meta.json has ended_at) with no RETIRED or STOPPED file and no commit since they ended, older than uncollected_min."""
+        out = []
+        for br, job, _ in self.run_starts():
+            d = os.path.join(self.runs_dir, job)
+            try:
+                with open(os.path.join(d, "run-meta.json")) as fh:
+                    ended = float(json.load(fh).get("ended_at") or 0)
+            except (OSError, ValueError, TypeError):
+                continue
+            if not ended or any(os.path.exists(os.path.join(d, m)) for m in ("RETIRED", "STOPPED")):
+                continue
+            if br and self.branch_activity(br) >= ended:
+                self.sup.append(("branch committed since the run ended", "run:" + job))
+                continue
+            mins = int((now.timestamp() - ended) / 60)
+            if mins >= self.c["uncollected_min"]:
+                out.append({"id": "run:" + job, "kind": "run", "task": job, "branch": br, "minutes": mins,
+                            "next": "collect run %s (%s): review the diff and commit, or hand it off by writing the new owner into %s/CLAIMED" % (job, br, job)})
+        return out
+
+    def coordinator_waits(self, lines):
+        """[ask] lines: queue items that wait on a coordinator answer until the line is marked done or changes mark."""
+        return [{"id": "wait:" + m.group(1), "kind": "wait", "branch": "", "minutes": None,
+                 "next": "queue %s waits on a coordinator answer: answer it in the queue" % m.group(1)}
+                for m in map(LINE.match, lines) if m and m.group(2) == "ask"]
+
+    def collect(self, now):
+        self.sup, items, failed = [], [], []
+        lines = self.queue_lines()
+        prs = self.open_prs()
+        open_nums = None if prs is None else {p["number"] for p in prs}
+        if prs is None:
+            failed.append("open PR read")
+        for name, fn in (("stale PR check", lambda: self.stale_prs(now, prs or [], lines)),
+                         ("unpushed branch check", lambda: self.unpushed_branches(now, lines, open_nums)),
+                         ("uncollected run check", lambda: self.uncollected_runs(now)),
+                         ("coordinator wait check", lambda: self.coordinator_waits(lines))):
+            try:
+                items += fn()
+            except Exception as e:
+                failed.append("%s: %s" % (name, str(e)[:100]))
+        return {"items": items, "suppressed": self.sup, "failed": failed}
