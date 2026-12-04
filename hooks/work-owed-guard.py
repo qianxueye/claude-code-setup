@@ -171,7 +171,7 @@ def owner_of(item):
     meta = _run_meta(item)
     key = item.get("route_key") or meta.get("host") or item.get("branch") or ""
     raw = meta.get("owner") if isinstance(meta.get("owner"), str) else ""
-    recorded = raw if _session_of(raw, roles) else raw.strip()   # an exact registered name first, then the trimmed label
+    recorded = raw if isinstance(roles.get(raw), dict) else raw.strip()   # an exactly registered role name first, then the trimmed label
     # A claim is the recorded hand-off and stands alone (a gone recipient takes the fallback); without one the run-meta owner is next.
     for label in (_claim(item) or recorded, item.get("owner_hint"), _route(item.get("kind"), key)):
         sid = _session_of(label, roles)

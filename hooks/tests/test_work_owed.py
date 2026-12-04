@@ -234,6 +234,11 @@ def test_a_run_meta_owner_with_surrounding_whitespace_still_resolves(env):
     assert g.owner_of(_owner_run(tmp, **{"run-meta.json": {"owner": " " + S2 + " "}})) == S2
 
 
+def test_a_session_id_with_a_trailing_newline_in_run_meta_resolves_to_that_session(env):
+    g, w, tmp = env
+    assert g.owner_of(_owner_run(tmp, **{"run-meta.json": {"owner": S2 + "\n"}})) == S2
+
+
 def test_an_exactly_registered_padded_role_name_in_run_meta_is_kept_as_it_is(env, tmp_path):
     g, w, tmp = env
     roles = json.loads((tmp / "roles.json").read_text())
