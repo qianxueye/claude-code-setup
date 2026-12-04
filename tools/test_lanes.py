@@ -120,7 +120,8 @@ def test_wind_down_dry_run_writes_nothing(tmp_path, capsys, monkeypatch):
     assert wind.main(["--dry-run", "--cron", "board-tick"], now=NOW) == 0
     out = capsys.readouterr().out
     assert "cancel recurring cron: board-tick" in out and "closeout, old-alias (session s1)" in out
-    assert out.count("session s1") == 1 and "session c)" not in out
+    assert "closeout, old-alias (session s1): archive after it reports clear" in out
+    assert out.count("session s1") == 2 and "session c)" not in out
     assert "run:r1 owner=collector" in out and "nothing was written" in out
     assert sorted(os.listdir(tmp_path)) == before
 

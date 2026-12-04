@@ -132,7 +132,13 @@ def plan(roles, problem, report, now, message=STOP_MESSAGE, crons=(), monitors=(
     if not items and not note:
         out.append("- nothing owed")
     out += ["", "## 4. Confirm", "- every lane replied idle, or its remaining work is listed in the resume record",
-            "- no run, branch or PR above is left without an owner", ""]
+            "- no run, branch or PR above is left without an owner", "", "## 5. Archive finished lanes"]
+    if problem:
+        out.append("- lane list UNKNOWN (see section 2): archive each lane by hand once it reports clear")
+    else:
+        out += ["- %s (session %s): archive after it reports clear" % (", ".join(rs), sid) for rs, sid in recipients(roles, fallback)]
+    out += ["- archive only a lane with no live work (running agent, background task, monitor, watcher, queued message); stop that first",
+            "- archive_session in the desktop app, or the sidebar", ""]
     return out
 
 
