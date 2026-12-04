@@ -234,6 +234,14 @@ def test_a_run_meta_owner_with_surrounding_whitespace_still_resolves(env):
     assert g.owner_of(_owner_run(tmp, **{"run-meta.json": {"owner": " " + S2 + " "}})) == S2
 
 
+def test_an_exactly_registered_padded_role_name_in_run_meta_is_kept_as_it_is(env, tmp_path):
+    g, w, tmp = env
+    roles = json.loads((tmp / "roles.json").read_text())
+    roles["roles"][" lane-2 "] = {"session": S2}
+    (tmp / "roles.json").write_text(json.dumps(roles))
+    assert g.owner_of(_owner_run(tmp, **{"run-meta.json": {"owner": " lane-2 "}})) == " lane-2 "
+
+
 def test_a_claim_beats_the_run_meta_owner_and_a_gone_claimant_does_not_revive_it(env):
     g, w, tmp = env
     item = _owner_run(tmp, **{"run-meta.json": {"owner": S2}, "CLAIMED": S1})
