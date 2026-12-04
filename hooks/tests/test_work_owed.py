@@ -219,6 +219,15 @@ def test_a_hand_off_moves_the_block_to_the_new_owner_and_is_counted(env):
     assert (items[0]["owner"], items[0]["handoffs"], items[0]["first_seen"]) == (S2, 1, "2026-12-03T10:00:00Z")
 
 
+def test_a_runs_owner_is_its_last_hand_off_then_its_run_meta_owner_not_the_launching_session(env):
+    g, w, tmp = env
+    d = run_dir(tmp, "r1", **{"run-meta.json": {"owner": S2, "claude_session": S1, "branch": "fix/r1"}, "CLAIMED": S1})
+    item = {"id": "run:r1", "kind": "run", "task": "r1"}
+    assert g.owner_of(item) == S2                            # run-meta owner S2 beats the launcher and the CLAIMED lane S1
+    (d / "HANDOFFS.jsonl").write_text(json.dumps({"from": S2, "to": S1}) + "\n")
+    assert g.owner_of(item) == S1                            # the last hand-off beats run-meta
+
+
 def test_age_is_measured_from_first_seen_and_a_branch_item_is_owed_only_after_the_minimum(env):
     g, w, tmp = env
     raw = [{"id": "branch:fix/a", "kind": "branch", "branch": "fix/a", "sha": "a" * 40, "minutes": 500, "next": "push"}]

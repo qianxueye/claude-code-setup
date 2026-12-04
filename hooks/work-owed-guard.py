@@ -144,6 +144,20 @@ def _claim(item):
         return ""
 
 
+def _recorded_owner(item):
+    """Owner a run records: the last HANDOFFS.jsonl `to`, else the run-meta.json `owner` (a hand-off rewrites it)."""
+    d = _run_dir(item)
+    if not d:
+        return ""
+    owner = (_load(os.path.join(d, "run-meta.json"), {}) or {}).get("owner") or ""
+    try:
+        with open(os.path.join(d, "HANDOFFS.jsonl")) as fh:
+            owner = json.loads([ln for ln in fh.read().splitlines() if ln.strip()][-1]).get("to") or owner
+    except (OSError, ValueError, IndexError, AttributeError):
+        pass
+    return owner if isinstance(owner, str) else ""
+
+
 def _route(kind, key):
     """Role of the first routing rule of this kind whose match text occurs in key, else the kind's default."""
     spec = (cfg()["routing"] or {}).get(kind) or {}
@@ -156,13 +170,14 @@ def _route(kind, key):
 def owner_of(item):
     """The single owner (a role or a session id) of one item; an owner with no live session falls to fallback_role.
 
-    Resolved at stop time: a hand-off (a new CLAIMED file) moves the block to the new owner."""
+    Resolved at stop time: a hand-off (a HANDOFFS.jsonl entry or a new CLAIMED file) moves the block to the new owner;
+    the run's recorded owner (last hand-off, then run-meta.json) comes before CLAIMED, as `codex-local.py report` reads it."""
     fallback, roles, live = cfg()["fallback_role"], _roles(), live_sessions()
     if item.get("kind") == "wait":
         return fallback
     meta = _load(os.path.join(_run_dir(item), "run-meta.json"), {}) or {} if _run_dir(item) else {}
     key = item.get("route_key") or meta.get("host") or item.get("branch") or ""
-    for label in (_claim(item), item.get("owner_hint"), _route(item.get("kind"), key)):
+    for label in (_recorded_owner(item), _claim(item), item.get("owner_hint"), _route(item.get("kind"), key)):
         sid = _session_of(label, roles)
         if label and sid and sid in live:
             return label
