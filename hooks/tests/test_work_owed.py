@@ -219,65 +219,23 @@ def test_a_hand_off_moves_the_block_to_the_new_owner_and_is_counted(env):
     assert (items[0]["owner"], items[0]["handoffs"], items[0]["first_seen"]) == (S2, 1, "2026-12-03T10:00:00Z")
 
 
-def _owner_run(tmp, stamps=None, **files):
-    """A run directory; stamps maps a file name to its age in seconds (the larger, the older), so ownership records have a known order."""
-    d = run_dir(tmp, "r1", **files)
-    for name, age in (stamps or {}).items():
-        os.utime(d / name, (1_800_000_000 - age,) * 2)
+def _owner_run(tmp, **files):
+    run_dir(tmp, "r1", **files)
     return {"id": "run:r1", "kind": "run", "task": "r1"}
 
 
-def _row(to, at=None):
-    return json.dumps({"to": to, **({"at": at} if at else {})}) + "\n"
-
-
-def test_a_claim_written_at_launch_does_not_outrank_a_different_run_meta_owner(env):
+def test_a_run_without_a_claim_belongs_to_its_run_meta_owner_not_the_routing_default(env):
     g, w, tmp = env
-    item = _owner_run(tmp, {"CLAIMED": 600, "run-meta.json": 590}, **{"CLAIMED": S1, "run-meta.json": {"owner": S2, "claude_session": S1}})
-    assert g.owner_of(item) == S2
+    assert g.owner_of(_owner_run(tmp, **{"run-meta.json": {"owner": S2, "claude_session": S1}})) == S2
 
 
-def test_a_claimed_file_rewritten_after_the_run_meta_is_a_hand_off(env):
+def test_a_claim_beats_the_run_meta_owner_and_a_gone_claimant_does_not_revive_it(env):
     g, w, tmp = env
-    item = _owner_run(tmp, {"run-meta.json": 600, "CLAIMED": 10}, **{"CLAIMED": S1, "run-meta.json": {"owner": S2}})
+    item = _owner_run(tmp, **{"run-meta.json": {"owner": S2}, "CLAIMED": S1})
     assert g.owner_of(item) == S1
-
-
-def test_the_newest_logged_hand_off_wins_over_an_older_one(env):
-    g, w, tmp = env
-    log = _row(S1, "2026-12-03T09:00:00Z") + _row(S2, "2026-12-03T10:00:00Z")
-    assert g.owner_of(_owner_run(tmp, **{"HANDOFFS.jsonl": log})) == S2
-
-
-def test_a_claim_rewritten_after_a_logged_hand_off_wins_and_an_older_claim_does_not(env):
-    g, w, tmp = env
-    log = _row(S1, "2026-12-03T09:00:00Z")
-    old_claim = _owner_run(tmp, {"CLAIMED": 1_000_000_000}, **{"HANDOFFS.jsonl": log, "CLAIMED": S2})   # CLAIMED far older than the log row
-    assert g.owner_of(old_claim) == S1
-    (tmp / "runs" / "r1" / "CLAIMED").write_text(S2)
-    os.utime(tmp / "runs" / "r1" / "CLAIMED", None)   # now: newer than the logged row
-    assert g.owner_of(old_claim) == S2
-
-
-def test_a_bad_tail_a_non_string_recipient_or_undecodable_bytes_keep_the_last_valid_hand_off(env):
-    g, w, tmp = env
-    d = run_dir(tmp, "r1")
-    (d / "HANDOFFS.jsonl").write_bytes(_row(S2, "2026-12-03T09:00:00Z").encode() + json.dumps({"to": 7}).encode() + b"\n" + b'{"to": "2222\xe4\xb8')
-    assert g.owner_of({"id": "run:r1", "kind": "run", "task": "r1"}) == S2
-
-
-def test_the_newest_recipient_gone_takes_the_fallback_not_an_older_owner(env):
-    g, w, tmp = env
-    gone = "33333333-3333-3333-3333-333333333333"
-    item = _owner_run(tmp, {"CLAIMED": 5_000_000, "run-meta.json": 5_000_000}, **{"HANDOFFS.jsonl": _row(gone, "2026-12-03T11:00:00Z"), "CLAIMED": S1,
-                                                                    "run-meta.json": {"owner": S2}})
+    (tmp / "runs" / "r1" / "CLAIMED").write_text("33333333-3333-3333-3333-333333333333")
     item["owner_hint"] = "lane-2"
     assert g.owner_of(item) == "lane-2"
-    d = tmp / "runs" / "r1"
-    (d / "HANDOFFS.jsonl").unlink()
-    (d / "CLAIMED").write_text(gone)
-    os.utime(d / "CLAIMED", None)
-    assert g.owner_of(item) == "lane-2"                      # a rewritten CLAIMED to a gone recipient does not revive run-meta's owner
 
 
 def test_non_object_run_metadata_is_treated_as_missing_not_an_error(env):
@@ -285,14 +243,6 @@ def test_non_object_run_metadata_is_treated_as_missing_not_an_error(env):
     item = _owner_run(tmp, **{"run-meta.json": ["not", "an", "object"], "CLAIMED": S1})
     item["route_key"] = "k"
     assert g.owner_of(item) == S1
-
-
-def test_an_item_with_no_run_directory_never_reads_a_hand_off_log_from_the_working_directory(env, monkeypatch, tmp_path_factory):
-    g, w, tmp = env
-    cwd = tmp_path_factory.mktemp("cwd")
-    (cwd / "HANDOFFS.jsonl").write_text(_row(S2))
-    monkeypatch.chdir(cwd)
-    assert g.owner_of({"id": "pr:7", "kind": "pr", "owner_hint": "lane-1"}) == "lane-1"
 
 
 def test_age_is_measured_from_first_seen_and_a_branch_item_is_owed_only_after_the_minimum(env):

@@ -6,7 +6,6 @@ Paths, roles, routing and thresholds come from one JSON config (WORK_OWED_CONFIG
 """
 from __future__ import annotations
 
-import calendar
 import datetime
 import hashlib
 import importlib.util
@@ -152,56 +151,6 @@ def _run_meta(item):
     return meta if isinstance(meta, dict) else {}
 
 
-def _mtime(path):
-    try:
-        return os.path.getmtime(path)
-    except OSError:
-        return 0.0
-
-
-def _handoffs(d):
-    """(time, recipient) of every structurally valid HANDOFFS.jsonl row; rows are decoded one by one, so a damaged one is skipped."""
-    try:
-        with open(os.path.join(d, "HANDOFFS.jsonl"), "rb") as fh:
-            rows = fh.read().splitlines()
-    except OSError:
-        return []
-    fallback, out = _mtime(os.path.join(d, "HANDOFFS.jsonl")), []
-    for raw in rows:
-        try:
-            row = json.loads(raw.decode("utf-8"))
-            to = row.get("to")
-        except (ValueError, AttributeError):
-            continue
-        if not (isinstance(to, str) and to.strip()):
-            continue
-        try:
-            at = calendar.timegm(time.strptime(row["at"], "%Y-%m-%dT%H:%M:%SZ"))
-        except (KeyError, TypeError, ValueError):
-            at = fallback
-        out.append((float(at), to.strip()))
-    return out
-
-
-def _newest_owner(item):
-    """The newest ownership record of a run: the run-meta.json owner, a CLAIMED rewrite or a logged hand-off, by time.
-
-    A tie goes to the hand-off log, then CLAIMED, then run-meta. A claim written at launch is older than the run-meta
-    that records the same launch, so it does not outrank a different run-meta owner."""
-    d = _run_dir(item)
-    if not d:
-        return ""
-    found = []
-    owner = _run_meta(item).get("owner")
-    if isinstance(owner, str) and owner.strip():
-        found.append((_mtime(os.path.join(d, "run-meta.json")), 0, owner.strip()))
-    claim = _claim(item)
-    if claim:
-        found.append((_mtime(os.path.join(d, "CLAIMED")), 1, claim))
-    found += [(at, 2, to) for at, to in _handoffs(d)]
-    return max(found)[2] if found else ""
-
-
 def _route(kind, key):
     """Role of the first routing rule of this kind whose match text occurs in key, else the kind's default."""
     spec = (cfg()["routing"] or {}).get(kind) or {}
@@ -214,15 +163,16 @@ def _route(kind, key):
 def owner_of(item):
     """The single owner (a role or a session id) of one item; an owner with no live session falls to fallback_role.
 
-    Resolved at stop time: the newest of the run-meta.json owner, a rewritten CLAIMED file and a logged hand-off owns the run,
-    as `codex-local.py report` reads it; when that owner has no live session the block takes the hint, the routing default or the fallback."""
+    Resolved at stop time: a hand-off (a new CLAIMED file) moves the block to the new owner; a run with no claim belongs to the
+    owner its run-meta.json records, as `codex-local.py report` reads it, not to the lane its host routes to."""
     fallback, roles, live = cfg()["fallback_role"], _roles(), live_sessions()
     if item.get("kind") == "wait":
         return fallback
     meta = _run_meta(item)
     key = item.get("route_key") or meta.get("host") or item.get("branch") or ""
-    newest = _newest_owner(item)   # the newest record stands even when its recipient is gone: an older owner is not revived
-    for label in ((newest,) if newest else ()) + (item.get("owner_hint"), _route(item.get("kind"), key)):
+    recorded = meta.get("owner") if isinstance(meta.get("owner"), str) else ""
+    # A claim is the recorded hand-off and stands alone (a gone recipient takes the fallback); without one the run-meta owner is next.
+    for label in (_claim(item) or recorded, item.get("owner_hint"), _route(item.get("kind"), key)):
         sid = _session_of(label, roles)
         if label and sid and sid in live:
             return label
