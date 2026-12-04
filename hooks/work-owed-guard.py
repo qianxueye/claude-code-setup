@@ -144,18 +144,29 @@ def _claim(item):
         return ""
 
 
-def _recorded_owner(item):
-    """Owner a run records: the last HANDOFFS.jsonl `to`, else the run-meta.json `owner` (a hand-off rewrites it)."""
+def _run_meta(item):
+    """The run's run-meta.json as an object; anything else counts as no metadata."""
     d = _run_dir(item)
-    if not d:
-        return ""
-    owner = (_load(os.path.join(d, "run-meta.json"), {}) or {}).get("owner") or ""
+    meta = _load(os.path.join(d, "run-meta.json"), {}) if d else {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def _transfer(item):
+    """Recipient of the newest structurally valid HANDOFFS.jsonl entry, "" when the run has none (bad lines are skipped)."""
+    d = _run_dir(item)
     try:
         with open(os.path.join(d, "HANDOFFS.jsonl")) as fh:
-            owner = json.loads([ln for ln in fh.read().splitlines() if ln.strip()][-1]).get("to") or owner
-    except (OSError, ValueError, IndexError, AttributeError):
-        pass
-    return owner if isinstance(owner, str) else ""
+            lines = fh.read().splitlines()
+    except OSError:
+        return ""
+    for ln in reversed(lines):
+        try:
+            to = json.loads(ln).get("to")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(to, str) and to.strip():
+            return to.strip()
+    return ""
 
 
 def _route(kind, key):
@@ -170,14 +181,16 @@ def _route(kind, key):
 def owner_of(item):
     """The single owner (a role or a session id) of one item; an owner with no live session falls to fallback_role.
 
-    Resolved at stop time: a hand-off (a HANDOFFS.jsonl entry or a new CLAIMED file) moves the block to the new owner;
-    the run's recorded owner (last hand-off, then run-meta.json) comes before CLAIMED, as `codex-local.py report` reads it."""
+    Resolved at stop time: a hand-off (a HANDOFFS.jsonl entry, else a rewritten CLAIMED file) moves the block to the new owner;
+    without a recorded transfer the run-meta.json owner is the next source, as `codex-local.py report` reads it."""
     fallback, roles, live = cfg()["fallback_role"], _roles(), live_sessions()
     if item.get("kind") == "wait":
         return fallback
-    meta = _load(os.path.join(_run_dir(item), "run-meta.json"), {}) or {} if _run_dir(item) else {}
+    meta = _run_meta(item)
     key = item.get("route_key") or meta.get("host") or item.get("branch") or ""
-    for label in (_recorded_owner(item), _claim(item), item.get("owner_hint"), _route(item.get("kind"), key)):
+    moved = _transfer(item)   # a recorded transfer stands even when its recipient is gone: the stale claim is not revived
+    meta_owner = meta.get("owner") if isinstance(meta.get("owner"), str) else ""
+    for label in ((moved,) if moved else (_claim(item), meta_owner)) + (item.get("owner_hint"), _route(item.get("kind"), key)):
         sid = _session_of(label, roles)
         if label and sid and sid in live:
             return label

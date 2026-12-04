@@ -219,13 +219,47 @@ def test_a_hand_off_moves_the_block_to_the_new_owner_and_is_counted(env):
     assert (items[0]["owner"], items[0]["handoffs"], items[0]["first_seen"]) == (S2, 1, "2026-12-03T10:00:00Z")
 
 
-def test_a_runs_owner_is_its_last_hand_off_then_its_run_meta_owner_not_the_launching_session(env):
+def _owner_run(tmp, **files):
+    run_dir(tmp, "r1", **files)
+    return {"id": "run:r1", "kind": "run", "task": "r1"}
+
+
+def test_a_rewritten_claimed_file_is_a_hand_off_even_when_run_meta_names_another_owner(env):
     g, w, tmp = env
-    d = run_dir(tmp, "r1", **{"run-meta.json": {"owner": S2, "claude_session": S1, "branch": "fix/r1"}, "CLAIMED": S1})
-    item = {"id": "run:r1", "kind": "run", "task": "r1"}
-    assert g.owner_of(item) == S2                            # run-meta owner S2 beats the launcher and the CLAIMED lane S1
-    (d / "HANDOFFS.jsonl").write_text(json.dumps({"from": S2, "to": S1}) + "\n")
-    assert g.owner_of(item) == S1                            # the last hand-off beats run-meta
+    item = _owner_run(tmp, **{"run-meta.json": {"owner": S2, "claude_session": S1}, "CLAIMED": S1})
+    assert g.owner_of(item) == S1                            # the documented hand-off: CLAIMED beats the run-meta owner
+
+
+def test_without_a_claim_the_run_meta_owner_owns_the_run_not_the_routing_default(env):
+    g, w, tmp = env
+    assert g.owner_of(_owner_run(tmp, **{"run-meta.json": {"owner": S2, "claude_session": S1}})) == S2
+
+
+def test_the_newest_valid_hand_off_wins_over_an_older_one_and_over_claimed(env):
+    g, w, tmp = env
+    log = json.dumps({"to": S1}) + "\n" + json.dumps({"to": S2}) + "\n"
+    assert g.owner_of(_owner_run(tmp, **{"HANDOFFS.jsonl": log, "CLAIMED": S1, "run-meta.json": {"owner": S1}})) == S2
+
+
+def test_a_bad_tail_or_a_non_string_recipient_keeps_the_last_valid_hand_off(env):
+    g, w, tmp = env
+    log = json.dumps({"to": S2}) + "\n" + json.dumps({"to": 7}) + "\n" + '{"to": "2222'
+    assert g.owner_of(_owner_run(tmp, **{"HANDOFFS.jsonl": log, "run-meta.json": {"owner": S1}})) == S2
+
+
+def test_a_hand_off_whose_recipient_is_gone_does_not_revive_the_stale_claim(env):
+    g, w, tmp = env
+    gone = "33333333-3333-3333-3333-333333333333"
+    item = _owner_run(tmp, **{"HANDOFFS.jsonl": json.dumps({"to": gone}) + "\n", "CLAIMED": S1})
+    item["owner_hint"] = "lane-2"
+    assert g.owner_of(item) == "lane-2"
+
+
+def test_non_object_run_metadata_is_treated_as_missing_not_an_error(env):
+    g, w, tmp = env
+    item = _owner_run(tmp, **{"run-meta.json": ["not", "an", "object"], "CLAIMED": S1})
+    item["route_key"] = "k"
+    assert g.owner_of(item) == S1
 
 
 def test_age_is_measured_from_first_seen_and_a_branch_item_is_owed_only_after_the_minimum(env):
