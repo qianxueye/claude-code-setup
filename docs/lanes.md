@@ -1,0 +1,78 @@
+# 并行会话（lane）的启动与收尾
+
+一个大项目同时开几个 Claude 会话，每个会话只负责一类工作，这样的会话叫 lane。本文规定角色、职责、交接，以及统一的启动和收尾流程。角色名和文件名保持英文，说明用中文。
+
+## 要解决的两个问题
+
+- 启动靠手工：lane 没有登记到 `roles.json`，它名下的工作项在停止守卫里找不到负责人，全部落到 `fallback_role`（协调者），协调者的停止被挡住数小时。登记必须在会话启动时自动完成。
+- 收尾靠手工：用量接近周限额时，协调者逐项取消定时任务、停监控、给每个 lane 发停止消息、写恢复记录、确认没有 lane 还在干活。步骤靠记忆，容易漏。
+
+## 模型
+
+- 协调者（`coordinator`）：唯一的调度者。填满空闲 worker，处理积压，维护队列，做需要判断的事。它也是 `fallback_role`：没有登记会话的角色，其工作项落到它。
+- lane：只做一类工作，持有一个角色名。同一角色可以有多个编号会话（`collector`、`collector-2`），按路由规则分担。
+- 登记表 `roles.json`：`{"roles": {"<role>": {"session": "<id>", "at": <epoch>}}}`，位于欠账守卫的 `state_dir`。
+- 路由 `routing`（在 `config.json` 里）：把工作项按类型和匹配文字分给角色。路由里出现、但 `roles.json` 里没有的角色，就是未登记的角色。
+- 欠账守卫（`hooks/work-owed-guard.py`、`tools/work-owed-watch.py`）：读路由和登记表，决定某个会话停下时有没有欠账。
+
+## 角色章程
+
+每个角色的完整简报在 `templates/lanes/<role>.md`。下表只列归属和禁令。
+
+| 角色 | 负责 | 绝不做 |
+| --- | --- | --- |
+| `codex-manager` | 把任务派给 Codex worker，管理空闲 worker 和重派 | 不收报告、不提交、不推送 |
+| `collector` | 收已结束的运行：读报告、核对改动、提交到分支，写 `CLAIMED` | 不收别的 lane 已认领的运行；不推送；不越出自己负责的主机范围 |
+| `closeout` | 推送、开 PR、更新队列标记、合并后清理 | 没有 collector 的证据（报告和测试结果）不推送；不改代码内容 |
+| `review-threads` | 处理审查意见和 hold 标记，回复并解决线程 | 不合并；不为了让检查通过而删除或弱化意见 |
+| `ops-watch` | 节点、hooks、CI、运维类工作 | 不改业务代码；不处理审查意见 |
+| `dispatcher` | 把一批工作整理成可派发的包（范围、文件、验收、停止条件） | 不实现；不收运行 |
+| `coordinator` | 调度、路由、需要用户裁定的事、收尾 | 不做批量实现，不做例行 grep |
+
+通用规则：
+
+- 一个工作项同一时刻只有一个负责人。
+- 交接只用可核实的动作：改写运行目录里的 `CLAIMED`，或更新队列行。一条消息不算交接。
+- 一个 lane 遇到不属于自己的项，转给路由指定的角色，不自己做。
+- 报告写在最终消息里，需要保存的文字交给项目的记录系统。
+
+## 项目如何选角色
+
+- 先只开 `coordinator` 和 `closeout`。小项目到此为止。
+- 运行结束后无人收，加 `collector`。收的运行跨多台主机，或积压超过一个会话能处理，再加 `collector-2`，在路由里按主机分开。
+- 派发的 worker 多，加 `codex-manager`。审查意见常有未处理的，加 `review-threads`。节点或 CI 经常出问题，加 `ops-watch`。需要批量整理待办，加 `dispatcher`。
+- 路由里只写已有的角色。新加角色时，同时改路由和建会话；`lane-register.py --check` 会列出遗漏。
+
+## 启动
+
+1. 会话标题用 `lane: <role> (<用途>)`，或在环境里设 `LANE_ROLE=<role>`。
+2. 在 `settings.json` 里加 SessionStart hook（示例见 `config/settings.example.json` 的 `SessionStart` 段）。会话启动时 `tools/lane-register.py` 取 hook 输入里的 `session_id`，角色按 `--role`、`LANE_ROLE`、会话标题的顺序取第一个非空的，写入 `roles.json`。标题从 hook 输入的 `transcript_path` 里最新的 `custom-title` 读取。
+3. 写入先加文件锁，再写临时文件并 `os.replace`，其他角色的条目原样保留。取不到角色的普通会话什么也不写。
+4. 把 `templates/lanes/<role>.md` 作为该会话的第一条消息。
+5. 随时运行 `python3 tools/lane-register.py --check`：列出路由和 `fallback_role` 引用了、但没有登记会话的角色；有遗漏时退出码为 1。
+
+刚启动的会话可能还没有标题，此时标题登记不会生效。可靠的自动路径是启动该会话时设 `LANE_ROLE`；标题只在 SessionStart 时已有时可用，也可手工 `--title`。
+
+`roles.json` 有两个写入口：`lane-register.py`（加文件锁、临时文件加 `os.replace`）和守卫的 `work-owed-guard.py --role`（同样用 `os.replace`，不加锁）。同一项目只用前者；`roles.json` 无法解析时 `lane-register.py` 拒绝写入并退出 2，不覆盖原文件。
+
+## 收尾
+
+触发：用量达到配置的百分比（`tools/usage-threshold-warn.py` 读 `seven_day.used_percentage`，达到阈值退出码为 3，可由定时任务或状态栏调用），或用户下令。
+
+`python3 tools/lane-wind-down.py [--dry-run]`（默认就是 dry run，不写任何文件；路径和过期时间读守卫的配置 `WORK_OWED_CONFIG`）输出：
+
+1. 协调者要自己停的定时任务和监控。工具不能调用 harness 的工具，只列出来；用 `--cron`、`--monitor` 补上具体名称。
+2. 发给每个已登记 lane（不含协调者自己）的停止消息：只做手上的活，不开新工作，没开始的包保持等待。
+3. 恢复记录骨架：已知部分（要重启的 lane、收尾时仍欠的项）已填，链顺序、待决问题、分诊进度留 `TODO` 由协调者填。默认只打印；加 `--apply --resume-file <路径>` 才写文件。
+4. 仍欠的工作：读 `work-owed-watch.py` 写的 `report.json`。报告缺失或超过 40 分钟，明确标为未知，不当作没有。
+5. 确认清单：每个 lane 回复 idle，或它剩下的工作已写进恢复记录；上面每个项都有负责人。
+
+协调者按输出执行：取消定时任务、停监控、逐个发送停止消息、把恢复记录交给记录系统，最后确认没有 lane 还在工作。恢复时按恢复记录重启 lane，再取消停止状态。
+
+## 文件
+
+- `templates/lanes/<role>.md`：各角色简报。
+- `tools/lane-register.py`：登记与检查。
+- `tools/lane-wind-down.py`：收尾计划。
+- `tools/usage-threshold-warn.py`：用量阈值触发示例。
+- `tools/test_lanes.py`：测试。
