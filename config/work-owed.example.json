@@ -1,0 +1,25 @@
+{
+  "state_dir": "~/.claude/work-owed",
+  "runs_dir": "~/.claude/work-owed/runs",
+  "fallback_role": "coordinator",
+  "routing": {
+    "run": {"rules": [{"match": ["remote-node"], "role": "collector"}], "default": "collector"},
+    "pr": {"rules": [], "default": "closeout"},
+    "branch": {"rules": [], "default": "closeout"},
+    "leftover": {"rules": [], "default": "closeout"}
+  },
+  "refusal_cap": 3,
+  "stop_budget_s": 20,
+  "report_stale_min": 40,
+  "branch_min_age_min": 60,
+  "gh_queue": {
+    "repo": "your-account/your-repo",
+    "clone": "~/src/your-repo",
+    "queue_file": "~/.claude/work-owed/queue.txt",
+    "rulings_file": "~/.claude/work-owed/rulings.json",
+    "stale_pr_min": 60,
+    "unpushed_min": 60,
+    "uncollected_min": 15,
+    "run_start_grace_min": 90
+  }
+}
