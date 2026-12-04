@@ -229,6 +229,11 @@ def test_a_run_without_a_claim_belongs_to_its_run_meta_owner_not_the_routing_def
     assert g.owner_of(_owner_run(tmp, **{"run-meta.json": {"owner": S2, "claude_session": S1}})) == S2
 
 
+def test_a_run_meta_owner_with_surrounding_whitespace_still_resolves(env):
+    g, w, tmp = env
+    assert g.owner_of(_owner_run(tmp, **{"run-meta.json": {"owner": " " + S2 + " "}})) == S2
+
+
 def test_a_claim_beats_the_run_meta_owner_and_a_gone_claimant_does_not_revive_it(env):
     g, w, tmp = env
     item = _owner_run(tmp, **{"run-meta.json": {"owner": S2}, "CLAIMED": S1})
