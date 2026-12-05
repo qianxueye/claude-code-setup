@@ -494,6 +494,21 @@ class MemoryKind(Base):
         self.assertIn("\n- [A2](note-a.md) — A: superseded by the 12-03 rule\n", (self.dir / "MEMORY.md").read_text())
         self.assertEqual(self.check()["problems"], [])
 
+    def test_index_check_warns_past_80_percent_of_budget(self):
+        import argparse, contextlib, io
+        self.cli("import-memory", "--slug=" + SLUG)
+        args = argparse.Namespace(slug=SLUG, check=True)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.records.cmd_memory_index(self.records.connect(), args)
+        self.assertNotIn("WARNING", out.getvalue())
+        size = self.records.generate_memory_index(self.records.connect(), SLUG)["bytes"]
+        self.records.INDEX_MAX_BYTES = int(size / 0.85)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.records.cmd_memory_index(self.records.connect(), args)
+        self.assertIn("past 80% of its budget", out.getvalue())
+
     def test_index_edit_from_a_stale_read_is_refused(self):
         self.cli("import-memory", "--slug=" + SLUG)
         rid = "mem-%s/MEMORY.md" % SLUG

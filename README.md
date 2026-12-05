@@ -43,6 +43,7 @@
 - 记忆的 `MEMORY.md` 每行一条链接，链接后的说明直接取该记忆的 `description`，所以索引不会和记忆内容不一致。
   - `memory-update` 换正文时必须同时给 `--description`；原说明仍然成立时加 `--keep-description`。`--label` 改链接文字。
   - `records.py check` 会报告没有 description 的索引条目，以及旧格式里残留的说明文字；用 `memory-index --normalize` 改成新格式。
+  - `memory-index --check` 在 MEMORY.md 超过字节或行数预算的 80% 时多输出一行 `WARNING`，退出码不变；可以放进每日任务，提前提醒清理索引。
 - 路径默认在家目录下，可用环境变量覆盖：`RECORDS_HOME`（默认 `~/records-store`）、`RECORDS_MEMORY_ROOT`（默认 `~/.claude/projects`）、`RECORDS_DEFAULT_SLUG`（默认由当前目录推出）。写入时要设 `RECORDS_ACTOR`。
 
 ### 配置 `config/`

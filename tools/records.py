@@ -717,6 +717,7 @@ LIVE = ("active", "unlisted")
 INDEX_MAX_LINES = 150
 INDEX_MAX_BYTES = 18000
 INDEX_LINE_MAX_CHARS = 150
+INDEX_WARN_SHARE = 0.8
 DEFAULT_PRIORITY = 50
 TOP_PRIORITY = 10
 OMITTED_LINE = "- 其余 %d 条未列出：records.py query --kind memory --text <词>"
@@ -2046,6 +2047,10 @@ def cmd_memory_index(con, a):
     if a.check:
         g = generate_memory_index(con, slug)
         print(budget_message(g))
+        if g["bytes"] > INDEX_WARN_SHARE * INDEX_MAX_BYTES or g["lines"] > INDEX_WARN_SHARE * INDEX_MAX_LINES:
+            print("WARNING: MEMORY.md for %s is past %d%% of its budget (%d%% of bytes, %d%% of lines); "
+                  "move entries out with records.py memory-index --remove N" % (
+                      slug, INDEX_WARN_SHARE * 100, 100 * g["bytes"] // INDEX_MAX_BYTES, 100 * g["lines"] // INDEX_MAX_LINES))
         if g["omitted"]:
             sys.exit(1)
         return
