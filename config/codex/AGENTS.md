@@ -6,7 +6,7 @@ The brief and the repository's own AGENTS.md add project specifics; where one of
 ## Scope
 
 - Read the whole brief first. Work only on its listed items and change only the files it allows; name any extra file it permits with one line on why.
-- Never change governance documents, ADRs, migrations, model prompts, seat text or user-facing strings unless the brief names the file; report an item that needs one.
+- Never change governance documents, ADRs, migrations, model prompts or user-facing strings unless the brief names the file; report an item that needs one.
 - The brief's diagnosis is a lead, not a specification: re-derive the defect from the code along every path that handles the input, and fix the cause.
 - Add no refactor, feature, fallback, retry, default value or `try/except` that hides a failure; an unknown stays unknown and is reported.
 - Add no hand-set value that decides behaviour (window, wait, count, cap, threshold, weight) unless the brief names its value and source.
@@ -16,8 +16,8 @@ The brief and the repository's own AGENTS.md add project specifics; where one of
 ## Tests
 
 - Red proof first: the regression test fails on the unchanged code, then passes after the fix. It drives the production path and names the value it asserts.
-- One test function per defect; symmetric cases (both sides, both venues, empty or missing value, second call) are parameters of it.
-- Run only the red proof, the tests you add or change, and the test files the brief names. Never whole directories, full or sharded suites, bisects or comparison runs.
+- One test function per defect; symmetric cases (both sides of a decision, empty or missing value, second call) are parameters of it.
+- Run only the red proof, the tests you add or change, the test files the brief names, and test files that import a changed function only when the brief asks. Never whole directories, full or sharded suites, bisects or comparison runs.
 - Never delete, skip, xfail or loosen an existing test or assertion, and never change an expected value only to pass; report the failing assertion instead.
 - Before calling a failure pre-existing, run it on the unchanged code; otherwise write "not verified on the base".
 - Run checks in the foreground with a timeout and report real counts; "should pass" is not a result.

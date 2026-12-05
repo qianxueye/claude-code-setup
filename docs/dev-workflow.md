@@ -21,8 +21,8 @@ Terms
 - Work that depends on an unmerged PR stacks on that PR's pushed head instead of waiting; the stacked PR names its base, merge order and acceptance. [manual]
 - Fill every free executor slot from ready board items on each tick, unasked; skip only items that change the same functions as in-flight work. [dispatch-stop-guard]
 - Waiting or looping work gets an owner in parallel; it never holds back new dispatch. [stale-work-watch.py: report]
-- A dispatching session arms a recurring board tick at its start (default every 20 min, plain configuration) and runs until the board is empty. [dispatch-stop-guard --heartbeat]
-- Group small items of one area (3 to 5) into one run and one PR; money, order, stop, security and persisted-data items keep their own. [manual]
+- A dispatching session arms a recurring board tick at its start (default every 20 min, plain configuration) and runs until the board is empty. [manual]
+- Group small items of one area (default 3 to 5, plain configuration) into one run and one PR; money, order, stop, security and persisted-data items keep their own. [manual]
 - Route by what the task changes: routine and mechanical work to the cheap tier; money, stops, security boundaries, persisted data and backtest correctness to the strong tier. The overlay names agents and models. [manual]
 - Consult the advisor only before irreversible decisions (deploy, money or stop logic, security boundary, live trading), not to review briefs. [manual]
 - Every Agent, SendMessage and Workflow call carries the dispatch-hygiene block (waiting and looping branches, these rules). [pre-dispatch hook]
@@ -45,7 +45,7 @@ Every brief states:
 - Never `git stash`; never move work between trees by copying files; merge or cherry-pick the branch instead. [block-git-stash]
 - Commit each coherent step; a regression test and its fix are one commit; a rollback is one revert commit. Red-proof output goes in the report and the PR body. [manual]
 - Commit early (about 40 tool calls to the first commit is a sizing signal). An executor at its turn limit is still alive: never take over its worktree. [manual]
-- No base merge during the work; the single base merge belongs to the land step. [main-merge-guard]
+- No base merge during the work; the single base merge belongs to the land step. [manual; main-merge-guard refuses a second one]
 - Never compute or edit hash pins (fingerprints, prompt hashes, identity pins, generated manifests) during the work; list them as `pins to re-record`. [codex-local.py fix template]
 - Red proof first on the unchanged code; then run only added or changed tests and files that import changed code, on a build node. [node-check.py]
 - Never run whole directories or the full suite before the merge queue; the batch gate runs the full suite. [manual]
@@ -57,7 +57,7 @@ Every brief states:
 ## 3. Collect
 
 - Collect each ended run in the turn it ends (read the report, compare the diff with the brief's Fix scope, commit), then refill the slot. [stale-work-watch.py: report]
-- Every open line of work has a wake (a run's completion notice, a Monitor, the board tick); give a line with no wake one before the turn ends. [dispatch-stop-guard]
+- Every open line of work has a wake (a run's completion notice, a Monitor, the board tick); give a line with no wake one before the turn ends. [manual]
 - An executor's claim counts only with commands and result counts; verify the diff and the red proof yourself. [manual]
 - Tracking counts Claude subagent and session work as well as Codex runs, matched by branch ancestry and patch-id against pushed PR heads and the default branch. [stale-work-watch.py, codex-local.py auto-collect]
 - Retire a run as soon as its work is in a pushed PR, so the board never shows it as waiting. [collect-to-pr.py --retire, codex-local.py auto-collect]
@@ -82,7 +82,7 @@ Every brief states:
 
 - Never request or re-trigger a review by comment; the reviewer reviews each head once on its own. [manual]
 - A review verdict counts only when its marker names the exact head. [require-remote-review]
-- The first review covers the whole diff; later reviews cover only the delta since the last reviewed head (conflict resolutions included, merged base commits excluded). [reviewer configuration]
+- The first review covers the whole diff; later reviews cover only the delta since the last reviewed head (conflict resolutions included, merged base commits excluded). [manual]
 - Read both channels, inline threads and the summary comment; one connector's silence clears only that connector. [manual]
 - Classify each finding: introduced by or coupled to the PR, fixed in place; independent and pre-existing, tracked separately. The overlay may narrow in-place fixes. [manual]
 - Answer every finding in its own thread (fixed with commit and test, own follow-up PR, deferred record, or rejected with a checked reason), then resolve it. [merge queue: skips unresolved threads]
