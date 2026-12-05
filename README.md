@@ -38,6 +38,15 @@
 - `skills/codex-local`：告诉 Claude 什么时候、怎么用上面这个工具。
 - `skills/board-coordinator`：协调者循环：每轮填满空闲 worker、并行清理积压，直到看板清空。
 
+### 记录库 `tools/records.py`
+- 只追加的 SQLite 记录库，存裁定、验收、文案、后置项、任务和 Claude 记忆；Markdown 文件由它生成，只读，不要手改。测试：`python3 -m unittest tools/test_records.py tools/test_records_tasks.py`（队列压缩的 3 个测试需要同目录下的看板工具，缺少时跳过）。
+- 记忆的 `MEMORY.md` 每行一条链接，链接后的说明直接取该记忆的 `description`，所以索引不会和记忆内容不一致。
+  - `memory-update` 换正文时必须同时给 `--description`；原说明仍然成立时加 `--keep-description`。`--label` 改链接文字。
+  - `records.py check` 会报告没有 description 的索引条目，以及旧格式里残留的说明文字；用 `memory-index --normalize` 改成新格式。
+  - `memory-index --check` 在 MEMORY.md 超过字节或行数预算的 80% 时多输出一行 `WARNING`，退出码不变；可以放进每日任务，提前提醒清理索引。
+- 路径默认在家目录下，可用环境变量覆盖：`RECORDS_HOME`（默认 `~/records-store`）、`RECORDS_MEMORY_ROOT`（默认 `~/.claude/projects`）、`RECORDS_DEFAULT_SLUG`（默认由当前目录推出）。写入时要设 `RECORDS_ACTOR`。
+- 权限：库目录 0700，数据库和 `-wal`/`-shm` 0600，打开已有的库时也会收紧到这个权限；生成的 Markdown 一律是 0400；从旧版本升级后运行一次 `records.py render`，把内容没变的旧文件也收紧到 0400，`check` 会报告仍能被其他用户读取的生成文件。`backup` 先写临时文件并校验，目标已存在时拒绝，不会覆盖。`--dry-run` 和不带 `--apply` 的命令以只读方式打开库，不建库也不迁移。
+
 ### 配置 `config/`
 - `statusline.py`、`statusline-command.sh`：状态栏。
 - `work-owed.example.json`：欠账守卫的配置示例。
