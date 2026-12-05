@@ -1,0 +1,150 @@
+# Development and commit workflow
+
+The standard path of a change from dispatch to cleanup, for every project that uses this harness.
+Each rule ends with its enforcer: `[name]` is a hook or tool that refuses or performs the step, `[name: report]` only reports, `[manual]` means nothing enforces it yet.
+Precedence: an explicit Owner instruction, then the project overlay, then this file. Owner holds, stop instructions and required gates always win.
+Tools live in `~/.claude/tools`, hooks in `~/.claude/hooks`.
+
+Terms
+- Package: one self-contained, revertible change with one owner; it becomes one PR or folds into an open one.
+- Run: one executor session (a Codex run or a Claude subagent) working on a package.
+- Land step: the last step of a branch: its single base merge, the pin re-record, the final targeted tests, the push.
+- Merge queue: the batching tool that merges ready PRs after a batch gate.
+- Lane: a session that owns one stage (dispatch, collection, review threads, close-out).
+- Wave: the packages of one triage, started from one recorded base commit, integrated and verified together, published together and merged as one batch.
+
+## 1. Dispatch
+
+- Verify live issue, PR and branch state before writing a brief; stop if the item is already delivered. [manual]
+- Look for a branch or worktree already carrying the item (`git branch --list`, `git worktree list`, open PRs); it folds into that PR, never a new run. [manual]
+- Open a wave with one triage of every ready item: `wave.py open` records the base commit, the members that already have a PR and the close deadline; each new run joins with `codex-local.py run --wave <id>` and starts at that base. Money, stop and security packages join with one item each and keep their own PR. [wave.py, codex-local.py]
+- Before a parallel wave, run `conflict-matrix.py --repo <clone> --open-prs --local-ahead --fetch`, generated files excluded. [conflict-matrix.py: report]
+- Packages with a real conflict (overlapping hunks or a shared migration chain) share one worktree and one PR; overlap without a conflict runs in parallel. [conflict-matrix.py: report]
+- Work that depends on an unmerged PR stacks on that PR's pushed head instead of waiting; the stacked PR names its base, merge order and acceptance. [manual]
+- Fill every free executor slot from ready board items on each tick, unasked; skip only items that change the same functions as in-flight work. [dispatch-stop-guard]
+- Waiting or looping work gets an owner in parallel; it never holds back new dispatch. [stale-work-watch.py: report]
+- A dispatching session arms a recurring board tick at its start (default every 20 min, plain configuration) and runs until the board is empty. [manual]
+- Group small items of one area (default 3 to 5, plain configuration) into one run and one PR; money, order, stop, security and persisted-data items keep their own. [manual]
+- Route by what the task changes: routine and mechanical work to the cheap tier; money, stops, security boundaries, persisted data and backtest correctness to the strong tier. The overlay names agents and models. [manual]
+- Consult the advisor only before irreversible decisions (deploy, money or stop logic, security boundary, live trading), not to review briefs. [manual]
+- Every Agent, SendMessage and Workflow call carries the dispatch-hygiene block (waiting and looping branches, these rules). [pre-dispatch hook]
+- A brief that starts a lane session carries a `<marker>: <role>` line so the stop guard and the waker route to that session. [role-autoregister]
+- Briefs go inline in the dispatch call or into a task record, never into a file. [block-record-files]
+
+Every brief states:
+- the exact clone or worktree path (never a sibling's), the base ref, and the live state to re-verify first;
+- a `Fix scope:` line per defect, the files it may change, and the files it must not change;
+- checks: the red proof and the named test ids or files, never whole directories;
+- commit rules (below), and whether this dispatch publishes; no background waits, so an executor that would wait on CI reports back;
+- never `stray-procs.sh --kill`; run `stray-procs.sh <own worktree>` before reporting;
+- output: changed files with file:line, exact commands and counts, red proof, pins to re-record, what was not done.
+[codex-local.py templates and the Codex AGENTS.md for Codex; manual for subagent briefs]
+
+## 2. Work
+
+- One writer per clone or worktree; a parallel verifier gets its own `git worktree add`. Check that no live agent owns a worktree before dispatching into it. [manual]
+- Branch fresh from the current default branch; never reuse a merged branch. [block-git-stash: report (logs new branches)]
+- Never `git stash`; never move work between trees by copying files; merge or cherry-pick the branch instead. [block-git-stash]
+- Commit each coherent step; a regression test and its fix are one commit; a rollback is one revert commit. Red-proof output goes in the report and the PR body. [manual]
+- Commit early (about 40 tool calls to the first commit is a sizing signal). An executor at its turn limit is still alive: never take over its worktree. [manual]
+- No base merge during the work; the single base merge belongs to the land step. [manual; main-merge-guard refuses a second one]
+- A wave member works unpushed: red proof and targeted tests on a build node, no PR and no base merge until the wave closes. [wave.py]
+- Never compute or edit hash pins (fingerprints, prompt hashes, identity pins, generated manifests) during the work; list them as `pins to re-record`. [codex-local.py fix template]
+- Red proof first on the unchanged code; then run only added or changed tests and files that import changed code, on a build node. [node-check.py]
+- Never run whole directories or the full suite before the merge queue; the batch gate runs the full suite. [manual]
+- Each kind of verification runs once per final head; reuse a pass for unchanged behaviour. [manual]
+- Run tests in the foreground with a timeout; no background jobs, no wait loops. [manual]
+- Every retry is bounded: a fixed count, short waits then long waits, then a named end state. [manual]
+- Change only what each defect needs: one named red-proof test per defect, delete code a fix replaces; a PR under review takes no new scope. [manual]
+
+## 3. Collect
+
+- Collect each ended run in the turn it ends (read the report, compare the diff with the brief's Fix scope, commit), then refill the slot. [stale-work-watch.py: report]
+- Every open line of work has a wake (a run's completion notice, a Monitor, the board tick); give a line with no wake one before the turn ends. [manual]
+- An executor's claim counts only with commands and result counts; verify the diff and the red proof yourself. [manual]
+- Tracking counts Claude subagent and session work as well as Codex runs, matched by branch ancestry and patch-id against pushed PR heads and the default branch. [stale-work-watch.py, codex-local.py auto-collect]
+- Retire a run as soon as its work is in a pushed PR, so the board never shows it as waiting. [collect-to-pr.py --retire, codex-local.py auto-collect]
+
+## 4. Publish
+
+- Outside a wave, a local commit goes into a PR in the same turn: folded into its open PR or the area's bundle PR, or opened as a new PR (a draft when unfinished). [collect-to-pr.py]
+- An unpushed committed branch is owed by its owner after 15 min (default, plain configuration) and refuses that session's stop. A wave member is owed only from its wave's close (or close deadline) plus a grace period (default 4 h, plain configuration); unreadable wave state falls back to the 15-minute rule. [dispatch-stop-guard, stale-work-watch.py: report]
+- A wave publishes after its integration pass: `collect-to-pr.py --wave <id> [--spec <json>]` pushes every member as its PR in integration order, chain members stacked on their parent; it checks every member before the first push and refuses if any cannot publish. Reviews run in parallel; each member gets one fix round. [collect-to-pr.py, wave.py]
+- Nothing waits locally for a bundle to fill or for a full preflight; a targeted-test pass on the exact commit is enough to push. [pre-push hook]
+- Open a new PR only when no open PR covers the area, or the change has its own accepted design on a money or persisted-data path. [manual]
+- Publish with `collect-to-pr.py --repo <key> --branch <b> (--into-pr <n> | --new --title <t> --body-file <f|->) [--draft] [--retire <run>] [--queue <id>]`. [collect-to-pr.py]
+  - It refuses a dirty tree, a fold that is not a fast-forward, a branch with nothing beyond the base, and PR text without the configured language.
+  - It runs targeted tests unless a pass marker exists for the head, retries network steps with bounded waits, and can be rerun after a failure.
+- A PR is one self-contained, working, revertible increment; commit, file or agent counts do not set its boundary. [manual]
+- A draft whose content is complete and green is marked ready at once, also when stacked; the merge queue takes stacked members with their parent. [manual]
+- Unfinished means draft, not `hold`; `hold` is for a safety stop or an Owner hold. [manual]
+- Review findings and red-check fixes go to the existing PR, never a new one. [manual]
+- PR and issue text follows the owner's language rule; text goes inline or through stdin, never `body=@file`. [block-gh-body-path]
+- Never force-push, rewrite published history or bypass a required check without explicit authorization. [manual]
+
+## 5. Review
+
+- Never request or re-trigger a review by comment; the reviewer reviews each head once on its own. [manual]
+- A review verdict counts only when its marker names the exact head. [require-remote-review]
+- The first review covers the whole diff; later reviews cover only the delta since the last reviewed head (conflict resolutions included, merged base commits excluded). [manual]
+- Read both channels, inline threads and the summary comment; one connector's silence clears only that connector. [manual]
+- Classify each finding: introduced by or coupled to the PR, fixed in place; independent and pre-existing, tracked separately. The overlay may narrow in-place fixes. [manual]
+- Answer every finding in its own thread (fixed with commit and test, own follow-up PR, deferred record, or rejected with a checked reason), then resolve it. [merge queue: skips unresolved threads]
+- A finding closes only with file:line at a named commit and its covering test. [records.py: deferred closure fields]
+- Before sending a red-check fix, read the review of the same head and put its findings into that push. [manual]
+- Delete review-bot comments that are only quota notices; never delete a finding, a status summary or a human comment. [manual]
+- Where a repository has no remote reviewer, the overlay names the local review; the reviewer reads only the diff and reuses the implementer's test evidence. [manual]
+
+## 6. Land
+
+- The land step is the last change on a branch: merge the base once, re-record each hash pin once, run targeted tests on files changed on either side and their importers, push. [main-merge-guard, pre-push hook]
+- A branch that merged the base or re-recorded pins twice without landing lands next or folds into the tree it conflicts with; it never merges the base again. [main-merge-guard, stale-work-watch.py: report]
+- A branch stacked on a PR that merged through the queue needs no base merge. [manual]
+- Prove a hand-resolved conflict keeps both sides (`git show :2:<path>` and `:3:<path>`), and add importers of hand-resolved files to the land test set. [manual]
+- Never push to a PR that is a member of a running batch. [pre-push hook: fails open when the queue state is unreadable]
+- A migration number already used on the default branch refuses the push. [pre-push hook]
+- A wave lands its members together at close. The close rule: every member run has ended, or a fixed time after the wave opened (default 4 h, plain configuration); runs still going at the deadline are left out and continue under the normal rules. [wave.py]
+- `wave.py close` merges the base into each migration member and renumbers its migrations onto its chain parent, merges every member onto the base in one integration branch (migration members first, in chain order), regenerates generated files once and records the integration head; `--dry-run` shows the order, the renumbering plan and every conflict without writing anything. [wave.py]
+- The full suite runs once, on the integration head, on the build-node fleet. Failures are attributed to members and fixed in the member branch; `wave.py verify --delta` reruns only the failed tests. A hash pin that no generator covers shows up as an attributed failure and is re-recorded in its member branch. A pass is recorded for exactly the member heads it ran on. [wave.py]
+
+## 7. Merge queue
+
+- A ready PR without `hold`, with a usable review verdict on its head and no unresolved threads, enters the next batch by itself. [merge queue]
+- Batch size and the related-test selection cap are project settings; a member that would exceed the cap waits for the next batch. [merge queue]
+- A wave with a recorded integration pass, all of whose members are ready, batches alone: the batch cap becomes the wave size, and the related-test cap is waived only while the pass covers exactly the member heads in the batch. The batch gate still runs once. [merge queue, wave.py passed-heads]
+- The batch gate runs the full suite on the batch head; a job that failed on a timeout is an environment failure and is rerun once. [merge queue]
+- A merge happens only through the gate, with a review verdict on every member head. [require-remote-review, merge queue]
+- Watch the queue log for the first gate failure and dispatch the fix at once; the failure test list is complete only after every job ends. [manual]
+- Only people set or remove `hold`; the queue never does. Clear a drop marker only with the queue's clear tool. [merge queue]
+- Merging inside standing authorization needs no new question once every applicable check and review is on the final head. [require-remote-review]
+
+## 8. Cleanup
+
+- Every branch ends: merged, folded into another branch, or closed with a recorded reason. [stale-work-watch.py: report]
+- Delete a branch or worktree only when every commit is reachable from the default branch or its head equals a merged or closed PR head, nothing is uncommitted and no Owner retention applies; re-check the head at deletion. [manual]
+- Remove a worktree with `git worktree remove`, then `git worktree prune`; never delete its directory. [manual]
+- Record every deletion of a branch, worktree or file set in the PR description or a record. [manual]
+- Before reporting, run `stray-procs.sh <own worktree>` and name what it lists; only the coordinator kills, with scoped evidence. [stray-procs.sh: refuses unsafe kill scopes]
+- Close issues verified as delivered on the default branch; leave a partly delivered umbrella issue open with its remaining work. [manual]
+
+## 9. Records
+
+- Rulings, acceptance results, copy, deferred findings, memory and task specs live only in the records store, written through `records.py` with `RECORDS_ACTOR` set; generated Markdown is read-only. [records.py]
+- Reports, briefs, plans and notes never go into a file; agents report in their final message, persistent text goes to `records.py` on stdin. [block-record-files]
+- A queue line changes at every state change of its package; `{pr=new}` becomes `{pr=#N}` when the PR opens. [collect-to-pr.py --queue; manual otherwise]
+- Progress goes to the owning issue at delivery checkpoints, not as a PR per update. [manual]
+- A handoff at context exhaustion or a budget stop is a task record with live PR, branch and run state. [manual]
+- Standing rules live in records, are cited from CLAUDE.md or this file and are enforced by a tool or hook; memory holds no copy. [manual]
+- Every status statement (PR state, counts, estimates) comes from a command run in the same turn. [manual]
+
+## Project overlay
+
+Each project's CLAUDE.md (and AGENTS.md for Codex) defines, in one short section:
+- build nodes, slot counts, and whether tests may run on the coordinator host;
+- the routing table: agents, Codex models and efforts per risk class;
+- the queue record and its line format, the pre-dispatch hook, lane names and the role marker;
+- review: the remote reviewer and its head marker, review tiers or labels, the in-place finding policy;
+- merge queue: batch cap, related-test cap, gate, pause and resume;
+- pre-commit and pre-push hooks and their pass markers;
+- generated files excluded from the conflict matrix and regenerated at land;
+- PR and issue text language.
