@@ -38,6 +38,13 @@
 - `skills/codex-local`：告诉 Claude 什么时候、怎么用上面这个工具。
 - `skills/board-coordinator`：协调者循环：每轮填满空闲 worker、并行清理积压，直到看板清空。
 
+### 记录库 `tools/records.py`
+- 只追加的 SQLite 记录库，存裁定、验收、文案、后置项、任务和 Claude 记忆；Markdown 文件由它生成，只读，不要手改。测试：`python3 -m unittest tools/test_records.py`。
+- 记忆的 `MEMORY.md` 每行一条链接，链接后的说明直接取该记忆的 `description`，所以索引不会和记忆内容不一致。
+  - `memory-update` 换正文时必须同时给 `--description`；原说明仍然成立时加 `--keep-description`。`--label` 改链接文字。
+  - `records.py check` 会报告没有 description 的索引条目，以及旧格式里残留的说明文字；用 `memory-index --normalize` 改成新格式。
+- 路径默认在家目录下，可用环境变量覆盖：`RECORDS_HOME`（默认 `~/records-store`）、`RECORDS_MEMORY_ROOT`（默认 `~/.claude/projects`）、`RECORDS_DEFAULT_SLUG`（默认由当前目录推出）。写入时要设 `RECORDS_ACTOR`。
+
 ### 配置 `config/`
 - `statusline.py`、`statusline-command.sh`：状态栏。
 - `work-owed.example.json`：欠账守卫的配置示例。

@@ -1,0 +1,922 @@
+"""Tests for records.py; run with: RECORDS_HOME unset, `python3 -m unittest tools/test_records.py`."""
+import importlib
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+TOOLS = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(TOOLS))
+
+LEDGER = """# ledger
+## (a) Counts
+## (b) Ledger
+| id | Problem (Chinese) | Sources | PR | Status | Note |
+|---|---|---|---|---|---|
+| L01 | 问题一 | R01 | #100 | UNDER REVIEW | 备注 |
+| RS1 | 包一 | O42 | #101 | UNDER REVIEW | |
+| id | Content | Source |
+|---|---|---|
+| I01 | 信息一 | R10 |
+## (c) rest
+"""
+RECONCILE = """# reconcile
+## Table
+| id | title | state | evidence | flag |
+|---|---|---|---|---|
+| L01 | problem one | DELIVERED v0.9.8 | #100 merge abc | - |
+| RS1 | package one | DELIVERED v0.9.8 | #101 merge def | - |
+"""
+MEMORY = """---
+name: owner-ruling-2026-10-30-sample
+description: "10-30 「批准」: sample ruling"
+metadata:
+  modified: 2026-10-30T00:00:00Z
+---
+
+Owner 2026-10-30 verbatim: 「批准」. Recorded #2874 comment 6485036316.
+Related: [[other-note]].
+"""
+COMMENTS = [
+    {"url": "https://github.com/your-account/your-repo/issues/2874#issuecomment-1", "createdAt": "2026-10-28T00:00:00Z",
+     "body": "PR-X #2903 文案记录\n\n| 位置（类别 / 键） | 触发条件 | 修改前 | 修改后（中文） | 修改后（英文） | 理由 |\n|---|---|---|---|---|---|\n| 控制台 `a.b` | 条件 | 旧 | 新 | New | 理由一 |\n| 控制台 `c.d` | 条件 | 旧二 | 新二 | New two | 理由二 |\n"},
+    {"url": "https://github.com/your-account/your-repo/issues/2874#issuecomment-2", "createdAt": "2026-10-29T00:00:00Z",
+     "body": "文案记录（#2904，提交 ef788ff3b）\n\n- 位置：x\n- 修改前：旧\n- 修改后：新\n- 生效范围：合入后。\n"},
+    {"url": "https://github.com/your-account/your-repo/issues/2874#issuecomment-3", "createdAt": "2026-10-27T00:00:00Z",
+     "body": "Owner 2026-10-27：「104项也完成」"},
+]
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = pathlib.Path(self.tmp.name) / "records"
+        os.environ["RECORDS_HOME"] = str(self.home)
+        os.environ["RECORDS_ACTOR"] = "test"
+        import records
+        self.records = importlib.reload(records)
+        self.con = self.records.connect()
+
+    def tearDown(self):
+        self.con.close()
+        for p in self.home.rglob("*.md"):
+            os.chmod(str(p), 0o644)
+        self.tmp.cleanup()
+
+    def cli(self, *args, check=True):
+        env = dict(os.environ)
+        r = subprocess.run(["/usr/bin/python3", str(TOOLS / "records.py")] + list(args), capture_output=True, text=True, env=env, timeout=60)
+        if check:
+            self.assertEqual(r.returncode, 0, r.stderr)
+        return r
+
+    def add(self, kind, rid, **fields):
+        self.records.write_change(self.con, kind, rid, "add", fields, "test", "t")
+        self.records.render_after_write(self.con, rid)
+
+
+class AppendOnlyHistory(Base):
+    def test_history_grows_and_keeps_every_payload(self):
+        self.add("acceptance", "acc-T1", project="p", scenario="s", status="OPEN")
+        self.records.write_change(self.con, "acceptance", "acc-T1", "update", {"status": "DONE"}, "test", "r1")
+        self.records.write_change(self.con, "acceptance", "acc-T1", "update", {"status": "OPEN", "note": "n"}, "test", "r2")
+        hist = self.con.execute("SELECT * FROM changes WHERE record_id='acc-T1' ORDER BY id").fetchall()
+        self.assertEqual([h["op"] for h in hist], ["add", "update", "update"])
+        self.assertEqual([json.loads(h["payload"])["status"] for h in hist], ["OPEN", "DONE", "OPEN"])
+        self.assertEqual([h["reason"] for h in hist], ["t", "r1", "r2"])
+        self.assertTrue(hist[0]["id"] < hist[1]["id"] < hist[2]["id"])
+
+    def test_add_twice_and_update_missing_are_refused(self):
+        self.add("ruling", "rul-x", summary="a")
+        with self.assertRaises(SystemExit):
+            self.records.write_change(self.con, "ruling", "rul-x", "add", {"summary": "b"}, "test", None)
+        with self.assertRaises(SystemExit):
+            self.records.write_change(self.con, "ruling", "rul-y", "update", {"summary": "b"}, "test", None)
+        self.assertEqual(self.con.execute("SELECT count(*) FROM changes").fetchone()[0], 1)
+
+    def test_secret_refused(self):
+        with self.assertRaises(SystemExit):
+            self.records.write_change(self.con, "copy", "copy-s", "add", {"after": "token gho_" + "abcdefghijklmnopqrstuvwxyz0123"}, "test", None)
+        self.assertEqual(self.con.execute("SELECT count(*) FROM changes").fetchone()[0], 0)
+
+
+class CurrentStateDerivation(Base):
+    def test_current_row_equals_replay_and_rebuild(self):
+        self.add("copy", "copy-1", project="p", screen="k", before="a", after="b", extra="x")
+        self.records.write_change(self.con, "copy", "copy-1", "update", {"after": "c", "extra": None}, "test", None)
+        self.records.render_after_write(self.con, "copy-1")
+        rec = self.records.get_record(self.con, "copy-1")
+        self.assertEqual(rec["data"]["after"], "c")
+        self.assertNotIn("extra", rec["data"])
+        self.assertEqual(rec["data"]["decision"], "pending")
+        derived = self.records.derive_all(self.con)["copy-1"]
+        self.assertEqual(derived["state"], rec["data"])
+        self.con.execute("DELETE FROM records")
+        self.records.rebuild(self.con)
+        self.assertEqual(self.records.get_record(self.con, "copy-1")["data"], rec["data"])
+        self.assertEqual(self.records.check(self.con), [])
+
+    def test_check_flags_tampered_current_row(self):
+        self.add("ruling", "rul-1", summary="s")
+        self.con.execute("UPDATE records SET data=json_set(data,'$.summary','tampered') WHERE record_id='rul-1'")
+        self.assertTrue(any("does not match replay" in p for p in self.records.check(self.con)))
+
+    def test_views_expose_kind_fields(self):
+        self.add("acceptance", "acc-V", project="p", scenario="sc", result="PASS", status="PASS", date="2026-10-30")
+        row = self.con.execute("SELECT scenario, result, status FROM acceptance_v WHERE record_id='acc-V'").fetchone()
+        self.assertEqual(tuple(row), ("sc", "PASS", "PASS"))
+
+
+class DecideRegeneratesFile(Base):
+    def test_decide_writes_change_and_file(self):
+        self.add("copy", "copy-d", project="p", screen="k", before="a", after="b")
+        path = self.home / "copy" / "copy-d.md"
+        self.assertTrue(path.exists())
+        before_text = path.read_text(encoding="utf-8")
+        self.assertNotIn("| decision | 退回 |", before_text)
+        self.cli("decide", "copy-d", "退回", "--comment", "措辞不清")
+        hist = self.con.execute("SELECT * FROM changes WHERE record_id='copy-d' ORDER BY id").fetchall()
+        self.assertEqual(hist[-1]["op"], "decide")
+        self.assertEqual(json.loads(hist[-1]["payload"]), {"decision": "退回", "comment": "措辞不清"})
+        rec = self.records.get_record(self.con, "copy-d")
+        self.assertEqual(rec["decision"], "退回")
+        self.assertEqual(rec["data"]["decision_comment"], "措辞不清")
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("| decision | 退回 |", text)
+        self.assertIn("措辞不清", text)
+        index = (self.home / "copy" / "index.md").read_text(encoding="utf-8")
+        self.assertRegex(index, r"\[copy-d\]\(copy-d\.md\).*\| 退回 \|")
+        self.assertEqual(self.records.check(self.con), [])
+
+
+class ReadOnlyFiles(Base):
+    def test_header_and_mode(self):
+        self.add("ruling", "rul-h", project="p", summary="s", date="2026-10-30")
+        for path, rid in ((self.home / "ruling" / "rul-h.md", "rul-h"), (self.home / "ruling" / "index.md", "index:ruling")):
+            first = path.read_text(encoding="utf-8").split("\n", 1)[0]
+            m = self.records.HEADER_RE.match(first)
+            self.assertIsNotNone(m, first)
+            self.assertEqual(m.group(1), rid)
+            self.assertRegex(m.group(2), r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+            self.assertIn("do-not-edit", first)
+            self.assertEqual(os.stat(str(path)).st_mode & 0o777, 0o444)
+            with self.assertRaises(PermissionError):
+                open(str(path), "a").close()
+        text = (self.home / "ruling" / "rul-h.md").read_text(encoding="utf-8")
+        self.assertIn("请勿编辑", text)
+
+    def test_check_flags_edited_or_writable_file(self):
+        self.add("ruling", "rul-e", summary="s")
+        path = self.home / "ruling" / "rul-e.md"
+        os.chmod(str(path), 0o644)
+        with open(str(path), "a") as f:
+            f.write("edited\n")
+        problems = self.records.check(self.con)
+        self.assertTrue(any("content differs" in p for p in problems))
+        self.assertTrue(any("writable" in p for p in problems))
+        self.records.render_all(self.con)
+        self.assertEqual(self.records.check(self.con), [])
+
+
+class ConcurrentWriters(Base):
+    def test_two_processes_write_without_loss(self):
+        child = (
+            "import os, sys; sys.path.insert(0, %r); import records\n"
+            "con = records.connect()\n"
+            "for i in range(%d):\n"
+            "    rid = 'acc-%%s-%%d' %% (sys.argv[1], i)\n"
+            "    records.write_change(con, 'acceptance', rid, 'add', {'scenario': rid, 'project': 'p'}, sys.argv[1], None)\n"
+            "    records.render_after_write(con, rid)\n"
+        ) % (str(TOOLS), 25)
+        procs = [subprocess.Popen(["/usr/bin/python3", "-c", child, name], env=dict(os.environ), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for name in ("a", "b")]
+        outs = [p.communicate(timeout=120) for p in procs]
+        for p, (o, e) in zip(procs, outs):
+            self.assertEqual(p.returncode, 0, e)
+        ids = [r[0] for r in self.con.execute("SELECT record_id FROM changes")]
+        self.assertEqual(len(ids), 50)
+        self.assertEqual(len(set(ids)), 50)
+        self.assertEqual(self.con.execute("SELECT count(*) FROM records").fetchone()[0], 50)
+        self.records.render_kind_index(self.con, "acceptance")
+        self.assertEqual(self.records.check(self.con), [])
+
+
+class ImportDryRun(Base):
+    def setUp(self):
+        super().setUp()
+        self.fx = pathlib.Path(self.tmp.name) / "fx"
+        (self.fx / "mem").mkdir(parents=True)
+        (self.fx / "ledger.md").write_text(LEDGER, encoding="utf-8")
+        (self.fx / "reconcile.md").write_text(RECONCILE, encoding="utf-8")
+        (self.fx / "mem" / "owner-ruling-2026-10-30-sample.md").write_text(MEMORY, encoding="utf-8")
+        (self.fx / "comments.json").write_text(json.dumps(COMMENTS, ensure_ascii=False), encoding="utf-8")
+
+    def test_dry_run_counts_then_real_run_is_idempotent(self):
+        acc = json.loads(self.cli("import", "acceptance", "--dry-run", "--path", str(self.fx / "ledger.md"), "--reconcile", str(self.fx / "reconcile.md")).stdout)
+        self.assertEqual((acc["parsed"], acc["new_adds"], acc["updates"]), (3, 3, 2))
+        self.assertEqual(acc["sample"][0]["record_id"], "acc-L01")
+        rul = json.loads(self.cli("import", "rulings", "--dry-run", "--path", str(self.fx / "mem")).stdout)
+        self.assertEqual((rul["parsed"], rul["new_adds"]), (1, 1))
+        self.assertEqual(rul["sample"][0]["record_id"], "rul-ruling-2026-10-30-sample")
+        self.assertEqual(rul["sample"][0]["quote"], "批准")
+        self.assertEqual(rul["sample"][0]["comment_url"], "https://github.com/your-account/your-repo/issues/2874#issuecomment-6485036316")
+        cp = json.loads(self.cli("import", "copy", "--dry-run", "--path", str(self.fx / "comments.json")).stdout)
+        self.assertEqual((cp["parsed"], cp["new_adds"]), (3, 3))
+        self.assertEqual(cp["skipped"], ["3"])
+        self.assertEqual(self.con.execute("SELECT count(*) FROM changes").fetchone()[0], 0)
+        self.assertFalse((self.home / "acceptance").exists())
+
+        self.cli("import", "acceptance", "--path", str(self.fx / "ledger.md"), "--reconcile", str(self.fx / "reconcile.md"))
+        self.cli("import", "rulings", "--path", str(self.fx / "mem"))
+        self.cli("import", "copy", "--path", str(self.fx / "comments.json"))
+        self.assertEqual(self.con.execute("SELECT count(*) FROM changes").fetchone()[0], 3 + 2 + 1 + 3)
+        l01 = self.records.get_record(self.con, "acc-L01")["data"]
+        self.assertEqual(l01["status"], "DELIVERED v0.9.8")
+        self.assertEqual(l01["candidate"], "v1.0.1")
+        self.assertEqual(len(self.con.execute("SELECT id FROM changes WHERE record_id='acc-L01'").fetchall()), 2)
+        c2 = self.records.get_record(self.con, "copy-1-r2")["data"]
+        self.assertEqual((c2["screen"], c2["before"], c2["after_zh"], c2["after_en"], c2["pr"]), ("控制台 `c.d`", "旧二", "新二", "New two", "#2903"))
+        prose = self.records.get_record(self.con, "copy-2")["data"]
+        self.assertEqual((prose["pr"], prose["commit"], prose["activation"]), ("#2904", "ef788ff3b", "合入后。"))
+        self.assertEqual(self.records.check(self.con), [])
+        again = json.loads(self.cli("import", "acceptance", "--dry-run", "--path", str(self.fx / "ledger.md"), "--reconcile", str(self.fx / "reconcile.md")).stdout)
+        self.assertEqual((again["new_adds"], again["updates"], again["already_present"]), (0, 0, 3))
+        q = self.cli("query", "--kind", "copy", "--text", "New two", "--json").stdout
+        self.assertEqual([r["record_id"] for r in json.loads(q)], ["copy-1-r2"])
+
+SURVEY = [
+    {"label": None, "v": {"items": [
+        {"id": "#10", "title": "Open one", "source": "s", "priority": "P2", "area": "a", "status": "open", "remains": "r",
+         "blocks_acceptance": "no", "blocks_reason": "x", "evidence": "e"},
+        {"id": "#11", "title": "Done one", "status": "done-but-issue-open", "blocks_acceptance": "no"}], "notes": ""}},
+    {"label": None, "v": {"items": [], "notes": ""}},
+    {"label": None, "v": {"items": [], "notes": ""}},
+    {"label": None, "v": {"items": [{"id": "10-1", "title": "P2 sub item", "status": "open", "priority": "P2"}], "notes": ""}},
+    {"label": None, "v": {"items": [{"id": "D001", "title": "Registry", "status": "ruled-deferred"}], "notes": ""}},
+]
+OLD_CHANGES = """CREATE TABLE changes(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK(kind IN ('acceptance','ruling','copy')),
+    record_id TEXT NOT NULL,
+    op TEXT NOT NULL CHECK(op IN ('add','update','decide')),
+    payload TEXT NOT NULL CHECK(json_valid(payload)),
+    actor TEXT NOT NULL,
+    at TEXT NOT NULL,
+    reason TEXT
+)"""
+
+
+class DeferredKind(Base):
+    def survey(self):
+        path = pathlib.Path(self.tmp.name) / "survey.json"
+        path.write_text(json.dumps(SURVEY), encoding="utf-8")
+        return str(path)
+
+    def test_add_and_get(self):
+        self.add("deferred", "dfr-registry-d001", item="D001", title="T", status="open", date="2026-11-01")
+        rec = self.records.get_record(self.con, "dfr-registry-d001")
+        self.assertEqual((rec["kind"], rec["data"]["item"]), ("deferred", "D001"))
+        self.assertEqual(self.con.execute("SELECT title FROM deferred_v").fetchone()[0], "T")
+        self.assertEqual(self.records.check(self.con), [])
+
+    def test_import_twice_is_idempotent(self):
+        first = json.loads(self.cli("import", "deferred-survey", "--path", self.survey(), "--reason", "r1").stdout)
+        self.assertEqual((first["parsed"], first["written"]), (4, 4))
+        second = json.loads(self.cli("import", "deferred-survey", "--path", self.survey()).stdout)
+        self.assertEqual(second["written"], 0)
+        self.assertEqual(self.con.execute("SELECT count(*) FROM records WHERE kind='deferred'").fetchone()[0], 4)
+        self.assertEqual(self.con.execute("SELECT count(*) FROM changes").fetchone()[0], 4)
+        self.assertEqual(self.con.execute("SELECT DISTINCT reason FROM changes").fetchone()[0], "r1")
+        rec = self.records.get_record(self.con, "dfr-issues-p2p3-10-1")["data"]
+        self.assertEqual((rec["item"], rec["group"], rec["surveyed_at"]), ("10-1", "issues-p2p3", "2026-11-01"))
+        self.assertEqual(self.records.check(self.con), [])
+
+    def test_query_filters_status(self):
+        self.cli("import", "deferred-survey", "--path", self.survey())
+        out = json.loads(self.cli("query", "--kind", "deferred", "--status", "open", "--text", "P2", "--json").stdout)
+        self.assertEqual(sorted(r["record_id"] for r in out), ["dfr-issues-p2p3-10-1", "dfr-issues-unlabelled-10"])
+        out = json.loads(self.cli("query", "--kind", "deferred", "--status", "ruled-deferred", "--json").stdout)
+        self.assertEqual([r["record_id"] for r in out], ["dfr-registry-d001"])
+
+
+class MigrationFromThreeKinds(unittest.TestCase):
+    def test_old_check_is_widened_and_rows_kept(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp) / "records"
+            home.mkdir()
+            con = sqlite3.connect(str(home / "records.sqlite3"))
+            con.execute(OLD_CHANGES)
+            for i, k in enumerate(("acceptance", "ruling", "copy"), 1):
+                con.execute("INSERT INTO changes(kind,record_id,op,payload,actor,at,reason) VALUES(?,?,?,?,?,?,?)",
+                            (k, "%s-%d" % (k[:3], i), "add", json.dumps({"status": "OPEN", "n": i}), "a", "2026-10-01T00:00:00Z", "why"))
+            con.commit()
+            before = con.execute("SELECT id,kind,record_id,op,payload,actor,at,reason FROM changes ORDER BY id").fetchall()
+            con.close()
+            os.environ["RECORDS_HOME"] = str(home)
+            os.environ["RECORDS_ACTOR"] = "test"
+            import records
+            records = importlib.reload(records)
+            con = records.connect()
+            try:
+                after = [tuple(r) for r in con.execute("SELECT id,kind,record_id,op,payload,actor,at,reason FROM changes ORDER BY id")]
+                self.assertEqual(after, [tuple(r) for r in before])
+                self.assertEqual(con.execute("SELECT count(*) FROM sqlite_master WHERE name='changes_old'").fetchone()[0], 0)
+                self.assertEqual(con.execute("SELECT seq FROM sqlite_sequence WHERE name='changes'").fetchone()[0], 3)
+                records.rebuild(con)
+                records.write_change(con, "deferred", "dfr-registry-x", "add", {"title": "t", "status": "open"}, "a", "r")
+                self.assertEqual(con.execute("SELECT id FROM changes WHERE kind='deferred'").fetchone()[0], 4)
+                self.assertEqual(con.execute("SELECT count(*) FROM changes").fetchone()[0], 4)
+            finally:
+                con.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+FOUR_KIND_CHANGES = """CREATE TABLE changes(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK(kind IN ('acceptance','ruling','copy','deferred')),
+    record_id TEXT NOT NULL,
+    op TEXT NOT NULL CHECK(op IN ('add','update','decide')),
+    payload TEXT NOT NULL CHECK(json_valid(payload)),
+    actor TEXT NOT NULL,
+    at TEXT NOT NULL,
+    reason TEXT
+)"""
+SLUG = "-Volumes-----s-Test"
+NOTE = '---\nname: note-a\ndescription: "A: first"\nmetadata:\n  type: feedback\n  modified: 2026-10-30T00:00:00Z\n---\n\nBody of a.\n'
+NOTE_B = "---\nname: note-b\ndescription: plain b\ntype: user\n---\n\nBody of b.\n"
+INDEX = ("# Memory Index\n\n"
+         "- [A](note-a.md) — hook a · [B](note-b.md)\n"
+         "- [Read-only review, tests→CI](note-a.md)…\n"
+         "- [Direction](note-a.md) · [Over-conservative](note-b.md) (10-27: show+notify, never block)\n"
+         "  - indented [x](note-b.md)\n")
+
+
+class MemoryKind(Base):
+    def setUp(self):
+        super().setUp()
+        self.mroot = pathlib.Path(self.tmp.name) / "projects"
+        os.environ["RECORDS_MEMORY_ROOT"] = str(self.mroot)
+        self.records = importlib.reload(self.records)
+        self.dir = self.mroot / SLUG / "memory"
+        self.dir.mkdir(parents=True)
+        for name, text in (("note-a.md", NOTE), ("note-b.md", NOTE_B), ("MEMORY.md", INDEX), ("old.md", NOTE.replace("note-a", "old"))):
+            (self.dir / name).write_text(text, encoding="utf-8")
+
+    def tearDown(self):
+        for p in self.mroot.rglob("*.md"):
+            os.chmod(str(p), 0o644)
+        os.environ.pop("RECORDS_MEMORY_ROOT", None)
+        super().tearDown()
+
+    def mcli(self, *args, check=True, stdin=None):
+        r = subprocess.run(["/usr/bin/python3", str(TOOLS / "records.py")] + list(args) + ["--slug=" + SLUG],
+                           capture_output=True, text=True, env=dict(os.environ), timeout=60, input=stdin)
+        if check:
+            self.assertEqual(r.returncode, 0, r.stderr)
+        return r
+
+    def check(self):
+        return json.loads(self.cli("check", check=False).stdout)
+
+    def test_four_kind_check_is_widened_for_memory_and_task(self):
+        import sqlite3
+        home = pathlib.Path(self.tmp.name) / "old"
+        home.mkdir()
+        con = sqlite3.connect(str(home / "records.sqlite3"))
+        con.execute(FOUR_KIND_CHANGES)
+        con.execute("INSERT INTO changes(kind,record_id,op,payload,actor,at,reason) VALUES('deferred','dfr-x','add','{}','a','t','r')")
+        con.commit()
+        con.close()
+        os.environ["RECORDS_HOME"] = str(home)
+        records = importlib.reload(self.records)
+        con = records.connect()
+        try:
+            records.write_change(con, "task", "task-x", "add", {"body": "b", "path": str(home / "t.md")}, "a", "r")
+            records.write_change(con, "memory", "mem-s/x.md", "add", {"project": "s"}, "a", "r")
+            self.assertEqual(con.execute("SELECT count(*) FROM changes").fetchone()[0], 3)
+        finally:
+            con.close()
+
+    def test_index_lines_round_trip_structured_and_raw(self):
+        lines = self.records.index_payload(SLUG, INDEX)["lines"]
+        self.assertEqual("\n".join(self.records.render_index_line(e) for e in lines), INDEX)
+        self.assertEqual(["raw" if "raw" in e else "segs" for e in lines],
+                         ["raw", "raw", "segs", "segs", "segs", "raw", "raw"])
+        self.assertEqual(lines[3]["segs"][0]["after"], "…")
+        self.assertEqual(lines[4]["segs"][1]["after"], " (10-27: show+notify, never block)")
+        self.assertEqual(self.records.index_links(lines), ["note-a.md", "note-b.md", "note-a.md", "note-a.md", "note-b.md", "note-b.md"])
+
+    def test_import_is_byte_identical_and_switches_files(self):
+        before = {p.name: p.read_bytes() for p in self.dir.iterdir()}
+        r = self.cli("import-memory", "--slug=" + SLUG)
+        total = json.loads(r.stdout)["total"]
+        self.assertEqual((total["files"], total["switched"], total["roundtrip_ok"], total["mismatches"]), (4, 4, 4, 0))
+        for name, raw in before.items():
+            text = (self.dir / name).read_bytes()
+            if name != "MEMORY.md":
+                self.assertEqual(text, raw + self.records.MEM_SUFFIX.encode("utf-8"))
+            self.assertEqual(os.stat(str(self.dir / name)).st_mode & 0o777, 0o444)
+        self.assertTrue((self.dir / "note-a.md").read_text().startswith("---\nname: note-a\n"))
+        rec = self.records.get_record(self.con, "mem-%s/note-b.md" % SLUG)["data"]
+        self.assertEqual((rec["name"], rec["description"], rec["type"], rec["status"]), ("note-b", "plain b", "user", "active"))
+        self.assertEqual(self.records.get_record(self.con, "mem-%s/old.md" % SLUG)["data"]["status"], "unlisted")
+        self.assertIn("\n- [A](note-a.md) — A: first\n- [B](note-b.md) — plain b\n", (self.dir / "MEMORY.md").read_text())
+        self.assertTrue(any("stored hook text" in x for x in self.check()["problems"]))
+        again = json.loads(self.cli("import-memory", "--slug=" + SLUG).stdout)["total"]
+        self.assertEqual((again["new"], again["present"], again["switched"], again["mismatches"]), (0, 4, 0, 0))
+        self.mcli("memory-index", "--normalize")
+        self.assertEqual(self.check()["problems"], [])
+
+    def test_import_rolls_back_when_a_file_changes_mid_import(self):
+        orig = self.records.write_changes
+
+        def racing(con, items, actor, reason, before_commit=None):
+            with open(str(self.dir / "note-b.md"), "a", encoding="utf-8") as f:
+                f.write("late write\n")
+            return orig(con, items, actor, reason, before_commit)
+
+        self.records.write_changes = racing
+        rep = self.records.import_memory_dir(self.con, SLUG, "t", False)
+        self.assertIn("changed during import", rep["aborted"])
+        self.assertEqual(self.con.execute("SELECT count(*) FROM records WHERE kind='memory'").fetchone()[0], 0)
+        self.assertEqual((self.dir / "note-a.md").read_text(), NOTE)
+        self.assertTrue((self.dir / "note-b.md").read_text().endswith("late write\n"))
+
+    def test_add_update_index_edit_and_delete(self):
+        self.cli("import-memory", "--slug=" + SLUG)
+        self.mcli("memory-add", "new-c.md", "--description", "C: third", "--type", "project", "--body-file", "-",
+                  "--hook", "hook c", stdin="Body c.")
+        idx = (self.dir / "MEMORY.md").read_text()
+        self.assertIn("  - indented [x](note-b.md)\n- [new-c](new-c.md) — C: third\n\n<!-- generated", idx)
+        c = (self.dir / "new-c.md").read_text()
+        self.assertTrue(c.startswith('---\nname: new-c\ndescription: "C: third"\nmetadata:\n  type: project\n'))
+        self.assertIn("---\n\nBody c.\n", c)
+        self.mcli("memory-index", "--normalize")
+        self.mcli("memory-update", "note-a.md", "--description", 'A: "changed"', "--body-file", "-", stdin="\nNew a.\n")
+        a = (self.dir / "note-a.md").read_text()
+        self.assertIn('description: "A: \\"changed\\""\n', a)
+        self.assertIn("---\n\nNew a.\n", a)
+        self.assertEqual(self.records.get_record(self.con, "mem-%s/note-a.md" % SLUG)["data"]["description"], 'A: "changed"')
+        self.mcli("memory-index", "--set", "9", "--text", "- [C again](new-c.md) — edited")
+        self.assertIn("\n- [C again](new-c.md) — C: third\n", (self.dir / "MEMORY.md").read_text())
+        self.mcli("memory-index", "--remove", "9")
+        self.assertEqual(self.records.get_record(self.con, "mem-%s/new-c.md" % SLUG)["data"]["status"], "unlisted")
+        self.mcli("memory-index", "--append", "--text", "- [C](new-c.md)")
+        self.assertEqual(self.records.get_record(self.con, "mem-%s/new-c.md" % SLUG)["data"]["status"], "active")
+        r = self.mcli("memory-delete", "note-b.md", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("index line 8 links note-b.md but is not structured", r.stderr)
+        self.mcli("memory-index", "--remove", "8")
+        self.mcli("memory-delete", "note-b.md")
+        self.assertFalse((self.dir / "note-b.md").exists())
+        idx = (self.dir / "MEMORY.md").read_text()
+        self.assertNotIn("note-b.md", idx)
+        self.assertIn("- [A](note-a.md) — A: \"changed\"\n", idx)
+        self.assertIn("- [Direction](note-a.md) — A: \"changed\"\n", idx)
+        self.assertEqual(self.check()["problems"], [])
+
+    def test_index_hook_is_the_description_and_a_new_body_needs_one(self):
+        self.cli("import-memory", "--slug=" + SLUG)
+        self.mcli("memory-update", "note-a.md", "--description", "A: superseded by the 12-03 rule")
+        self.assertIn("\n- [A](note-a.md) — A: superseded by the 12-03 rule\n", (self.dir / "MEMORY.md").read_text())
+        self.mcli("memory-index", "--normalize")
+        r = self.mcli("memory-update", "note-a.md", "--body-file", "-", stdin="New rule.\n", check=False)
+        self.assertIn("a new body needs --description", r.stderr)
+        self.assertIn("Body of a.", (self.dir / "note-a.md").read_text())
+        self.mcli("memory-update", "note-a.md", "--body-file", "-", "--keep-description", "--label", "A2", stdin="New rule.\n")
+        self.assertIn("\n- [A2](note-a.md) — A: superseded by the 12-03 rule\n", (self.dir / "MEMORY.md").read_text())
+        self.assertEqual(self.check()["problems"], [])
+
+    def test_index_edit_from_a_stale_read_is_refused(self):
+        self.cli("import-memory", "--slug=" + SLUG)
+        rid = "mem-%s/MEMORY.md" % SLUG
+        stale = self.records.get_record(self.con, rid)
+        self.mcli("memory-index", "--append", "--text", "- [written by another session](note-a.md)")
+        lines = stale["data"]["lines"] + [{"raw": "- lost?"}]
+        with self.assertRaises(SystemExit) as cm:
+            self.records.mem_write(self.con, [("memory", rid, "update", {"lines": lines})], "t", "r",
+                                   {rid: stale["last_change_id"]})
+        self.assertIn("changed while this command ran", str(cm.exception))
+        self.assertIn("written by another session", (self.dir / "MEMORY.md").read_text())
+
+    def test_hand_edit_is_reported_refused_and_adoptable(self):
+        self.cli("import-memory", "--slug=" + SLUG)
+        p = self.dir / "note-a.md"
+        os.chmod(str(p), 0o644)
+        p.write_text(p.read_text() + "hand line\n", encoding="utf-8")
+        probs = self.check()["problems"]
+        self.assertIn("edited by hand (differs from the store): %s" % p, probs)
+        r = self.mcli("memory-update", "note-a.md", "--description", "x", check=False)
+        self.assertIn("differs from the store", r.stderr)
+        self.mcli("memory-adopt", "note-a.md")
+        self.mcli("memory-index", "--normalize")
+        self.assertEqual(self.records.get_record(self.con, "mem-%s/note-a.md" % SLUG)["data"]["body"], "\nBody of a.\nhand line\n")
+        self.assertEqual(self.check()["problems"], [])
+
+    def test_untracked_file_is_reported_and_never_deleted(self):
+        self.cli("import-memory", "--slug=" + SLUG)
+        self.mcli("memory-index", "--normalize")
+        (self.dir / "late.md").write_text("---\nname: late\n---\nx\n", encoding="utf-8")
+        out = self.check()
+        self.assertEqual(out["problems"], [])
+        self.assertTrue(any("untracked file" in n and n.endswith("late.md") for n in out["notes"]))
+        self.cli("rebuild")
+        self.assertEqual((self.dir / "late.md").read_text(), "---\nname: late\n---\nx\n")
+
+    def test_index_link_to_missing_record_is_a_problem(self):
+        (self.dir / "MEMORY.md").write_text(INDEX + "- [Gone](gone.md)\n", encoding="utf-8")
+        self.cli("import-memory", "--slug=" + SLUG)
+        self.assertIn("index link to missing record: %s/MEMORY.md -> gone.md" % SLUG, self.check()["problems"])
+
+    def test_generic_add_and_update_refuse_memory_and_task(self):
+        r = self.cli("add", "memory", "--id", "mem-x/y.md", "--set", "a=b", check=False)
+        self.assertIn("memory-* commands", r.stderr)
+
+
+class TaskKind(Base):
+    BODY = "# Task: fix it\n\nRulings: rul-x.\n"
+
+    def test_task_add_warns_and_renders_read_only(self):
+        target = pathlib.Path(self.tmp.name) / "task-a.md"
+        r = subprocess.run(["/usr/bin/python3", str(TOOLS / "records.py"), "task-add", "--repo", "atc", "--task", "a",
+                            "--path", str(target), "--body-file", "-"], input="  \n", capture_output=True, text=True,
+                           env=dict(os.environ), timeout=60)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("refused: empty text from stdin", r.stderr)
+        r = subprocess.run(["/usr/bin/python3", str(TOOLS / "records.py"), "task-add", "--repo", "atc", "--task", "a",
+                            "--path", str(target), "--body-file", "-"], input="# Task: <<FILL: goal>> 「x」\n",
+                           capture_output=True, text=True, env=dict(os.environ), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("1 <<FILL…>> placeholders", r.stderr)
+        self.assertIn("「」", r.stderr)
+        self.assertEqual(target.read_text(), "# Task: <<FILL: goal>> 「x」\n")
+        self.assertEqual(os.stat(str(target)).st_mode & 0o777, 0o444)
+        self.cli("task-update", "task-atc-a", "--replace", "<<FILL: goal>>", "ship", "--replace", "「x」", "rul-x")
+        self.assertEqual(target.read_text(), "# Task: ship rul-x\n")
+        self.assertEqual(self.records.get_record(self.con, "task-atc-a")["data"]["title"], "Task: ship rul-x")
+        self.assertEqual(json.loads(self.cli("check").stdout)["problems"], [])
+
+    def test_import_task_keeps_bytes_and_check_flags_edits(self):
+        target = pathlib.Path(self.tmp.name) / "task-b.md"
+        target.write_bytes(self.BODY.encode("utf-8"))
+        out = json.loads(self.cli("import-task", str(target), "--repo", "atc", "--task", "b").stdout)
+        self.assertTrue(out["identical"])
+        self.assertEqual(target.read_bytes(), self.BODY.encode("utf-8"))
+        self.assertEqual(os.stat(str(target)).st_mode & 0o777, 0o444)
+        os.chmod(str(target), 0o644)
+        target.write_text(self.BODY + "edit\n")
+        probs = json.loads(self.cli("check", check=False).stdout)["problems"]
+        self.assertIn("edited by hand (differs from the store): %s" % target, probs)
+        os.chmod(str(target), 0o644)
+
+
+class ArchiveFiles(Base):
+    EX = ["codex-local/**"]
+
+    def setUp(self):
+        super().setUp()
+        os.environ["RECORDS_MEMORY_ROOT"] = str(pathlib.Path(self.tmp.name) / "projects")
+        self.records = importlib.reload(self.records)
+        self.tree = pathlib.Path(self.tmp.name) / "tree"
+        self.real = pathlib.Path(os.path.realpath(str(self.tree)))
+        for rel, data in (("a/task.md", "# Stored task\n\nbody\n"), ("b/new.md", "# New brief\r\nline\n"),
+                          ("root.txt", "plain text ✓\n"), ("codex-local/task-x.md", "# codex\n"),
+                          ("bad.txt", b"\xff\xfe\x00"), ("empty.md", ""), ("blank.md", "  \n"), ("data.json", "{}")):
+            p = self.tree / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
+        self.records.import_task(self.con, self.tree / "a/task.md", "task-atc-stored", "test")
+        self.records.import_task(self.con, self.tree / "codex-local/task-x.md", "task-atc-x", "test")
+
+    def tearDown(self):
+        for p in self.tree.rglob("*"):
+            if p.is_file():
+                os.chmod(str(p), 0o644)
+        super().tearDown()
+
+    def run_archive(self, apply=True, **kw):
+        kw.setdefault("report_id", "task-arc-map-test")
+        return self.records.archive_files(self.con, str(self.tree), kw.pop("excludes", self.EX), apply=apply, **kw)
+
+    def nchanges(self):
+        return self.con.execute("SELECT count(*) FROM changes").fetchone()[0]
+
+    def test_class_a_and_b_round_trip_and_delete_only_with_apply(self):
+        before = self.nchanges()
+        dry = self.run_archive(apply=False)
+        self.assertEqual((dry["totals"]["A"], dry["totals"]["B"]), (1, 2))
+        self.assertEqual(self.nchanges(), before)
+        self.assertTrue((self.tree / "a/task.md").exists() and (self.tree / "b/new.md").exists())
+        rep = self.run_archive()
+        self.assertEqual(rep["failed"], [])
+        self.assertEqual(rep["deleted"], 3)
+        stored = self.records.get_record(self.con, "task-atc-stored")["data"]
+        self.assertNotIn("path", stored)
+        self.assertEqual(stored["source_path"], str(self.tree / "a/task.md"))
+        self.assertEqual((self.home / "task/task-atc-stored.md").read_bytes(), b"# Stored task\n\nbody\n")
+        rid = self.records.archive_rid("b/new.md", self.real / "b/new.md")
+        rec = self.records.get_record(self.con, rid)["data"]
+        self.assertEqual(rec["source_path"], str(self.tree / "b/new.md"))
+        self.assertEqual((self.home / "task" / (rid + ".md")).read_bytes(), "# New brief\r\nline\n".encode("utf-8"))
+        self.assertFalse((self.tree / "a/task.md").exists() or (self.tree / "b/new.md").exists())
+        files = json.loads(self.records.get_record(self.con, "task-arc-map-test")["data"]["body"])["files"]
+        self.assertEqual(files[str(self.tree)]["b/new.md"], rid)
+        self.assertEqual(self.records.check(self.con), [])
+
+    def test_render_does_not_recreate_deleted_source(self):
+        self.run_archive()
+        self.cli("render")
+        self.assertFalse((self.tree / "a/task.md").exists())
+        self.assertFalse((self.tree / "root.txt").exists())
+        self.assertEqual(json.loads(self.cli("check").stdout)["problems"], [])
+
+    def test_byte_mismatch_keeps_file(self):
+        p = self.tree / "a/task.md"
+        os.chmod(str(p), 0o644)
+        p.write_text("# Stored task\n\nedited\n", encoding="utf-8")
+        rep = self.run_archive()
+        self.assertIn(str(p), [f["path"] for f in rep["failed"]])
+        self.assertEqual(p.read_text(encoding="utf-8"), "# Stored task\n\nedited\n")
+        self.assertEqual(self.records.get_record(self.con, "task-atc-stored")["data"]["path"], str(p))
+
+    def test_file_changed_during_run_is_not_deleted(self):
+        orig_store, orig_payload = self.records.archive_store, self.records.archive_payload
+        late, early = self.tree / "root.txt", self.tree / "b/new.md"
+
+        def store(con, f, actor):
+            err = orig_store(con, f, actor)
+            if f["real"].name == late.name:
+                late.write_text("changed after store\n", encoding="utf-8")
+            return err
+
+        def payload(f):
+            p = orig_payload(f)
+            if f["real"].name == early.name:
+                early.write_text("changed inside the transaction\n", encoding="utf-8")
+            return p
+        self.records.archive_store, self.records.archive_payload = store, payload
+        try:
+            rep = self.run_archive()
+        finally:
+            self.records.archive_store, self.records.archive_payload = orig_store, orig_payload
+        reasons = {f["path"]: f["reason"] for f in rep["failed"]}
+        self.assertIn("changed during the run", reasons[str(late)])
+        self.assertIn("changed during the run", reasons[str(early)])
+        self.assertEqual(late.read_text(encoding="utf-8"), "changed after store\n")
+        self.assertEqual(early.read_text(encoding="utf-8"), "changed inside the transaction\n")
+        self.assertIsNone(self.records.get_record(self.con, self.records.archive_rid("b/new.md", self.real / "b/new.md")))
+
+    def test_non_utf8_and_empty_skipped_other_types_untouched(self):
+        rep = self.run_archive()
+        reasons = {pathlib.Path(s["path"]).name: s["reason"] for s in rep["skipped"]}
+        self.assertEqual(reasons, {"bad.txt": "not UTF-8", "empty.md": "empty", "blank.md": "empty"})
+        for name in ("bad.txt", "empty.md", "blank.md", "data.json"):
+            self.assertTrue((self.tree / name).exists(), name)
+
+    def test_hidden_directory_untouched(self):
+        p = self.tree / "x/.venv/lib/LICENSE.txt"
+        p.parent.mkdir(parents=True)
+        p.write_text("license\n", encoding="utf-8")
+        rep = self.run_archive()
+        self.assertTrue(p.exists())
+        self.assertIn({"path": str(self.tree / "x/.venv"), "top": "x", "reason": "hidden directory", "files": 1}, rep["skipped"])
+
+    def test_rerun_adds_no_records(self):
+        self.run_archive()
+        n, c = self.con.execute("SELECT count(*) FROM records").fetchone()[0], self.nchanges()
+        self.run_archive()
+        self.assertEqual((self.con.execute("SELECT count(*) FROM records").fetchone()[0], self.nchanges()), (n, c))
+        (self.tree / "b").mkdir(exist_ok=True)
+        (self.tree / "b/new.md").write_bytes("# New brief\r\nline\n".encode("utf-8"))
+        rep = self.run_archive()
+        self.assertEqual((rep["totals"]["A"], rep["totals"]["B"], rep["deleted"]), (1, 0, 1))
+        self.assertEqual(self.con.execute("SELECT count(*) FROM records").fetchone()[0], n)
+
+    def test_already_stored_only_leaves_class_b(self):
+        rep = self.run_archive(stored_only=True)
+        self.assertEqual(rep["deleted"], 1)
+        self.assertFalse((self.tree / "a/task.md").exists())
+        self.assertTrue((self.tree / "b/new.md").exists() and (self.tree / "root.txt").exists())
+        self.assertEqual(self.records.check(self.con), [])
+
+    def test_excluded_glob_untouched(self):
+        self.run_archive()
+        p = self.tree / "codex-local/task-x.md"
+        self.assertEqual(p.read_text(encoding="utf-8"), "# codex\n")
+        self.assertEqual(self.records.get_record(self.con, "task-atc-x")["data"]["path"], str(p))
+
+    def test_citation_repointed_with_history(self):
+        cite = "see %s/b/new.md, %s/b/new.md.bak and %s/b/" % (self.tree, self.real, self.tree)
+        self.add("deferred", "dfr-cite", title="t", evidence=cite, related=["%s/root.txt" % self.real])
+        self.add("ruling", "rul-cite", summary="Owner: 「%s/root.txt」 then %s/root.txt" % (self.tree, self.tree),
+                 quote="%s/root.txt" % self.tree)
+        dry = self.run_archive(apply=False)
+        self.assertEqual(dry["citations"]["records"], 2)
+        self.run_archive()
+        rid = self.records.archive_rid("b/new.md", self.real / "b/new.md")
+        d = self.records.get_record(self.con, "dfr-cite")["data"]
+        self.assertEqual(d["evidence"], "see %s, %s/b/new.md.bak and %s/b/" % (rid, self.real, self.tree))
+        self.assertEqual(d["related"], [self.records.archive_rid("root.txt", self.real / "root.txt")])
+        hist = self.con.execute("SELECT op, reason FROM changes WHERE record_id='dfr-cite' ORDER BY id").fetchall()
+        self.assertEqual([tuple(h) for h in hist][-1], ("update", "archive-files: cite record ids"))
+        r = self.records.get_record(self.con, "rul-cite")["data"]
+        self.assertEqual(r["quote"], "%s/root.txt" % self.tree)
+        self.assertEqual(r["summary"], "Owner: 「%s/root.txt」 then %s" % (self.tree, d["related"][0]))
+        self.assertEqual(self.records.check(self.con), [])
+
+    def test_root_inside_records_refused(self):
+        with self.assertRaises(SystemExit):
+            self.records.archive_files(self.con, str(self.home), [])
+
+
+BASE_REASON = "normalise closed sets (rul-ruling-2026-11-13-coordinator-enforcement 丙)"
+ALLOWED = "open, in-pr, partly-done, evidence-only, ruled-deferred, unknown, closure-pending, done-but-issue-open, done, superseded, obsolete"
+TEXT1 = "refused: status %r is not allowed for deferred records; allowed: " + ALLOWED
+TEXT2 = "refused: priority %r is not allowed for deferred records; allowed: P0, P1, P2, P3"
+TEXT3 = "refused: status cannot be removed from a deferred record; allowed: " + ALLOWED
+TEXT5 = "refused: status %r is not a deferred status; allowed: " + ALLOWED
+
+
+class ClosedSets(Base):
+    def setUp(self):
+        super().setUp()
+        os.environ["RECORDS_MEMORY_ROOT"] = str(pathlib.Path(self.tmp.name) / "projects")
+        self.records = importlib.reload(self.records)
+        self.con.close()
+        self.con = self.records.connect()
+
+    def tearDown(self):
+        os.environ.pop("RECORDS_MEMORY_ROOT", None)
+        super().tearDown()
+
+    def legacy(self, rid, **fields):
+        self.con.execute("INSERT INTO changes(kind,record_id,op,payload,actor,at,reason) VALUES('deferred',?,'add',?,'test','2026-11-01T00:00:00Z','legacy')",
+                         (rid, json.dumps(dict(title="T", date="2026-11-01", **fields))))
+        self.records.rebuild(self.con)
+        self.records.render_all(self.con, "deferred")
+
+    def data(self, rid):
+        return json.loads(self.con.execute("SELECT data FROM records WHERE record_id=?", (rid,)).fetchone()[0])
+
+    def nchanges(self):
+        return self.con.execute("SELECT count(*) FROM changes").fetchone()[0]
+
+    def survey(self, items):
+        path = pathlib.Path(self.tmp.name) / "s.json"
+        path.write_text(json.dumps([{"label": None, "v": {"items": items, "notes": ""}}] + [{"label": None, "v": {"items": [], "notes": ""}}] * 4), encoding="utf-8")
+        return str(path)
+
+    def test_alias_is_stored_canonical_and_reason_keeps_the_literal(self):
+        r = self.cli("add", "deferred", "--id", "dfr-t1", "--set", "title=T", "--set", "status=accepted", "--set", "priority=priority:p1", "--reason", "r")
+        self.assertEqual(len(json.loads(r.stdout)["canonicalised"]), 2)
+        d = self.data("dfr-t1")
+        self.assertEqual((d["status"], d["priority"]), ("open", "P1"))
+        reason = self.con.execute("SELECT reason FROM changes").fetchone()[0]
+        self.assertEqual(reason, "r [canonicalised: status 'accepted' -> 'open'; priority 'priority:p1' -> 'P1']")
+
+    def test_unknown_values_are_refused_and_write_nothing(self):
+        r = self.cli("add", "deferred", "--id", "dfr-t1", "--set", "title=T", "--set", "status=fixed-in-pr-3120", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(r.stderr.startswith(TEXT1 % "fixed-in-pr-3120"), r.stderr)
+        r = self.cli("add", "deferred", "--id", "dfr-t1", "--set", "title=T", "--set", "priority=P2/P3", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(r.stderr.startswith(TEXT2 % "P2/P3"), r.stderr)
+        self.assertEqual(self.nchanges(), 0)
+
+    def test_add_without_status_is_open_and_status_cannot_be_removed(self):
+        self.cli("add", "deferred", "--id", "dfr-t1", "--set", "title=T")
+        self.assertEqual(self.data("dfr-t1")["status"], "open")
+        r = self.cli("update", "dfr-t1", "--set", "status=", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(r.stderr.startswith(TEXT3), r.stderr)
+        self.assertEqual(self.data("dfr-t1")["status"], "open")
+
+    def test_priority_none_and_empty_mean_absent_never_null(self):
+        self.cli("add", "deferred", "--id", "dfr-t1", "--set", "title=T", "--set", "priority=none")
+        self.assertNotIn("priority", self.data("dfr-t1"))
+        for rid, val in (("dfr-t2", "NONE"), ("dfr-t3", "")):
+            self.cli("add", "deferred", "--id", rid, "--set", "title=T", "--set", "priority=P1")
+            self.cli("update", rid, "--set", "priority=" + val)
+            self.assertNotIn("priority", self.data(rid))
+        self.cli("add", "deferred", "--id", "dfr-t4", "--set", "title=T", "--set", "priority=P3")
+        self.assertEqual(self.data("dfr-t4")["priority"], "P3")
+
+    def test_resolved_is_closure_pending_and_upper_case_done_meets_the_closure_rule(self):
+        self.cli("add", "deferred", "--id", "dfr-t1", "--set", "title=T", "--set", "status=resolved")
+        self.assertEqual(self.data("dfr-t1")["status"], "closure-pending")
+        self.cli("add", "deferred", "--id", "dfr-t2", "--set", "title=T")
+        r = self.cli("update", "dfr-t2", "--set", "status=DONE", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("needs: closed_file_line, closed_test", r.stderr)
+        self.cli("update", "dfr-t2", "--set", "status=DONE", "--set", "closed_file_line=a.py:1", "--set", "closed_test=test_a")
+        self.assertEqual(self.data("dfr-t2")["status"], "done")
+
+    def test_legacy_record_takes_other_updates_and_history_replays(self):
+        self.legacy("dfr-t1", status="accepted", priority="p3")
+        self.cli("update", "dfr-t1", "--set", "remains=x")
+        self.assertEqual(self.data("dfr-t1")["status"], "accepted")
+        self.cli("normalise")
+        self.records.rebuild(self.con)
+        d = self.data("dfr-t1")
+        self.assertEqual((d["status"], d["priority"]), ("open", "P3"))
+        self.assertEqual(self.records.check(self.con), [])
+
+    def test_normalise_maps_every_literal_and_never_closes(self):
+        rows = {}
+        for i, (st, to) in enumerate([
+                ("accepted", "open"), ("deferred", "open"), ("in_progress", "open"), ("resolved", "closure-pending"),
+                ("gone", "closure-pending"), ("implemented", "closure-pending"),
+                ("implemented-local-browser-blocked", "closure-pending"), ("closed", "closure-pending"),
+                ("delivered", "closure-pending"), ("decided", "closure-pending"), ("obsolete-premise", "closure-pending"),
+                ("open", "open"), ("done", "done"), ("unknown", "unknown")]):
+            rows["dfr-s%d" % i] = (dict(status=st), (to, None, None), st in CHECK)
+        rows["dfr-miss"] = ({}, ("open", None, None), False)
+        migrated = [(k, v, k) for k, v in self.records.PRIORITY_MIGRATION.items()]
+        self.assertEqual(len(migrated), 16)
+        for i, (pr, to, note) in enumerate([("p3", "P3", None), ("p1", "P1", None), ("priority:p1", "P1", None),
+                                            ("none", None, None), ("P2", "P2", None)] + migrated):
+            rows["dfr-p%d" % i] = (dict(status="open", priority=pr), ("open", to, note), False)
+        rows["dfr-note"] = (dict(status="open", priority="P1-unverified", priority_note="old"), ("open", "P1", "old | P1-unverified"), False)
+        for rid, (f, _, _) in rows.items():
+            self.legacy(rid, **f)
+        closed_before = {r[0] for r in self.con.execute("SELECT record_id FROM records WHERE status IN ('done','superseded','obsolete')")}
+        n0 = self.nchanges()
+        plan = json.loads(self.cli("normalise", "--dry-run").stdout)
+        self.assertTrue(plan["dry_run"])
+        self.assertEqual(self.nchanges(), n0)
+        out = json.loads(self.cli("normalise").stdout)
+        self.assertEqual(out["unmapped"], [])
+        for rid, (_, (st, pr, note), _) in rows.items():
+            d = self.data(rid)
+            self.assertEqual((d.get("status"), d.get("priority"), d.get("priority_note")), (st, pr, note), rid)
+        closed_after = {r[0] for r in self.con.execute("SELECT record_id FROM records WHERE status IN ('done','superseded','obsolete')")}
+        self.assertEqual(closed_before, closed_after)
+        for r in self.con.execute("SELECT op, reason FROM changes WHERE id > ?", (self.nchanges() - out["records_changed"],)):
+            self.assertEqual(r["op"], "update")
+            self.assertTrue(r["reason"].startswith(BASE_REASON), r["reason"])
+        want = {rid for rid, (_, _, chk) in rows.items() if chk}
+        self.assertEqual({c["record_id"] for c in out["check_list"]}, want)
+        self.assertTrue(all(c["status_now"] in ("open", "closure-pending") for c in out["check_list"]))
+        self.assertEqual({c["record_id"]: c["status_now"] for c in out["check_list"]}["dfr-s3"], "closure-pending")
+        again = json.loads(self.cli("normalise", "--dry-run").stdout)
+        self.assertEqual(again["records_changed"], 0)
+        self.assertEqual(json.loads(self.cli("normalise").stdout)["records_changed"], 0)
+
+    def test_normalise_reports_unmapped_and_exits_3(self):
+        self.legacy("dfr-a", status="fixed-in-pr-3120")
+        self.legacy("dfr-b", status="DONE")
+        self.legacy("dfr-c", status="open", priority="urgent")
+        r = self.cli("normalise", check=False)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertEqual({(u["record_id"], u["field"], u["value"]) for u in out["unmapped"]},
+                         {("dfr-a", "status", "fixed-in-pr-3120"), ("dfr-b", "status", "DONE"), ("dfr-c", "priority", "urgent")})
+        self.assertEqual((self.data("dfr-a")["status"], self.data("dfr-b")["status"], self.data("dfr-c")["priority"]),
+                         ("fixed-in-pr-3120", "DONE", "urgent"))
+
+    def test_query_status_alias_and_typo(self):
+        self.cli("add", "deferred", "--id", "dfr-t1", "--set", "title=T")
+        out = json.loads(self.cli("query", "--kind", "deferred", "--status", "accepted", "--json").stdout)
+        self.assertEqual([r["record_id"] for r in out], ["dfr-t1"])
+        r = self.cli("query", "--kind", "deferred", "--status", "opne", "--json", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(r.stderr.startswith(TEXT5 % "opne"), r.stderr)
+        r = self.cli("query", "--status", "OPEN", "--json")
+        self.assertEqual(json.loads(r.stdout), [])
+
+    def test_survey_import_is_canonical_and_reimport_writes_nothing(self):
+        path = self.survey([{"id": "x1", "title": "A", "status": "open", "priority": "p2"},
+                            {"id": "x2", "title": "B", "status": "open", "priority": "priority:p1"}])
+        self.cli("import", "deferred-survey", "--path", path)
+        self.assertEqual([self.data("dfr-issues-unlabelled-x1")["priority"], self.data("dfr-issues-unlabelled-x2")["priority"]], ["P2", "P1"])
+        self.assertEqual(json.loads(self.cli("import", "deferred-survey", "--path", path).stdout)["written"], 0)
+        bad = self.survey([{"id": "x3", "title": "C", "status": "open", "priority": "P2/P3"}])
+        self.assertNotEqual(self.cli("import", "deferred-survey", "--path", bad, check=False).returncode, 0)
+        self.assertNotEqual(self.cli("import", "deferred-survey", "--path", bad, "--dry-run", check=False).returncode, 0)
+
+    def test_other_kinds_keep_free_text(self):
+        for kind, rid, st in (("acceptance", "acc-t1", "accepted"), ("acceptance", "acc-t2", "DELIVERED v0.9.9"),
+                              ("ruling", "rul-t1", "current"), ("copy", "copy-t1", "recorded")):
+            self.cli("add", kind, "--id", rid, "--set", "project=p", "--set", "status=" + st)
+            self.assertEqual(self.data(rid)["status"], st)
+        self.cli("add", "deferred", "--id", "dfr-t1", "--set", "title=T", "--set", "status=accepted")
+        self.assertEqual(self.data("dfr-t1")["status"], "open")
+
+    def test_check_notes_values_outside_the_sets(self):
+        self.legacy("dfr-t1", status="accepted")
+        notes = json.loads(self.cli("check").stdout)["notes"]
+        self.assertIn("deferred: 1 status and 0 priority values outside the closed sets (records.py normalise --dry-run lists them)", notes)
+        self.cli("normalise")
+        notes = json.loads(self.cli("check").stdout)["notes"]
+        self.assertFalse([n for n in notes if n.startswith("deferred:")])
+
+
+CHECK = {"accepted", "resolved", "gone", "implemented", "implemented-local-browser-blocked", "closed", "delivered",
+         "decided", "obsolete-premise"}
