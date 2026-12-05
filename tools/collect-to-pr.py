@@ -1,0 +1,235 @@
+#!/usr/bin/python3
+"""Publish a collected local branch into a PR: tests, push, PR, retire runs, optional queue line.
+
+Exit codes: 2 usage or config, 3 precondition, 4 tests failed, 5 publish failed, 6 after-publish step failed.
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+TOOLS = os.path.expanduser("~/.claude/tools")
+DEFAULTS = {
+    "COLLECT_GH": "gh",
+    "COLLECT_NODE_CHECK": "/usr/bin/python3 %s/node-check.py" % TOOLS,
+    "COLLECT_CODEX_LOCAL": "/usr/bin/python3 %s/codex-local.py" % TOOLS,
+    "COLLECT_RECORDS": "/usr/bin/python3 %s/records.py" % TOOLS,
+}
+CJK = re.compile("[一-鿿]")
+DRY = False
+
+
+class Stop(Exception):
+    def __init__(self, msg, code=3):
+        super().__init__(msg)
+        self.code = code
+
+
+def tool(name):
+    return shlex.split(os.environ.get(name) or DEFAULTS[name])
+
+
+def delays():
+    return [float(x) for x in os.environ.get("COLLECT_RETRY_DELAYS", "5,20,60").split(",")]
+
+
+def run(cmd, check=True, write=False, stdin=None, net=False, code=3):
+    """Run a command; a dry run prints writes instead, and net=True retries failures with bounded waits."""
+    if write and DRY:
+        print("[dry-run] " + " ".join(shlex.quote(c) for c in cmd))
+        return ""
+    waits = delays() if net else []
+    for i in range(len(waits) + 1):
+        p = subprocess.run(cmd, capture_output=True, text=True, input=stdin)
+        if p.returncode == 0 or not check:
+            return p.stdout
+        if i < len(waits):
+            time.sleep(waits[i])
+    raise Stop("command failed (%d): %s\n%s" % (p.returncode, " ".join(cmd), (p.stderr or p.stdout).strip()), 5 if net else code)
+
+
+def git(*args, check=True, net=False):
+    return run(["git", *args], check=check, net=net).strip()
+
+
+def load_config(key):
+    path = os.environ.get("COLLECT_CONFIG") or os.path.join(TOOLS, "collect-to-pr.json")
+    cfg = {"pr_text_chinese": False, "tests_dir": "tests", "default_base": "main",
+           "marker_dirs": ["targeted-ok", "preflight-ok"], "queue_record": None}
+    if os.path.exists(path):
+        data = json.load(open(path, encoding="utf-8"))
+        cfg.update(data.get("*", {}))
+        cfg.update(data.get(key, {}))
+    return cfg
+
+
+def source_tests(base, branch, tests_dir):
+    """Changed test files plus tests that import a changed source module."""
+    changed = git("diff", "--name-only", "%s...%s" % (base, branch)).splitlines()
+    found = {f for f in changed if f.startswith(tests_dir + "/") and f.endswith(".py") and os.path.exists(f)}
+    for f in changed:
+        if not f.endswith(".py") or f.startswith(tests_dir + "/") or not os.path.exists(f):
+            continue
+        mod = f[:-3].replace("/", ".")
+        if mod.endswith(".__init__"):
+            mod = mod[: -len(".__init__")]
+        pkg, _, name = mod.rpartition(".")
+        pats = [re.escape(mod)]
+        if pkg:
+            pats.append(r"from\s+%s\s+import\s+[^\n]*\b%s\b" % (re.escape(pkg), re.escape(name)))
+        rx = re.compile("|".join(pats))
+        for t in git("ls-files", tests_dir).splitlines():
+            if t.endswith(".py") and rx.search(open(t, encoding="utf-8", errors="replace").read()):
+                found.add(t)
+    return sorted(found)
+
+
+def ensure_tests(args, cfg, base, head):
+    common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    for kind in cfg["marker_dirs"]:
+        if os.path.exists(os.path.join(common, kind, head)):
+            return "skipped, %s marker exists for %s" % (kind, head[:7])
+    if args.tests == ["auto"]:
+        files = source_tests(base, args.branch, cfg["tests_dir"])
+        if not files:
+            raise Stop("no test file maps to the changed files; pass --tests <files...> explicitly")
+    else:
+        files = args.tests
+    cmd = tool("COLLECT_NODE_CHECK") + ["test", "--clean", "pytest"] + files
+    if DRY:
+        print("[dry-run] " + " ".join(shlex.quote(c) for c in cmd))
+        return "dry run, %d file(s)" % len(files)
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode:
+        raise Stop("tests failed:\n" + (p.stdout + p.stderr)[-1500:], 4)
+    return "passed, %d file(s)" % len(files)
+
+
+def queue_line(cfg, qid):
+    out = run(tool("COLLECT_RECORDS") + ["get", cfg["queue_record"]])
+    body = ((json.loads(out).get("data") or {}).get("body")) or ""
+    for line in body.splitlines():
+        if re.match(r"%s\.\s" % re.escape(qid), line):
+            return line
+    raise Stop("queue line %s not found in %s" % (qid, cfg["queue_record"]))
+
+
+def main():
+    global DRY
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--repo", required=True, help="codex-local repo key")
+    ap.add_argument("--branch", required=True)
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--into-pr", type=int)
+    g.add_argument("--new", action="store_true")
+    ap.add_argument("--draft", action="store_true")
+    ap.add_argument("--title")
+    ap.add_argument("--body-file")
+    ap.add_argument("--base")
+    ap.add_argument("--queue")
+    ap.add_argument("--retire", action="append", default=[])
+    ap.add_argument("--tests", nargs="+", default=["auto"])
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+    DRY = args.dry_run
+    try:
+        return publish(args)
+    except Stop as e:
+        print("collect-to-pr: refused: %s" % e, file=sys.stderr)
+        return e.code
+
+
+def publish(args):
+    cfg = load_config(args.repo)
+    if args.new and not (args.title and args.body_file):
+        raise Stop("--new needs --title and --body-file", 2)
+    if args.queue and not cfg["queue_record"]:
+        raise Stop("--queue given but repo %s has no queue_record in the config" % args.repo, 2)
+    head = git("rev-parse", args.branch)
+    if git("rev-parse", "HEAD") != head:
+        raise Stop("branch %s is not checked out here; run in its clone or worktree" % args.branch)
+    if git("status", "--porcelain"):
+        raise Stop("working tree is not clean")
+    gh = tool("COLLECT_GH")
+    pr_branch = pr_head = None
+    existing = None
+    if args.into_pr:
+        info = json.loads(run(gh + ["pr", "view", str(args.into_pr), "--json", "headRefName,headRefOid,baseRefName"], net=True))
+        pr_branch, base_name = info["headRefName"], info["baseRefName"]
+        git("fetch", "origin", pr_branch, base_name, net=True)
+        pr_head = git("rev-parse", "origin/" + pr_branch)
+    else:
+        base_name = args.base or cfg["default_base"]
+        git("fetch", "origin", base_name, net=True)
+        found = json.loads(run(gh + ["pr", "list", "--head", args.branch, "--state", "open", "--json", "number,url"], net=True) or "[]")
+        existing = found[0] if found else None
+    base = "origin/" + base_name
+    pushed = False
+    if args.into_pr:
+        if pr_head == head:
+            pushed = True
+        elif subprocess.run(["git", "merge-base", "--is-ancestor", pr_head, head]).returncode:
+            raise Stop("branch does not contain PR #%d head %s; push would not be a fast-forward" % (args.into_pr, pr_head[:7]))
+    if not int(git("rev-list", "--count", "%s..%s" % (base, head))):
+        raise Stop("branch has no commits beyond %s" % base)
+    body = None
+    if args.new:
+        body = sys.stdin.read() if args.body_file == "-" else open(args.body_file, encoding="utf-8").read()
+        if cfg["pr_text_chinese"] and not CJK.search(args.title + body):
+            raise Stop("PR title and body contain no Chinese")
+        if args.queue and not existing:
+            line = queue_line(cfg, args.queue)
+            if "pr=new" not in line:
+                raise Stop("queue line %s does not carry {pr=new}: %s" % (args.queue, line))
+            if not re.search(r"^Queue:\s*%s\b" % re.escape(args.queue), body, re.M):
+                body = body.rstrip("\n") + "\n\nQueue: %s\n" % args.queue
+    tests = ensure_tests(args, cfg, base, head)
+    if args.into_pr:
+        num, url = args.into_pr, "(existing PR)"
+        if not pushed:
+            run(["git", "push", "origin", "%s:refs/heads/%s" % (head, pr_branch)], write=True, net=True)
+    else:
+        run(["git", "push", "-u", "origin", args.branch], write=True, net=True)
+        if existing:
+            num, url = existing["number"], existing["url"]
+        else:
+            cmd = gh + ["pr", "create", "--head", args.branch, "--base", base_name, "--title", args.title, "--body-file", "-"]
+            if args.draft:
+                cmd.append("--draft")
+            out = run(cmd, write=True, stdin=body, net=True).strip()
+            m = re.search(r"/pull/(\d+)", out)
+            if DRY:
+                num, url = "<new>", "(dry run)"
+            elif m:
+                num, url = int(m.group(1)), out.splitlines()[-1]
+            else:
+                raise Stop("could not read the PR number from gh output: %s" % out, 5)
+    failed = []
+    for task in args.retire:
+        try:
+            run(tool("COLLECT_CODEX_LOCAL") + ["retire", "--repo", args.repo, task, "--reason", "collected into #%s (%s)" % (num, head[:7])], write=True)
+        except Stop as e:
+            failed.append("retire %s: %s" % (task, e))
+    note = ""
+    if args.queue:
+        try:
+            line = queue_line(cfg, args.queue)
+            if "pr=new" in line:
+                run(tool("COLLECT_RECORDS") + ["task-update", cfg["queue_record"], "--replace", line, line.replace("pr=new", "pr=#%s" % num, 1)], write=True)
+            else:
+                note = "; queue %s had no {pr=new}, left unchanged" % args.queue
+                print("note: queue line %s has no {pr=new}; left unchanged" % args.queue)
+        except Stop as e:
+            failed.append("queue: %s" % e)
+    print("PR #%s %s head %s; tests %s; retired %s%s" % (num, url, head[:7], tests, ",".join(args.retire) or "none", note))
+    for f in failed:
+        print("collect-to-pr: after-publish step failed (rerun to retry): %s" % f, file=sys.stderr)
+    return 6 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
