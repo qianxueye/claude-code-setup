@@ -24,12 +24,24 @@
   - 在 `DISPATCH_GUARD_STATE_DIR` 下建 `HOLD-DISPATCH` 文件即可停止拦截；周用量到 99% 也会放行。
   - `--heartbeat` 给定时任务用：输出 `OK`，或 `WAKE` 加要唤醒的会话。
   - 路径可用 `DISPATCH_GUARD_STATE_DIR`、`DISPATCH_GUARD_REPORT`、`DISPATCH_GUARD_RATE_FILE`、`DISPATCH_GUARD_LOG` 覆盖。
+- `main-merge-guard.py`：PreToolUse（Bash）守卫。分支里已经有一次未落地的「合入基线」提交（`BASE..HEAD` 中第二个及之后的父提交可从基线到达）时，拒绝再次 `git merge <base>` 或 `git pull [origin] <base>`，退出码 2。基线只合一次，放在推送前的落地步骤。
+  - 识别 `git [-C dir] merge origin/main|main|origin/master|master` 和 `git pull [origin] main|master`，也识别 `cd dir && git ...`；echo、提交说明里出现这些词不算。当前分支就是基线时放行。
+  - 命令前加 `MAIN_MERGE_GUARD_ALLOW=1`（或环境里设同名变量）可有意放行。`MAIN_MERGE_GUARD_BASES`（逗号分隔）覆盖基线名。git 出错时放行，并在 stderr 写一行。
+  - 测试：`python3 -m unittest discover -s hooks/tests -p 'test_main_merge_guard.py'`。
+- `role-autoregister.py`：UserPromptSubmit 钩子。提示里每一行形如 `atc-role: <名字>`（不分大小写，名字为小写字母、数字和连字符）就为本会话登记该角色，并输出 `additionalContext`：`registered role X -> session Y`。没有标记时什么也不输出，任何错误只写一行 stderr 并退出 0。
+  - 标记用环境变量 `ROLE_MARKER` 改（默认 `atc-role`）。登记函数取自同目录的 `dispatch-stop-guard.py`，或 `STOP_GUARD_PATH` 指定的文件：优先导入并调用其中的 `register_role(name)`，导入失败则运行 `<文件> --role <名字>`。会话号和消息套接字来自 hook 自身环境里的 `CLAUDE_CODE_SESSION_ID`、`CLAUDE_CODE_MESSAGING_SOCKET`。
+  - 本仓库的 `dispatch-stop-guard.py` 没有 `register_role`，需要你自己的守卫提供该函数，并用 `STOP_GUARD_PATH` 指向它；状态目录由该守卫自己的环境变量决定。
+  - 测试：`python3 -m unittest discover -s hooks/tests -p 'test_role_autoregister.py'`。
 - `work-owed-guard.py`：欠账 Stop 守卫，见下文「欠账 Stop 守卫」。
 - `tests/`：hook 的测试，单独能跑。
 
 ### 派工给 Codex `tools/` 和 `skills/`
 - `codex-local.py`：把任务派给本机或 SSH 节点上的 Codex，之后收报告、提交改动。
   - 每次派工在开始和结束时各写一条运行上报到 `INFLIGHT_EVENTS_DIR`（默认 `~/.cache/inflight/events`），供 inflight 看板的采集器读取；写入失败不影响派工。
+- `conflict-matrix.py`：找出一组分支相对基线的真实合并冲突，派工前用。测试：`python3 -m unittest tools/test_conflict_matrix.py`。
+  - 对每个分支取 `git diff --name-only BASE...REF`，对共享文件的分支两两运行 `git merge-tree --write-tree --name-only`，解析冲突文件，再按冲突关系求连通分组。冲突分组共用一棵树和一个 PR；只有文件重叠、没有冲突的组合可以并行。
+  - 来源可叠加：`--ref 名字=REF`（可重复）、`--open-prs`（`gh pr list` 的开放 PR，取 `origin/<headRefName>`）、`--local-ahead [--branch-glob GLOB]`。`--exclude GLOB` 排除合并队列会重新生成的文件；仓库根目录的 `.conflict-matrix.json`（`{"exclude": [...]}`，示例见 `config/conflict-matrix.example.json`）提供默认排除。`--base` 默认 `origin/main`，其次 `origin/master`；`--fetch` 先 `git fetch -q origin`；`--json` 输出结构化结果。
+  - 退出码 0；用法或 git 错误为 2；读不出的分支只报告，不中断。示例：`python3 ~/.claude/tools/conflict-matrix.py --open-prs --exclude 'uv.lock'`。
 - `work-owed-watch.py`、`work_sources/gh_queue.py`：欠账守卫的报告生成器和一个示例工作来源（`gh` 加队列文件）。
 - `codex-stall-watch.py`：Codex 卡住时发现并处理。
 - `node-check.py`：在空闲的构建节点上跑定向测试、预检和前端检查。节点名用 `NODE_CHECK_NODES`（逗号分隔）、本机名用 `NODE_CHECK_LOCAL` 设定。
@@ -41,6 +53,7 @@
 ### 配置 `config/`
 - `statusline.py`、`statusline-command.sh`：状态栏。
 - `work-owed.example.json`：欠账守卫的配置示例。
+- `conflict-matrix.example.json`：`conflict-matrix.py` 默认排除文件的示例，复制到仓库根目录并改名为 `.conflict-matrix.json`。
 - `settings.example.json`：主题、状态栏、hooks 和插件启用项的示例，自己合并进 `~/.claude/settings.json`。
 
 ### 脚本 `scripts/`
@@ -59,6 +72,23 @@ cp config/statusline.py ~/.claude/
 ```
 
 然后把 `config/settings.example.json` 里要的部分合并进你的 `settings.json`。hook 命令默认 `/usr/bin/python3` 和 `~/.claude/...`。
+
+### 注册 main-merge-guard 和 role-autoregister
+
+合并进 `settings.json` 的 `hooks`：
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {"matcher": "Bash", "hooks": [{"type": "command", "command": "/usr/bin/python3 $HOME/.claude/hooks/main-merge-guard.py", "timeout": 20}]}
+    ],
+    "UserPromptSubmit": [
+      {"hooks": [{"type": "command", "command": "/usr/bin/python3 $HOME/.claude/hooks/role-autoregister.py", "timeout": 20}]}
+    ]
+  }
+}
+```
 
 ### 按仓库配置结构检查
 
