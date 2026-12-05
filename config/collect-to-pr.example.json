@@ -1,0 +1,4 @@
+{
+ "*": {"pr_text_chinese": false, "tests_dir": "tests", "default_base": "main", "marker_dirs": ["targeted-ok", "preflight-ok"]},
+ "myrepo": {"queue_record": "task-my-queue"}
+}
