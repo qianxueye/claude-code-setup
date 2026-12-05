@@ -752,6 +752,104 @@ class StoreHardening(Base):
                 self.records.cmd_backup(self.con, type("A", (), {"dest": str(out)})())
         self.assertEqual(out.read_bytes(), before)
 
+    def test_credential_after_a_newline_in_a_record_id_is_refused(self):
+        token = "ghr" + "_" + "f" * 36
+        with self.assertRaises(SystemExit) as ctx:
+            self.records.write_change(self.con, "ruling", "rul-a\n" + token, "add", {"decision": "ok"}, "test", "t")
+        self.assertIn("secret", str(ctx.exception))
+        self.assertEqual(self.con.execute("SELECT count(*) FROM changes").fetchone()[0], 0)
+
+    def test_check_finds_a_credential_at_the_start_of_a_line_in_history(self):
+        token = "ghr" + "_" + "g" * 36
+        r = self.records
+        r.store_change(self.con, "ruling", "rul-T1", "add", {"decision": "ok\n" + token}, "test", r.now(), None, {})
+        r.store_change(self.con, "ruling", "rul-T1", "update", {"decision": "clean"}, "test", r.now(), None, {"decision": "ok\n" + token})
+        problems = r.check(self.con)
+        self.assertTrue(any(p.startswith("credential in change history: change 1") for p in problems), problems)
+        r.store_change(self.con, "ruling", "rul-T2", "add", {"decision": "ok"}, "test", r.now(), "x\n" + token, {})
+        self.assertTrue(any(p.startswith("credential in change history: change 3") for p in r.check(self.con)))
+        r.store_change(self.con, "ruling", "rul-T3", "add", {"decision": "ok\n" + token}, "test", r.now(), None, {})
+        r.rebuild(self.con)
+        self.assertIn("record rul-T3 looks like it contains a secret", r.check(self.con))
+
+    def test_restore_refuses_an_archived_note_holding_a_credential(self):
+        token = "ghr" + "_" + "i" * 36
+        r = self.records
+        rid = "mem--x/old.md"
+        note = {"project": "-x", "file": "old.md", "role": "note", "status": "archived", "frontmatter": "name: old\n", "body": "\nkey " + token + "\n"}
+        r.store_change(self.con, "memory", rid, "add", note, "test", r.now(), None, {})
+        r.rebuild(self.con)
+        with self.assertRaises(SystemExit) as ctx:
+            r.cmd_memory_restore(self.con, type("A", (), {"slug": "-x", "file": "old.md", "actor": "test", "reason": "t"})())
+        self.assertIn("secret", str(ctx.exception))
+        self.assertEqual(r.get_record(self.con, rid)["data"]["status"], "archived")
+
+    def test_backup_refuses_a_destination_that_ignores_the_private_mode(self):
+        out = pathlib.Path(self.tmp.name) / "bk3" / "copy.sqlite3"
+        real = os.fstat
+
+        def loose(fd, only_dest=False):
+            st = real(fd)
+            return os.stat_result((0o100644,) + tuple(st)[1:]) if not only_dest or out.exists() else st
+        def no_bytes(o):
+            raise AssertionError("store bytes written")
+        with unittest.mock.patch("os.fstat", loose), self.assertRaises(SystemExit) as ctx:
+            self.records.cmd_backup(type("C", (), {"backup": staticmethod(no_bytes)})(), type("A", (), {"dest": str(out)})())
+        self.assertIn("private", str(ctx.exception))
+        self.assertEqual([p.name for p in out.parent.iterdir()], [])
+        with unittest.mock.patch("os.link", side_effect=OSError(errno.EPERM, "no links")), \
+                unittest.mock.patch("os.fstat", lambda fd: loose(fd, True)), self.assertRaises(SystemExit) as ctx:
+            self.records.cmd_backup(self.con, type("A", (), {"dest": str(out)})())
+        self.assertIn("private", str(ctx.exception))
+        self.assertEqual([p.name for p in out.parent.iterdir()], [])
+
+    def test_failed_backup_copy_removes_only_the_file_it_created(self):
+        out = pathlib.Path(self.tmp.name) / "bk4" / "copy.sqlite3"
+        other = b"another process"
+
+        def fail(src, dst, *a):
+            dst.write(b"partial")
+            dst.flush()
+            raise OSError(errno.ENOSPC, "disk full")
+        with unittest.mock.patch("os.link", side_effect=OSError(errno.EPERM, "no links")), \
+                unittest.mock.patch("shutil.copyfileobj", fail), self.assertRaises(OSError):
+            self.records.cmd_backup(self.con, type("A", (), {"dest": str(out)})())
+        self.assertFalse(out.exists())
+
+        def swap(src, dst, *a):
+            out.unlink()
+            out.write_bytes(other)
+            raise OSError(errno.EIO, "io")
+        with unittest.mock.patch("os.link", side_effect=OSError(errno.EPERM, "no links")), \
+                unittest.mock.patch("shutil.copyfileobj", swap), self.assertRaises(OSError):
+            self.records.cmd_backup(self.con, type("A", (), {"dest": str(out)})())
+        self.assertEqual(out.read_bytes(), other)
+
+    def test_render_tightens_unchanged_legacy_files_and_check_flags_them(self):
+        r = self.records
+        task = pathlib.Path(self.tmp.name) / "task-a.md"
+        self.add("ruling", "rul-T1", decision="ok")
+        r.store_change(self.con, "task", "task-T1", "add", {"body": "# Task: a\n", "path": str(task), "title": "Task: a"}, "test", r.now(), None, {})
+        note = {"project": "-x", "file": "n.md", "role": "note", "status": "unlisted", "frontmatter": "name: n\n", "body": "\ntext\n"}
+        r.store_change(self.con, "memory", "mem--x/n.md", "add", note, "test", r.now(), None, {})
+        idx = {"project": "-x", "file": "MEMORY.md", "role": "index", "status": "active", "lines": []}
+        r.store_change(self.con, "memory", "mem--x/MEMORY.md", "add", idx, "test", r.now(), None, {})
+        r.rebuild(self.con)
+        with contextlib.redirect_stderr(io.StringIO()):
+            r.render_all(self.con)
+        files = [task, self.home / "ruling" / "rul-T1.md", self.home / "ruling" / "index.md",
+                 r.memory_path("-x", "n.md"), r.memory_path("-x", "MEMORY.md")]
+        self.assertEqual(r.check(self.con), [])
+        for f in files:
+            os.chmod(str(f), 0o444)
+        flagged = [p for p in r.check(self.con) if p.startswith("generated file readable by others: ")]
+        self.assertEqual(len(flagged), len(files), flagged)
+        with contextlib.redirect_stderr(io.StringIO()):
+            r.render_all(self.con)
+            r.render_all(self.con, "memory")
+        self.assertEqual([oct(os.stat(str(f)).st_mode & 0o777) for f in files], ["0o400"] * len(files))
+        self.assertEqual(r.check(self.con), [])
+
 
 class TaskKind(Base):
     BODY = "# Task: fix it\n\nRulings: rul-x.\n"
@@ -991,6 +1089,61 @@ class FileSwitchHardening(Base):
             self.records.cmd_memory_adopt(self.con, args)
         self.assertIn(".displaced-", str(cm.exception))
         self.assertEqual(self.kept_texts(), ["my late edit\n" + self.records.MEM_SUFFIX])
+
+    def test_index_symlinked_outside_the_slug_is_not_read(self):
+        self.cli("import-memory", "--slug=" + SLUG)
+        outside = pathlib.Path(self.tmp.name) / "outside.md"
+        outside.write_bytes(b"\xff\xfe not utf-8")
+        idx = self.dir / "MEMORY.md"
+        os.chmod(str(idx), 0o644)
+        idx.unlink()
+        idx.symlink_to(outside)
+        r = self.mcli("memory-update", "note-a.md", "--description", "A: changed", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("UnicodeDecodeError", r.stderr)
+        self.assertIn("refusing to write through", r.stderr)
+
+    def test_import_keeps_index_edited_after_its_digest_check(self):
+        edited = INDEX + "\n- [late](note-a.md) edit\n"
+        gen, state = self.records.generate_memory_index, {"done": False}
+
+        def late(con, slug):
+            if not state["done"] and con.execute("SELECT 1 FROM records WHERE kind='memory'").fetchone():
+                state["done"] = True
+                (self.dir / "MEMORY.md").write_text(edited, encoding="utf-8")
+            return gen(con, slug)
+
+        self.records.generate_memory_index = late
+        try:
+            rep = self.records.import_memory_dir(self.con, SLUG, "t", False)
+        finally:
+            self.records.generate_memory_index = gen
+        self.assertTrue(state["done"])
+        kept = [p for p in self.dir.iterdir() if p.name.startswith(".displaced-")]
+        self.assertEqual([p.read_text(encoding="utf-8") for p in kept], [edited], rep)
+
+    def test_switch_works_on_a_mount_without_hard_links(self):
+        f = pathlib.Path(self.tmp.name) / "s.md"
+        f.write_text("edited", encoding="utf-8")
+        orig_link, orig_wr = os.link, self.records.write_readonly
+
+        def no_link(*a, **k):
+            raise OSError(errno.EPERM, "Operation not permitted")
+
+        def broken(*a, **k):
+            raise OSError(28, "No space left on device")
+
+        os.link = no_link
+        try:
+            self.records.switch_to_generated(f, b"edited", "generated")
+            self.assertEqual((f.read_text(encoding="utf-8"), os.stat(str(f)).st_mode & 0o777), ("generated", 0o400))
+            self.records.write_readonly = broken
+            with self.assertRaises(self.records.FileGuard):
+                self.records.switch_to_generated(f, b"generated", "again")
+        finally:
+            os.link, self.records.write_readonly = orig_link, orig_wr
+        self.assertEqual(f.read_text(encoding="utf-8"), "generated")
+        self.assertEqual([p.name for p in f.parent.iterdir() if p.name.startswith((".displaced-", ".tmp-"))], [])
 
 
 class ArchiveFiles(Base):
@@ -1292,6 +1445,35 @@ class IndexHardening(Base):
         with self.assertRaises(SystemExit):
             self.records.check_label("abc\\")
         self.records.check_label("abc\\\\")
+
+    def test_block_scalar_line_starting_with_nonbreaking_space_stays_in_the_block(self):
+        fm = "---\nname: n\ndescription: |\n  first\n  \u00a0second\n  third\nmetadata:\n  type: user\n---\n"
+        self.assertEqual(self.records.fm_get(fm, "description"), "first\n\u00a0second\nthird")
+        self.assertEqual(self.records.fm_set(fm, "description", "new"),
+                         '---\nname: n\ndescription: "new"\nmetadata:\n  type: user\n---\n')
+
+    def test_check_reports_cached_description_that_differs_from_frontmatter(self):
+        note = "---\nname: note-a\ndescription: |\n  first\n\n  second\n---\n\nBody.\n"
+        self.seed("# Memory Index\n\n- [A](note-a.md)\n- [B](note-b.md)\n", {"note-a.md": note, "note-b.md": NOTE_B})
+        self.assertEqual(json.loads(self.cli("check").stdout)["problems"], [])
+        self.records.write_change(self.con, "memory", "mem-%s/note-a.md" % SLUG, "update", {"description": "first"}, "t", "t")
+        problems = json.loads(self.cli("check", check=False).stdout)["problems"]
+        hit = [x for x in problems if "differs from its frontmatter" in x]
+        self.assertEqual(len(hit), 1, problems)
+        self.assertIn("note-a.md", hit[0])
+        self.assertIn("memory-update note-a.md --description", hit[0])
+
+    def test_memory_add_refuses_case_variant_of_the_index_name(self):
+        self.seed("# Memory Index\n\n- [A](note-a.md)\n- [B](note-b.md)\n")
+        r = self.mcli("memory-add", "memory.md", "--description", "x", "--type", "project", "--no-index",
+                      "--body-file", "-", stdin="Body.", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("MEMORY.md", r.stderr)
+        self.assertEqual(self.con.execute("SELECT count(*) FROM records WHERE record_id GLOB '*/memory.md'").fetchone()[0], 0)
+
+    def test_raw_hook_text_honours_escaped_brackets_in_a_label(self):
+        self.assertFalse(self.records.raw_hook_text("- [a](a.md) · [b \\[x\\]](b.md)"))
+        self.assertTrue(self.records.raw_hook_text("- [a](a.md) stale [b](b.md)"))
 
 
 class ClosedSets(Base):

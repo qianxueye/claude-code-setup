@@ -490,9 +490,22 @@ def get_record(con, rid):
 
 # ---------------------------------------------------------------- writes
 
+def secret_in(obj):
+    """Return the first credential match in any decoded string, key or value of obj, or None."""
+    if isinstance(obj, str):
+        return SECRET_RE.search(obj)
+    if isinstance(obj, dict):
+        obj = [x for kv in obj.items() for x in kv]
+    if isinstance(obj, (list, tuple)):
+        for x in obj:
+            m = secret_in(x)
+            if m:
+                return m
+    return None
+
+
 def check_secrets(obj):
-    text = json.dumps(obj, ensure_ascii=False)
-    m = SECRET_RE.search(text)
+    m = secret_in(obj)
     if m:
         raise SystemExit("refused: change looks like it contains a secret (%s...)" % m.group(0)[:8])
 
@@ -688,6 +701,25 @@ def render_index(kind, rows, generated):
     return "\n".join(lines) + "\n"
 
 
+def link_no_replace(src, dst):
+    """Give dst the content of src without replacing an existing dst; copies with O_EXCL where hard links are unsupported."""
+    try:
+        os.link(str(src), str(dst))
+        return
+    except FileExistsError:
+        raise
+    except OSError:
+        pass
+    data = pathlib.Path(src).read_bytes()
+    fd = os.open(str(dst), os.O_CREAT | os.O_EXCL | os.O_WRONLY, os.stat(str(src)).st_mode & 0o777)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+    except BaseException:
+        os.unlink(str(dst))
+        raise
+
+
 def write_readonly(path, text, exclusive=False):
     """Atomically replace path with an owner-read-only file holding text; exclusive refuses an existing path."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -697,7 +729,7 @@ def write_readonly(path, text, exclusive=False):
             f.write(text)
         os.chmod(tmp, 0o400)
         if exclusive:
-            os.link(tmp, str(path))
+            link_no_replace(tmp, path)
             os.unlink(tmp)
         else:
             os.replace(tmp, str(path))
@@ -722,7 +754,7 @@ def switch_to_generated(path, raw, text):
         if aside is None:
             raise FileGuard("%s was not written: %s" % (path, e))
         try:
-            os.link(str(aside), str(path))
+            link_no_replace(aside, path)
             os.unlink(str(aside))
         except OSError:
             raise FileGuard("%s was not written (%s); the earlier file is kept as %s" % (path, e, aside))
@@ -899,15 +931,15 @@ def fm_unquote(v):
 
 def fm_block(key):
     """Return the pattern for a top-level `key: >` or `key: |` block scalar with its indented lines."""
-    return re.compile(r"^%s:[ \t]*[>|][-+0-9]*[ \t]*(?:#.*)?$(?:(?:\n[ \t]*(?=\n))*\n[ \t]+\S.*)*" % key, re.M)
+    return re.compile(r"^%s:[ \t]*[>|][-+0-9]*[ \t]*(?:#.*)?$(?:(?:\n[ \t]*(?=\n))*\n[ \t]+[^ \t\n].*)*" % key, re.M)
 
 
 def fm_get(fm, key):
     b = fm_block(key).search(fm)
     if b:
-        rows = [l.strip() for l in b.group(0).split("\n")[1:]]
+        rows = [l.strip(" \t\r") for l in b.group(0).split("\n")[1:]]
         folded = ">" in b.group(0).split("\n")[0].split("#")[0]
-        return (" " if folded else "\n").join(r for r in rows if r or not folded).strip()
+        return (" " if folded else "\n").join(r for r in rows if r or not folded).strip(" \t\r\n")
     m = re.search(r"^%s:[ \t]*(.*)$" % key, fm, re.M) or (key == "type" and re.search(r"^[ \t]+type:[ \t]*(.*)$", fm, re.M))
     return fm_unquote(m.group(1)) if m else ""
 
@@ -1176,8 +1208,10 @@ def check_index_file(con, slug):
     """Refuse when MEMORY.md on disk is not the text the store's current state renders; return the text read, or None."""
     g = generate_memory_index(con, slug)
     p = memory_path(slug, "MEMORY.md")
+    if not own_folder(slug):
+        return None
     cur = read_text(p)
-    if g is not None and own_folder(slug) and cur not in (None, g["text"]):
+    if g is not None and cur not in (None, g["text"]):
         raise SystemExit("refused: %s differs from the store's last render (edited by hand?); next: records.py render --kind "
                          "memory overwrites it, or save your edit elsewhere first" % p)
     return cur
@@ -1201,6 +1235,7 @@ def write_memory_index(con, slug, force=False, expected=ANY):
     cur = read_text(p)
     writable = cur is not None and os.stat(str(p)).st_mode & 0o222
     if cur == g["text"] and not writable:
+        drop_group_other(p)
         return False
     if cur is not None and not force and (writable or unmark(cur) is None):
         raise FileGuard("%s is not a generated file (edited by hand?); next: delete it and run records.py render --kind memory" % p)
@@ -1226,6 +1261,8 @@ def render_memory(rec, old_state=None):
     guard_overwrite(p, old, new, True)
     if read_text(p) != new or os.stat(str(p)).st_mode & 0o222:
         write_readonly(p, new)
+    else:
+        drop_group_other(p)
 
 
 def render_task(rec, old_body=None):
@@ -1233,6 +1270,8 @@ def render_task(rec, old_body=None):
     guard_overwrite(p, old_body, body, False)
     if read_text(p) != body or os.stat(str(p)).st_mode & 0o222:
         write_readonly(p, body)
+    else:
+        drop_group_other(p)
 
 
 def task_path(rec):
@@ -1367,10 +1406,8 @@ def check(con):
     def screen(ch, payload):
         raw = json.loads(ch["payload"])
         deltas = raw.pop(DELTA_KEY, None) if ch["op"] == "update" else None
-        parts = [ch["record_id"], ch["actor"], ch["reason"] or "", json.dumps(raw, ensure_ascii=False)]
-        for k, enc in (deltas or {}).items():
-            parts += delta_windows(payload[k], enc["ops"])
-        if SECRET_RE.search("\n".join(parts)):
+        windows = [w for k, enc in (deltas or {}).items() for w in delta_windows(payload[k], enc["ops"])]
+        if secret_in([ch["record_id"], ch["actor"], ch["reason"] or "", raw]) or SECRET_RE.search("\n".join(windows)):
             leaks.append("credential in change history: change %d" % ch["id"])
 
     try:
@@ -1400,9 +1437,9 @@ def check(con):
     for rid in stored:
         if rid not in derived:
             problems.append("records row %s has no changes" % rid)
-    for r in con.execute("SELECT record_id, data FROM records"):
-        if SECRET_RE.search(r["data"]):
-            problems.append("record %s looks like it contains a secret" % r["record_id"])
+    for rid, r in stored.items():
+        if secret_in(json.loads(r["data"])):
+            problems.append("record %s looks like it contains a secret" % rid)
     problems += leaks
     expected_files, bad_dirs = set(), set()
     for k in TABLE_KINDS + ("task",):
@@ -1447,6 +1484,15 @@ def check(con):
     return problems
 
 
+def mode_problems(path):
+    """Report a generated file that is writable or readable by group or other."""
+    mode = os.stat(str(path)).st_mode
+    out = ["file is writable: %s" % path] if mode & 0o222 else []
+    if mode & 0o077:
+        out.append("generated file readable by others: %s; next: records.py render" % path)
+    return out
+
+
 def check_plain(path, text):
     """Compare a memory or task file with the store's text and require it to be read-only."""
     cur = read_text(path)
@@ -1455,8 +1501,7 @@ def check_plain(path, text):
     out = []
     if cur != text:
         out.append("edited by hand (differs from the store): %s" % path)
-    if os.stat(str(path)).st_mode & 0o222:
-        out.append("file is writable: %s" % path)
+    out += mode_problems(path)
     return out
 
 
@@ -1477,10 +1522,16 @@ def memory_projects(con):
     return [r[0] for r in con.execute("SELECT DISTINCT project FROM records WHERE kind='memory' ORDER BY project")]
 
 
+def label_opening_cut(gap):
+    """Return gap up to the last `[` not escaped by a backslash, which opens the next link's label."""
+    opens = list(re.finditer(r"(?<!\\)(?:\\\\)*\[", gap))
+    return gap[:opens[-1].end() - 1] if opens else gap
+
+
 def raw_hook_text(raw):
     """Return True when a raw index line has text after its last link or between links other than `·`."""
     m = list(RAW_LINK_RE.finditer(raw))
-    gaps = [raw[a.end():b.start()].rsplit("[", 1)[0] for a, b in zip(m, m[1:])]
+    gaps = [label_opening_cut(raw[a.end():b.start()]) for a, b in zip(m, m[1:])]
     return bool(m) and (bool(raw[m[-1].end():].strip()) or any(g.strip(" \t·") for g in gaps))
 
 
@@ -1505,6 +1556,12 @@ def check_memory_indexes(con):
             if r["data"].get("role") == "note" and r["data"].get("status") in LIVE and BLOCK_INDICATOR_RE.match(r["data"].get("description") or ""):
                 out.append("memory description is only a YAML block indicator: %s/%s; next: records.py memory-update %s --description"
                            % (slug, name, name))
+        for name, r in sorted(recs.items()):
+            d = r["data"]
+            if (d.get("role") == "note" and d.get("status") in LIVE and not BLOCK_INDICATOR_RE.match(d.get("description") or "")
+                    and (d.get("description") or "") != fm_get(d.get("frontmatter") or "", "description")):
+                out.append("memory description differs from its frontmatter: %s/%s; next: records.py memory-update %s "
+                           "--description <the frontmatter text>" % (slug, name, name))
         for i, e in enumerate(idx["data"]["lines"] if idx and idx["data"].get("status") in LIVE else [], 1):
             if "raw" in e and raw_hook_text(e["raw"]):
                 out.append("raw link line with hook text on %s/MEMORY.md line %d cannot be normalized; "
@@ -1547,8 +1604,7 @@ def check_file(path, rid, render):
         out.append("bad header: %s" % path)
     if text != render(m.group(2) if m else "x"):
         out.append("content differs from database: %s" % path)
-    if os.stat(str(path)).st_mode & 0o222:
-        out.append("file is writable: %s" % path)
+    out += mode_problems(path)
     return out
 
 
@@ -1695,7 +1751,8 @@ def import_copy(comments):
             continue
         src = re.search(r"/issues/(\d+)", c["url"])
         src = src.group(1) if src else str(COPY_ISSUE[1])
-        pr = next((m for t in (first, body) for m in re.finditer(r"#(\d{3,5})", t) if m.group(1) != src), None)
+        pr = next((m for t in (first, body) for m in re.finditer(r"#(\d+)", t)
+                   if 3 <= len(m.group(1)) <= 5 and m.group(1) != src), None)
         head = re.search(r"(?:head|提交|main)\s+([0-9a-f]{7,40})", body)
         act = re.search(r"生效范围[:：]\s*(.+)", body)
         common = {"project": "project-a", "comment_url": c["url"], "date": c["createdAt"][:10],
@@ -2133,7 +2190,7 @@ def check_summary(description):
 def cmd_memory_add(con, a):
     slug = slug_of(a.slug)
     rid = mem_rid(slug, a.file)
-    if a.file == "MEMORY.md":
+    if a.file.casefold() == "memory.md":
         raise SystemExit("refused: MEMORY.md is the generated index; change it with records.py memory-index. Nothing was written.")
     source = check_source(a.source)
     idx = get_record(con, mem_rid(slug, "MEMORY.md"))
@@ -2312,6 +2369,7 @@ def cmd_memory_restore(con, a):
         raise SystemExit("refused: %s is not an archived or deleted memory note" % a.file)
     s = rec["data"]
     check_injection((("body", s.get("body")), ("description", s.get("description"))), s.get("source"))
+    check_secrets(s)
     idx = get_record(con, mem_rid(slug, "MEMORY.md"))
     status = "active" if idx and idx["data"].get("status") in LIVE and a.file in index_links(idx["data"]["lines"]) else "unlisted"
     mem_write(con, [("memory", rec["record_id"], "update", {"status": status})], a.actor or default_actor(),
@@ -2593,7 +2651,7 @@ def import_memory_dir(con, slug, actor, dry_run):
         rec = get_record(con, mem_rid(slug, f))
         if f == "MEMORY.md":
             try:
-                rep["switched"] += write_memory_index(con, slug, force=True)
+                rep["switched"] += write_memory_index(con, slug, force=True, expected=texts[f])
                 rep["roundtrip_ok"] += 1
             except FileGuard as e:
                 rep["mismatch"].append(str(e))
@@ -2602,6 +2660,8 @@ def import_memory_dir(con, slug, actor, dry_run):
         if cur != want or os.stat(str(d / f)).st_mode & 0o222:
             write_readonly(d / f, want)
             rep["switched"] += 1
+        else:
+            drop_group_other(d / f)
         plain = unmark(texts[f]) if unmark(texts[f]) is not None else texts[f]
         if unmark((d / f).read_bytes().decode("utf-8")) == plain:
             rep["roundtrip_ok"] += 1
@@ -2646,7 +2706,7 @@ def task_rid(a):
 
 def task_payload(body, path, repo=None, task=None, project=None):
     p = {"body": body, "title": task_title(body), "status": "open", "date": now()[:10]}
-    for k, v in (("path", os.path.realpath(path) if path else None), ("repo", repo), ("task", task), ("project", project)):
+    for k, v in (("path", path), ("repo", repo), ("task", task), ("project", project)):
         if v:
             p[k] = v
     return p
@@ -2654,7 +2714,7 @@ def task_payload(body, path, repo=None, task=None, project=None):
 
 def task_put(con, rid, body, actor, reason, path=None, repo=None, task=None, project=None):
     """Add a task record and render it; refuses when its target file already exists."""
-    p = task_payload(body, str(path) if path else None, repo, task, project)
+    p = task_payload(body, os.path.realpath(path) if path else None, repo, task, project)
     try:
         tp = task_path({"record_id": rid, "data": p})
     except FileGuard as e:
@@ -2703,14 +2763,17 @@ def cmd_task_update(con, a):
 def import_task(con, path, rid, actor, repo=None, task=None, project=None):
     """Store an existing task file and switch it to rendered output once the bytes round-trip."""
     path = pathlib.Path(os.path.realpath(path))
-    raw = path.read_bytes()
+    with open(path, "rb") as f:
+        ident = os.fstat(f.fileno())
+        raw = f.read()
     body = raw.decode("utf-8")
     if get_record(con, rid):
         raise SystemExit("refused: record %s already exists" % rid)
     p = task_payload(body, str(path), repo, task, project)
 
     def unchanged():
-        if path.read_bytes() != raw:
+        now_id = os.lstat(path)
+        if (now_id.st_dev, now_id.st_ino) != (ident.st_dev, ident.st_ino) or path.read_bytes() != raw:
             raise FileGuard("%s changed during import" % path)
 
     try:
@@ -2810,21 +2873,21 @@ def gh_prs(gh_repo, numbers=None):
     return prs
 
 
-def branch_landed(clone, branch, head_oid=None):
-    """Classify a run branch against origin/main or the merged PR head commit: landed, plus, no-ref or git-error."""
+def branch_landed(clone, branch, main, head_oid=None):
+    """Classify a run branch against the fetched main commit or the merged PR head commit: landed, plus, no-ref or git-error."""
     refs = [c for c in ("refs/heads/" + branch, "refs/remotes/origin/" + branch)
             if run_out(["git", "-C", clone, "rev-parse", "-q", "--verify", c + "^{commit}"])[0] == 0]
     if not refs:
         return "no-ref"
     for ref in refs:
-        rc, _ = run_out(["git", "-C", clone, "merge-base", "--is-ancestor", ref, "origin/main"])
+        rc, _ = run_out(["git", "-C", clone, "merge-base", "--is-ancestor", ref, main])
         if rc == 0:
             continue
         if rc != 1:
             return "git-error"
         if head_oid and run_out(["git", "-C", clone, "merge-base", "--is-ancestor", ref, head_oid])[0] == 0:
             continue
-        rc, out = run_out(["git", "-C", clone, "cherry", "origin/main", ref])
+        rc, out = run_out(["git", "-C", clone, "cherry", main, ref])
         if rc != 0:
             return "git-error"
         if any(l.startswith("+") for l in out.splitlines()):
@@ -2867,18 +2930,18 @@ def repo_refs(clone):
     return heads, paths, branches
 
 
-def reached_main(clone, pr):
-    """True when the PR targets main and its merge commit is an ancestor of the fetched origin/main."""
+def reached_main(clone, pr, main):
+    """True when the PR is merged and its merge commit is an ancestor of the fetched main commit."""
     oid = (pr.get("mergeCommit") or {}).get("oid")
-    return pr.get("baseRefName") == "main" and bool(oid) and run_out(["git", "-C", clone, "merge-base", "--is-ancestor", oid, "origin/main"])[0] == 0
+    return pr.get("state") == "MERGED" and bool(oid) and run_out(["git", "-C", clone, "merge-base", "--is-ancestor", oid, main])[0] == 0
 
 
-def no_ref_close(prs, meta, tdir, clone, refs):
+def no_ref_close(prs, meta, tdir, clone, refs, main):
     """Return (class, PR) for a run whose branch has no local ref: close only when every condition holds."""
     end = run_end(tdir, meta.get("task") or os.path.basename(tdir))
     if end is None:
         return "no-ref-no-end", None
-    after = sorted((p for p in prs if p.get("state") == "MERGED" and (p.get("mergedAt") or "") > end and reached_main(clone, p)), key=lambda p: p["mergedAt"])
+    after = sorted((p for p in prs if p.get("state") == "MERGED" and (p.get("mergedAt") or "") > end and reached_main(clone, p, main)), key=lambda p: p["mergedAt"])
     if not after:
         return "no-ref-end-after-merge", None
     heads, paths, branches = refs
@@ -2899,8 +2962,14 @@ def classify_task(prs, started, landed):
     """Return (class, PR dict or None) for one run; landed(PR) runs the git check only for a merged PR."""
     after = sorted((p for p in prs if p.get("state") == "MERGED" and (p.get("mergedAt") or "") > started),
                    key=lambda p: p["mergedAt"])
-    if after:
-        return landed(after[0]), after[0]
+    first = None
+    for p in after:
+        cls = landed(p)
+        if cls == "landed":
+            return cls, p
+        first = first or (cls, p)
+    if first:
+        return first
     states = {p.get("state") for p in prs}
     for st, cls in (("MERGED", "merged-before-run"), ("CLOSED", "pr-closed"), ("OPEN", "pr-open")):
         if st in states:
@@ -2929,7 +2998,7 @@ def task_close_merged(con, apply=False, since_days=None, pr_numbers=None, repo_k
             counts["no-run-dir"] = counts.get("no-run-dir", 0) + 1
             continue
         runs.append((rid, run[0], run[1], run[2]))
-    by_branch, fetched = {}, {}
+    by_branch, fetched, mains = {}, {}, {}
     for key in sorted({k for _, k, _, _ in runs}):
         prs = gh_prs(repos[key]["gh"], pr_numbers)
         if prs is None:
@@ -2937,7 +3006,9 @@ def task_close_merged(con, apply=False, since_days=None, pr_numbers=None, repo_k
         for p in (p for p in prs if not p.get("isCrossRepository")):
             by_branch.setdefault((key, p.get("headRefName")), []).append(p)
         rc, _ = run_out(["git", "-C", repos[key]["repo"], "fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main"])
-        fetched[key] = rc == 0
+        rc2, out = run_out(["git", "-C", repos[key]["repo"], "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"]) if rc == 0 else (1, "")
+        fetched[key] = rc == 0 and rc2 == 0
+        mains[key] = out.strip()
     close, listed, memo, refs = [], [], {}, {}
     for rid, key, meta, tdir in runs:
         prs = by_branch.get((key, meta["branch"]), [])
@@ -2948,14 +3019,14 @@ def task_close_merged(con, apply=False, since_days=None, pr_numbers=None, repo_k
             counts["fetch-failed"] = counts.get("fetch-failed", 0) + 1
             continue
         def landed(p, clone=clone, branch=meta["branch"]):
-            head = p.get("headRefOid") if reached_main(clone, p) else None  # a stacked or unlanded PR proves nothing about its head
-            return memo.setdefault((key, branch, head), branch_landed(clone, branch, head))
+            head = p.get("headRefOid") if reached_main(clone, p, mains[key]) else None  # an unlanded PR proves nothing about its head
+            return memo.setdefault((key, branch, head), branch_landed(clone, branch, mains[key], head))
         cls, pr = classify_task(prs, meta["started"], landed)
         cls = "close" if cls == "landed" else cls
         if cls == "no-ref" and key in NO_REF_REPOS:
             if key not in refs:
                 refs[key] = repo_refs(clone)
-            cls, pr = no_ref_close(prs, meta, tdir, clone, refs[key])
+            cls, pr = no_ref_close(prs, meta, tdir, clone, refs[key], mains[key])
         counts[cls] = counts.get(cls, 0) + 1
         if cls == "close":
             close.append((rid, pr, "PR #%d merged %s" % (pr["number"], pr["mergedAt"][:10])))
@@ -3089,6 +3160,7 @@ def queue_compact(con, rid, apply=False, before_lock=None, actor="records"):
     if before_lock:
         before_lock()
     con.execute("BEGIN IMMEDIATE")
+    published = None
     try:
         rec = get_record(con, rid)
         old_body = rec["data"]["body"]
@@ -3099,18 +3171,27 @@ def queue_compact(con, rid, apply=False, before_lock=None, actor="records"):
         if hrec is None and read_text(hpath) is not None:
             raise FileGuard("%s exists but the store has no %s record; next: delete it or task-add it first" % (hpath, hid))
         guard_overwrite(task_path(rec), old_body, new, False)
-        guard_overwrite(hpath, hrec["data"]["body"] if hrec else None, htext, False)
+        if hrec:
+            guard_overwrite(hpath, hrec["data"]["body"], htext, False)
         insert_change(con, "task", rid, "update", {"body": new, "title": task_title(new)}, actor, "queue-compact")
         if hrec:
             insert_change(con, "task", hid, "update", {"body": htext, "title": task_title(htext)}, actor, "queue-compact")
         else:
             insert_change(con, "task", hid, "add", task_payload(htext, None), actor, "queue-compact")
+            try:
+                write_readonly(hpath, htext, exclusive=True)
+            except FileExistsError:
+                raise FileGuard("%s appeared during the compaction and is kept; nothing was changed" % hpath)
+            published = hpath
         con.execute("COMMIT")
     except BaseException:
         con.execute("ROLLBACK")
+        if published:
+            os.unlink(str(published))
         raise
     render_task(get_record(con, rid), old_body)
-    render_task(get_record(con, hid), hrec["data"]["body"] if hrec else None)
+    if hrec:
+        render_task(get_record(con, hid), hrec["data"]["body"])
     render_kind_index(con, "task")
     plan.update(lines_compacted=len(moved), notes_moved=sum(len(cs) for _, cs in moved),
                 bytes_before=len(old_body.encode()), bytes_after=len(new.encode()))
@@ -3160,6 +3241,10 @@ def anchor_gone(clone, path, line):
     return "%s:%d: origin/main has %d lines" % (path, line, n) if line > n else None
 
 
+def same_repo_name(a, b):
+    return bool(a) and bool(b) and str(a).casefold() == str(b).casefold()
+
+
 def deferred_candidates(con):
     """Flag open deferred records a code check suggests are finished; changes nothing."""
     repos = repo_configs()
@@ -3173,7 +3258,7 @@ def deferred_candidates(con):
     for rid, st, d in rows:
         if st in DEFERRED_CLOSED:
             continue
-        key = next((k for k, v in repos.items() if v["gh"] == d.get("repo")), None) or \
+        key = next((k for k, v in repos.items() if same_repo_name(v["gh"], d.get("repo"))), None) or \
             next((k for k, v in repos.items() if os.path.basename(v["repo"]) == d.get("project")), None)
         ids = sorted(record_comment_ids(rid, d))
         for c in ids:
@@ -3723,8 +3808,11 @@ def cmd_backup(con, a):
     dest = pathlib.Path(a.dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(dest.parent), prefix=".tmp-backup-")
+    loose = os.fstat(fd).st_mode & 0o077
     os.close(fd)
     try:
+        if loose:
+            raise SystemExit("refused: the filesystem for %s does not keep files private (group or other bits set)" % dest)
         out = sqlite3.connect(tmp)
         try:
             con.backup(out)
@@ -3742,8 +3830,20 @@ def cmd_backup(con, a):
                 dfd = os.open(str(dest), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             except FileExistsError:
                 raise SystemExit("refused: %s exists" % dest)
-            with os.fdopen(dfd, "wb") as w, open(tmp, "rb") as r:
-                shutil.copyfileobj(r, w)
+            made = os.fstat(dfd)
+            try:
+                with os.fdopen(dfd, "wb") as w, open(tmp, "rb") as r:
+                    if os.fstat(w.fileno()).st_mode & 0o077:
+                        raise SystemExit("refused: the filesystem for %s does not keep files private (group or other bits set)" % dest)
+                    shutil.copyfileobj(r, w)
+            except BaseException:
+                try:
+                    now_st = os.lstat(str(dest))
+                    if (now_st.st_ino, now_st.st_dev) == (made.st_ino, made.st_dev):
+                        os.unlink(str(dest))
+                except OSError:
+                    pass
+                raise
     finally:
         for suffix in ("", "-journal", "-wal", "-shm"):
             try:
