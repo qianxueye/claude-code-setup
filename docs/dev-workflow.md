@@ -11,11 +11,13 @@ Terms
 - Land step: the last step of a branch: its single base merge, the pin re-record, the final targeted tests, the push.
 - Merge queue: the batching tool that merges ready PRs after a batch gate.
 - Lane: a session that owns one stage (dispatch, collection, review threads, close-out).
+- Wave: the packages of one triage, started from one recorded base commit, integrated and verified together, published together and merged as one batch.
 
 ## 1. Dispatch
 
 - Verify live issue, PR and branch state before writing a brief; stop if the item is already delivered. [manual]
 - Look for a branch or worktree already carrying the item (`git branch --list`, `git worktree list`, open PRs); it folds into that PR, never a new run. [manual]
+- Open a wave with one triage of every ready item: `wave.py open` records the base commit, the members that already have a PR and the close deadline; each new run joins with `codex-local.py run --wave <id>` and starts at that base. Money, stop and security packages join with one item each and keep their own PR. [wave.py, codex-local.py]
 - Before a parallel wave, run `conflict-matrix.py --repo <clone> --open-prs --local-ahead --fetch`, generated files excluded. [conflict-matrix.py: report]
 - Packages with a real conflict (overlapping hunks or a shared migration chain) share one worktree and one PR; overlap without a conflict runs in parallel. [conflict-matrix.py: report]
 - Work that depends on an unmerged PR stacks on that PR's pushed head instead of waiting; the stacked PR names its base, merge order and acceptance. [manual]
@@ -46,6 +48,7 @@ Every brief states:
 - Commit each coherent step; a regression test and its fix are one commit; a rollback is one revert commit. Red-proof output goes in the report and the PR body. [manual]
 - Commit early (about 40 tool calls to the first commit is a sizing signal). An executor at its turn limit is still alive: never take over its worktree. [manual]
 - No base merge during the work; the single base merge belongs to the land step. [manual; main-merge-guard refuses a second one]
+- A wave member works unpushed: red proof and targeted tests on a build node, no PR and no base merge until the wave closes. [wave.py]
 - Never compute or edit hash pins (fingerprints, prompt hashes, identity pins, generated manifests) during the work; list them as `pins to re-record`. [codex-local.py fix template]
 - Red proof first on the unchanged code; then run only added or changed tests and files that import changed code, on a build node. [node-check.py]
 - Never run whole directories or the full suite before the merge queue; the batch gate runs the full suite. [manual]
@@ -64,8 +67,9 @@ Every brief states:
 
 ## 4. Publish
 
-- A local commit goes into a PR in the same turn: folded into its open PR or the area's bundle PR, or opened as a new PR (a draft when unfinished). [collect-to-pr.py]
-- An unpushed committed branch is owed by its owner after 15 min (default, plain configuration) and refuses that session's stop. [dispatch-stop-guard]
+- Outside a wave, a local commit goes into a PR in the same turn: folded into its open PR or the area's bundle PR, or opened as a new PR (a draft when unfinished). [collect-to-pr.py]
+- An unpushed committed branch is owed by its owner after 15 min (default, plain configuration) and refuses that session's stop. A wave member is owed only from its wave's close (or close deadline) plus a grace period (default 4 h, plain configuration); unreadable wave state falls back to the 15-minute rule. [dispatch-stop-guard, stale-work-watch.py: report]
+- A wave publishes after its integration pass: `collect-to-pr.py --wave <id> [--spec <json>]` pushes every member as its PR in integration order, chain members stacked on their parent; it checks every member before the first push and refuses if any cannot publish. Reviews run in parallel; each member gets one fix round. [collect-to-pr.py, wave.py]
 - Nothing waits locally for a bundle to fill or for a full preflight; a targeted-test pass on the exact commit is enough to push. [pre-push hook]
 - Open a new PR only when no open PR covers the area, or the change has its own accepted design on a money or persisted-data path. [manual]
 - Publish with `collect-to-pr.py --repo <key> --branch <b> (--into-pr <n> | --new --title <t> --body-file <f|->) [--draft] [--retire <run>] [--queue <id>]`. [collect-to-pr.py]
@@ -99,11 +103,15 @@ Every brief states:
 - Prove a hand-resolved conflict keeps both sides (`git show :2:<path>` and `:3:<path>`), and add importers of hand-resolved files to the land test set. [manual]
 - Never push to a PR that is a member of a running batch. [pre-push hook: fails open when the queue state is unreadable]
 - A migration number already used on the default branch refuses the push. [pre-push hook]
+- A wave lands its members together at close. The close rule: every member run has ended, or a fixed time after the wave opened (default 4 h, plain configuration); runs still going at the deadline are left out and continue under the normal rules. [wave.py]
+- `wave.py close` merges the base into each migration member and renumbers its migrations onto its chain parent, merges every member onto the base in one integration branch (migration members first, in chain order), regenerates generated files once and records the integration head; `--dry-run` shows the order, the renumbering plan and every conflict without writing anything. [wave.py]
+- The full suite runs once, on the integration head, on the build-node fleet. Failures are attributed to members and fixed in the member branch; `wave.py verify --delta` reruns only the failed tests. A hash pin that no generator covers shows up as an attributed failure and is re-recorded in its member branch. A pass is recorded for exactly the member heads it ran on. [wave.py]
 
 ## 7. Merge queue
 
 - A ready PR without `hold`, with a usable review verdict on its head and no unresolved threads, enters the next batch by itself. [merge queue]
 - Batch size and the related-test selection cap are project settings; a member that would exceed the cap waits for the next batch. [merge queue]
+- A wave with a recorded integration pass, all of whose members are ready, batches alone: the batch cap becomes the wave size, and the related-test cap is waived only while the pass covers exactly the member heads in the batch. The batch gate still runs once. [merge queue, wave.py passed-heads]
 - The batch gate runs the full suite on the batch head; a job that failed on a timeout is an environment failure and is rerun once. [merge queue]
 - A merge happens only through the gate, with a review verdict on every member head. [require-remote-review, merge queue]
 - Watch the queue log for the first gate failure and dispatch the fix at once; the failure test list is complete only after every job ends. [manual]
