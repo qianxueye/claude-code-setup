@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -95,16 +96,19 @@ def drop_group_other(path):
         os.chmod(str(path), st.st_mode & ~0o077 & 0o7777)
 
 
-def private_store():
-    """Create the store directory 0700 and an empty database 0600 when missing, and tighten existing ones."""
-    HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        os.close(os.open(str(db_path()), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-    except FileExistsError:
-        pass
-    drop_group_other(HOME)
-    for suffix in ("", "-wal", "-shm"):
-        drop_group_other(str(db_path()) + suffix)
+def private_store(create=True):
+    """Tighten the store directory and database files to owner-only, creating them when asked; exit if a mode stays open."""
+    if create:
+        HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.close(os.open(str(db_path()), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        except FileExistsError:
+            pass
+    paths = [HOME] + [pathlib.Path(str(db_path()) + suffix) for suffix in ("", "-wal", "-shm")]
+    for p in paths:
+        drop_group_other(p)
+        if p.exists() and os.stat(str(p)).st_mode & 0o077:
+            raise SystemExit("%s is readable by group or other and cannot be made private; fix its owner or mode" % p)
 
 
 def schema_is_current(con):
@@ -425,13 +429,15 @@ def history_rows(con, rid):
     return out
 
 
-def derive_all(con):
-    """Replay the whole changes table and return {record_id: row dict} as the records table should be."""
+def derive_all(con, each=None):
+    """Replay the whole changes table and return {record_id: row dict} as the records table should be; each(ch, payload) sees every replayed change."""
     out = {}
     for ch in con.execute("SELECT * FROM changes ORDER BY id"):
         rid = ch["record_id"]
         cur = out.get(rid)
-        state, _ = reconstruct_version(dict(cur["state"]) if cur else {}, ch)
+        state, payload = reconstruct_version(dict(cur["state"]) if cur else {}, ch)
+        if each:
+            each(ch, payload)
         out[rid] = {
             "state": state,
             "kind": ch["kind"],
@@ -584,7 +590,7 @@ def insert_change(con, kind, rid, op, payload, actor, reason):
         reason = ((reason + " ") if reason else "") + "[canonicalised: " + "; ".join(notes) + "]"
     if DELTA_KEY in payload:
         raise SystemExit("refused: %s is a reserved field name" % DELTA_KEY)
-    check_secrets([payload, actor, reason])
+    check_secrets([payload, actor, reason, rid])
     at = now()
     prev = json.loads(cur["data"]) if cur else {}
     pre = fold(dict(prev), op, json.loads(json.dumps(payload)), at, actor)
@@ -682,18 +688,14 @@ def render_index(kind, rows, generated):
     return "\n".join(lines) + "\n"
 
 
-def write_readonly(path, text, exclusive=False, like=None):
-    """Atomically replace path with a file holding text and no write bits; exclusive refuses an existing path."""
+def write_readonly(path, text, exclusive=False):
+    """Atomically replace path with an owner-read-only file holding text; exclusive refuses an existing path."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        mode = os.stat(str(like or path)).st_mode & 0o555
-    except FileNotFoundError:
-        mode = 0o400
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-", suffix=".md")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
-        os.chmod(tmp, mode)
+        os.chmod(tmp, 0o400)
         if exclusive:
             os.link(tmp, str(path))
             os.unlink(tmp)
@@ -713,9 +715,18 @@ def switch_to_generated(path, raw, text):
     except FileNotFoundError:
         aside = None
     try:
-        write_readonly(path, text, exclusive=True, like=aside)
+        write_readonly(path, text, exclusive=True)
     except FileExistsError:
         raise FileGuard("%s was recreated during the switch%s" % (path, "; the earlier file is kept as %s" % aside if aside else ""))
+    except Exception as e:
+        if aside is None:
+            raise FileGuard("%s was not written: %s" % (path, e))
+        try:
+            os.link(str(aside), str(path))
+            os.unlink(str(aside))
+        except OSError:
+            raise FileGuard("%s was not written (%s); the earlier file is kept as %s" % (path, e, aside))
+        raise FileGuard("%s was not written (%s); the earlier file is restored" % (path, e))
     if aside is None:
         return
     if aside.read_bytes() == raw:
@@ -733,11 +744,19 @@ def id_problem(kind, rid):
     return None
 
 
+def kind_dir(kind):
+    """Return the output directory of kind, refusing one that resolves outside the store."""
+    d = HOME / kind
+    if d.resolve() != HOME.resolve() / kind:
+        raise FileGuard("%s resolves to %s, outside the store; refusing to write through it" % (d, d.resolve()))
+    return d
+
+
 def record_path(kind, rid):
     bad = id_problem(kind, rid)
     if bad:
         raise FileGuard("%s: %s" % (rid, bad))
-    return HOME / kind / ("%s.md" % rid)
+    return kind_dir(kind) / ("%s.md" % rid)
 
 
 def render_one(con, rid):
@@ -763,7 +782,7 @@ def render_kind_index(con, kind):
     if kind == "memory":
         return
     rows = con.execute("SELECT * FROM records WHERE kind=? ORDER BY date DESC, record_id", (kind,)).fetchall()
-    write_readonly(HOME / kind / "index.md", render_index(kind, rows, now()))
+    write_readonly(kind_dir(kind) / "index.md", render_index(kind, rows, now()))
 
 
 def render_after_write(con, rid):
@@ -798,6 +817,7 @@ SEG_RE = re.compile(LINK_RE + r"(.*?)(?= · " + LINK_RE + r"|$)")
 RAW_LINK_RE = re.compile(r"\]\(([^)\s]+\.md)\)")
 FILL_MARK = "<<FILL"
 LIVE = ("active", "unlisted")
+BLOCK_INDICATOR_RE = re.compile(r"^[>|][-+0-9]*$")
 # Plain configuration: Claude Code loads only the top 200 lines or 25 KB of MEMORY.md.
 INDEX_MAX_LINES = 150
 INDEX_MAX_BYTES = 18000
@@ -831,6 +851,9 @@ DATED_FILE_RE = re.compile(r"\d{4}-\d\d(?:-\d\d)?")
 
 class FileGuard(Exception):
     """A rendered file on disk differs from what the store last wrote."""
+
+
+ANY = object()
 
 
 
@@ -876,14 +899,15 @@ def fm_unquote(v):
 
 def fm_block(key):
     """Return the pattern for a top-level `key: >` or `key: |` block scalar with its indented lines."""
-    return re.compile(r"^%s:[ \t]*[>|][-+0-9]*[ \t]*(?:\n[ \t]+.*)*" % key, re.M)
+    return re.compile(r"^%s:[ \t]*[>|][-+0-9]*[ \t]*(?:#.*)?$(?:(?:\n[ \t]*(?=\n))*\n[ \t]+\S.*)*" % key, re.M)
 
 
 def fm_get(fm, key):
     b = fm_block(key).search(fm)
     if b:
         rows = [l.strip() for l in b.group(0).split("\n")[1:]]
-        return (" " if ">" in b.group(0).split("\n")[0] else "\n").join(rows).strip()
+        folded = ">" in b.group(0).split("\n")[0].split("#")[0]
+        return (" " if folded else "\n").join(r for r in rows if r or not folded).strip()
     m = re.search(r"^%s:[ \t]*(.*)$" % key, fm, re.M) or (key == "type" and re.search(r"^[ \t]+type:[ \t]*(.*)$", fm, re.M))
     return fm_unquote(m.group(1)) if m else ""
 
@@ -891,7 +915,11 @@ def fm_get(fm, key):
 def fm_set(fm, key, value):
     """Replace one frontmatter value (a block scalar whole), or insert it before the closing ---; never re-serialises YAML."""
     line = "%s: %s" % (key, json.dumps(value, ensure_ascii=False) if key == "description" else value)
-    pat = fm_block(key) if fm_block(key).search(fm) else re.compile(r"^%s:[ \t]*.*$" % key, re.M)
+    b = fm_block(key).search(fm)
+    head = b.group(0).split("\n")[0] if b else (re.search(r"^%s:[ \t]*[>|].*$" % key, fm, re.M) or [""])[0]
+    if head and (not b or "#" in head):
+        raise SystemExit("refused: the %s header %r is a block scalar form this tool cannot replace; edit the note by hand and run memory-adopt" % (key, head))
+    pat = fm_block(key) if b else re.compile(r"^%s:[ \t]*.*$" % key, re.M)
     if key == "type" and not pat.search(fm):
         pat = re.compile(r"^([ \t]+)type:[ \t]*.*$", re.M)
         if pat.search(fm):
@@ -954,10 +982,12 @@ def memory_text(s):
     return memory_content(s) + confirmed + MEM_SUFFIX
 
 
-def unmark(text):
+def unmark(text, note=True):
+    """Strip the generated marker, and for a note its confirmation line; None when text has no marker."""
     if not text.endswith(MEM_SUFFIX):
         return None
-    return CONFIRMED_RE.sub("", text[:-len(MEM_SUFFIX)], count=1)
+    body = text[:-len(MEM_SUFFIX)]
+    return CONFIRMED_RE.sub("", body, count=1) if note else body
 
 
 def today():
@@ -1130,17 +1160,31 @@ def budget_message(g):
     return ("WARNING: priority-%d memories left out of MEMORY.md. " % TOP_PRIORITY if g["omitted_top"] else "") + msg
 
 
+def retire_displaced(path, expected):
+    """Delete path; with expected text, move it aside first and keep the aside file when its bytes differ."""
+    if expected is ANY:
+        path.unlink()
+        return
+    aside = path.with_name(".displaced-%d-%s-%s" % (os.getpid(), os.urandom(4).hex(), path.name))
+    os.rename(str(path), str(aside))
+    if aside.read_bytes() != (expected or "").encode("utf-8"):
+        raise FileGuard("%s changed before it was retired; the edited file is kept as %s" % (path, aside))
+    os.unlink(str(aside))
+
+
 def check_index_file(con, slug):
-    """Refuse when MEMORY.md on disk is not the text the store's current state renders."""
+    """Refuse when MEMORY.md on disk is not the text the store's current state renders; return the text read, or None."""
     g = generate_memory_index(con, slug)
     p = memory_path(slug, "MEMORY.md")
-    if g is not None and own_folder(slug) and read_text(p) not in (None, g["text"]):
+    cur = read_text(p)
+    if g is not None and own_folder(slug) and cur not in (None, g["text"]):
         raise SystemExit("refused: %s differs from the store's last render (edited by hand?); next: records.py render --kind "
                          "memory overwrites it, or save your edit elsewhere first" % p)
+    return cur
 
 
-def write_memory_index(con, slug, force=False):
-    """The only writer of MEMORY.md; warns on stderr when entries are left out to keep it within budget."""
+def write_memory_index(con, slug, force=False, expected=ANY):
+    """The only writer of MEMORY.md; with expected (text or None) a file whose bytes differ is kept, never replaced."""
     g = generate_memory_index(con, slug)
     if g is None:
         p = memory_path(slug, "MEMORY.md")
@@ -1148,7 +1192,7 @@ def write_memory_index(con, slug, force=False):
             cur = read_text(p)
             if os.stat(str(p)).st_mode & 0o222 or unmark(cur) is None:
                 raise FileGuard("%s is not a generated file (edited by hand?); delete it by hand" % p)
-            p.unlink()
+            retire_displaced(p, expected)
             return True
         return False
     if g["omitted"] or g["long"] or g["over"]:
@@ -1160,7 +1204,10 @@ def write_memory_index(con, slug, force=False):
         return False
     if cur is not None and not force and (writable or unmark(cur) is None):
         raise FileGuard("%s is not a generated file (edited by hand?); next: delete it and run records.py render --kind memory" % p)
-    write_readonly(p, g["text"])
+    if expected is ANY:
+        write_readonly(p, g["text"])
+    else:
+        switch_to_generated(p, None if expected is None else expected.encode("utf-8"), g["text"])
     return True
 
 
@@ -1227,9 +1274,22 @@ def mem_get(con, slug, name):
     return rec
 
 
+def publish_indexes(con, slugs, expected):
+    """Publish each slug's MEMORY.md against its expected text; edits kept aside are reported together after all slugs."""
+    kept = []
+    for slug in slugs:
+        try:
+            write_memory_index(con, slug, expected=expected[slug])
+        except FileGuard as e:
+            kept.append(str(e))
+    if kept:
+        raise SystemExit("stored the changes but %s; next: compare the kept file with MEMORY.md and apply its changes "
+                         "with records.py memory-index" % "; ".join(kept))
+
+
 def mem_write(con, items, actor, reason, seen=None):
     """Refuse stale or hand-edited targets, write the changes, then re-render the notes and MEMORY.md."""
-    olds, seen, slugs = {}, dict(seen or {}), []
+    olds, seen, slugs, expected = {}, dict(seen or {}), [], {}
     for _, rid, _, _ in items:
         if rid in olds:
             continue
@@ -1238,7 +1298,7 @@ def mem_write(con, items, actor, reason, seen=None):
         seen.setdefault(rid, rec["last_change_id"] if rec else None)
         slug, name = rid[4:].split("/", 1)
         if slug not in slugs:
-            check_index_file(con, slug)
+            expected[slug] = check_index_file(con, slug)
             slugs.append(slug)
         try:
             p = memory_target(slug, name)
@@ -1261,8 +1321,7 @@ def mem_write(con, items, actor, reason, seen=None):
     write_changes(con, items, actor, reason, precheck=precheck)
     for rid, old in olds.items():
         render_memory(get_record(con, rid), old)
-    for s in slugs:
-        write_memory_index(con, s)
+    publish_indexes(con, slugs, expected)
 
 
 def index_with_statuses(con, slug, lines):
@@ -1281,10 +1340,41 @@ def index_with_statuses(con, slug, lines):
 
 # ---------------------------------------------------------------- check
 
+TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+
+
+def delta_windows(new, ops):
+    """Slices of new around every insert or skip of a diff, widened to whole token runs, where a new credential must lie."""
+    out, i = [], 0
+    for op in ops:
+        a, b = i, i + (len(op) if isinstance(op, str) else 0)
+        if isinstance(op, int) and op > 0:
+            i += op
+            continue
+        i = b
+        while a > 0 and new[a - 1] in TOKEN_CHARS:
+            a -= 1
+        while b < len(new) and new[b] in TOKEN_CHARS:
+            b += 1
+        out.append(new[max(a - 1, 0):b])
+    return out
+
+
 def check(con):
     """Return a list of integrity problems; an empty list means the store and files agree."""
+    leaks = []
+
+    def screen(ch, payload):
+        raw = json.loads(ch["payload"])
+        deltas = raw.pop(DELTA_KEY, None) if ch["op"] == "update" else None
+        parts = [ch["record_id"], ch["actor"], ch["reason"] or "", json.dumps(raw, ensure_ascii=False)]
+        for k, enc in (deltas or {}).items():
+            parts += delta_windows(payload[k], enc["ops"])
+        if SECRET_RE.search("\n".join(parts)):
+            leaks.append("credential in change history: change %d" % ch["id"])
+
     try:
-        derived = derive_all(con)
+        derived = derive_all(con, screen)
     except ValueError as e:
         return ["history does not replay: %s" % e]
     problems = []
@@ -1313,10 +1403,14 @@ def check(con):
     for r in con.execute("SELECT record_id, data FROM records"):
         if SECRET_RE.search(r["data"]):
             problems.append("record %s looks like it contains a secret" % r["record_id"])
-    for c in con.execute("SELECT id, actor, reason FROM changes"):
-        if SECRET_RE.search("%s\n%s" % (c["actor"], c["reason"] or "")):
-            problems.append("credential in change history: change %d" % c["id"])
-    expected_files = set()
+    problems += leaks
+    expected_files, bad_dirs = set(), set()
+    for k in TABLE_KINDS + ("task",):
+        try:
+            kind_dir(k)
+        except FileGuard as e:
+            bad_dirs.add(k)
+            problems.append("unsafe output directory: %s" % e)
     for rid, r in stored.items():
         if r["kind"] == "memory":
             problems += check_memory_record(con, get_record(con, rid))
@@ -1324,6 +1418,8 @@ def check(con):
         bad = id_problem(r["kind"], rid)
         if bad:
             problems.append("unsafe record id %s: %s" % (rid, bad))
+            continue
+        if r["kind"] in bad_dirs:
             continue
         if r["kind"] == "task":
             rec = get_record(con, rid)
@@ -1337,6 +1433,8 @@ def check(con):
         problems += check_file(p, rid, lambda gen, rec=rec, hist=hist: render_record(rec, hist, gen))
     problems += check_memory_indexes(con)
     for k in TABLE_KINDS + ("task",):
+        if k in bad_dirs:
+            continue
         rows = con.execute("SELECT * FROM records WHERE kind=? ORDER BY date DESC, record_id", (k,)).fetchall()
         p = HOME / k / "index.md"
         expected_files.add(p)
@@ -1379,6 +1477,13 @@ def memory_projects(con):
     return [r[0] for r in con.execute("SELECT DISTINCT project FROM records WHERE kind='memory' ORDER BY project")]
 
 
+def raw_hook_text(raw):
+    """Return True when a raw index line has text after its last link or between links other than `·`."""
+    m = list(RAW_LINK_RE.finditer(raw))
+    gaps = [raw[a.end():b.start()].rsplit("[", 1)[0] for a, b in zip(m, m[1:])]
+    return bool(m) and (bool(raw[m[-1].end():].strip()) or any(g.strip(" \t·") for g in gaps))
+
+
 def check_memory_indexes(con):
     """Report index links to absent records and active records that no index line links."""
     out = []
@@ -1396,8 +1501,12 @@ def check_memory_indexes(con):
             if name in links and r["data"].get("status") in LIVE and not (r["data"].get("description") or "").strip():
                 out.append("indexed memory has no description, so MEMORY.md shows no hook: %s/%s; "
                            "next: records.py memory-update %s --description" % (slug, name, name))
+        for name, r in sorted(recs.items()):
+            if r["data"].get("role") == "note" and r["data"].get("status") in LIVE and BLOCK_INDICATOR_RE.match(r["data"].get("description") or ""):
+                out.append("memory description is only a YAML block indicator: %s/%s; next: records.py memory-update %s --description"
+                           % (slug, name, name))
         for i, e in enumerate(idx["data"]["lines"] if idx and idx["data"].get("status") in LIVE else [], 1):
-            if "raw" in e and (m := list(RAW_LINK_RE.finditer(e["raw"]))) and e["raw"][m[-1].end():].strip():
+            if "raw" in e and raw_hook_text(e["raw"]):
                 out.append("raw link line with hook text on %s/MEMORY.md line %d cannot be normalized; "
                            "next: records.py memory-index --set %d --text '- [label](file.md)' --slug=%s" % (slug, i, i, slug))
             if "segs" in e and (len(e["segs"]) > 1 or any(g["after"] for g in e["segs"])):
@@ -1586,7 +1695,7 @@ def import_copy(comments):
             continue
         src = re.search(r"/issues/(\d+)", c["url"])
         src = src.group(1) if src else str(COPY_ISSUE[1])
-        pr = re.search(r"#(\d{3,5})", first) or next((m for m in re.finditer(r"#(\d{3,5})", body) if m.group(1) != src), None)
+        pr = next((m for t in (first, body) for m in re.finditer(r"#(\d{3,5})", t) if m.group(1) != src), None)
         head = re.search(r"(?:head|提交|main)\s+([0-9a-f]{7,40})", body)
         act = re.search(r"生效范围[:：]\s*(.+)", body)
         common = {"project": "project-a", "comment_url": c["url"], "date": c["createdAt"][:10],
@@ -2011,8 +2120,8 @@ def with_priority(lines, name, priority):
 
 def check_label(label):
     """Refuse an index link label that would not stay one valid link."""
-    if re.search(r"[\[\]\r\n]", label):
-        raise SystemExit("refused: a label cannot contain [, ], or a line break: %r. Nothing was written." % label)
+    if re.search(r"[\[\]\r\n]|(?<!\\)(?:\\\\)*\\$", label):
+        raise SystemExit("refused: a label cannot contain [, ], a line break, or end in a backslash: %r. Nothing was written." % label)
 
 
 def check_summary(description):
@@ -2024,6 +2133,8 @@ def check_summary(description):
 def cmd_memory_add(con, a):
     slug = slug_of(a.slug)
     rid = mem_rid(slug, a.file)
+    if a.file == "MEMORY.md":
+        raise SystemExit("refused: MEMORY.md is the generated index; change it with records.py memory-index. Nothing was written.")
     source = check_source(a.source)
     idx = get_record(con, mem_rid(slug, "MEMORY.md"))
     label = a.label or a.name or a.file[:-3]
@@ -2183,13 +2294,13 @@ def cmd_memory_delete(con, a):
         return retire_index(con, a, slug, rec)
     if rec["data"].get("status") not in LIVE:
         raise SystemExit("refused: %s is already %s" % (a.file, rec["data"].get("status")))
-    idx = mem_get(con, slug, "MEMORY.md")
-    lines = drop_links(idx["data"]["lines"], a.file)
+    idx = get_record(con, mem_rid(slug, "MEMORY.md"))
+    lines = drop_links(idx["data"]["lines"], a.file) if idx else []
     items = [("memory", rec["record_id"], "update", {"status": "archived" if a.archive else "deleted"})]
-    if lines != idx["data"]["lines"]:
+    if idx and lines != idx["data"]["lines"]:
         items.append(("memory", idx["record_id"], "update", {"lines": lines}))
     mem_write(con, items, a.actor or default_actor(), a.reason,
-              {rec["record_id"]: rec["last_change_id"], idx["record_id"]: idx["last_change_id"]})
+              {rec["record_id"]: rec["last_change_id"], **({idx["record_id"]: idx["last_change_id"]} if idx else {})})
     out_json({"record_id": rec["record_id"], "status": items[0][3]["status"], "index_changed": len(items) > 1})
 
 
@@ -2199,8 +2310,10 @@ def cmd_memory_restore(con, a):
     rec = mem_get(con, slug, a.file)
     if rec["data"].get("role") != "note" or rec["data"].get("status") in LIVE:
         raise SystemExit("refused: %s is not an archived or deleted memory note" % a.file)
+    s = rec["data"]
+    check_injection((("body", s.get("body")), ("description", s.get("description"))), s.get("source"))
     idx = get_record(con, mem_rid(slug, "MEMORY.md"))
-    status = "active" if idx and a.file in index_links(idx["data"]["lines"]) else "unlisted"
+    status = "active" if idx and idx["data"].get("status") in LIVE and a.file in index_links(idx["data"]["lines"]) else "unlisted"
     mem_write(con, [("memory", rec["record_id"], "update", {"status": status})], a.actor or default_actor(),
               a.reason, {rec["record_id"]: rec["last_change_id"]})
     out_json({"record_id": rec["record_id"], "status": status})
@@ -2314,6 +2427,8 @@ def cmd_memory_backfill(con, a):
         out_json(report)
         return
     olds = {rid: (get_record(con, rid) or {}).get("data") for _, rid, _, _ in items}
+    expected = {slug: check_index_file(con, slug) for slug in memory_projects(con)}
+
     def unmoved():
         for _, rid, _, _ in items:
             if con.execute("SELECT last_change_id FROM records WHERE record_id=?", (rid,)).fetchone()[0] != seen[rid]:
@@ -2322,8 +2437,7 @@ def cmd_memory_backfill(con, a):
     write_changes(con, items, a.actor or default_actor(), a.reason or "memory-backfill", precheck=unmoved)
     for rid, old in olds.items():
         render_memory(get_record(con, rid), old)
-    for slug in memory_projects(con):
-        write_memory_index(con, slug)
+    publish_indexes(con, list(expected), expected)
     out_json(report)
 
 
@@ -2335,7 +2449,9 @@ def cmd_memory_adopt(con, a):
     if text is None:
         raise SystemExit("no file %s" % p)
     disk = text.encode("utf-8")
-    text = unmark(text) if unmark(text) is not None else text.replace(MEM_SUFFIX, "", 1)
+    expected = text
+    note = a.file != "MEMORY.md"
+    text = unmark(text, note) if unmark(text) is not None else text.replace(MEM_SUFFIX, "", 1)
     rid = mem_rid(slug, a.file)
     rec = get_record(con, rid)
     if a.file == "MEMORY.md":
@@ -2349,7 +2465,7 @@ def cmd_memory_adopt(con, a):
         linked = bool(idx) and a.file in index_links(idx["data"]["lines"])
         new = note_payload(slug, a.file, text, "active" if linked else "unlisted")
         check_injection((("body", new["body"]), ("description", new["description"])), source)
-        check_index_file(con, slug)
+        expected = check_index_file(con, slug)
         if rec is not None:
             keep = ("frontmatter", "body", "name", "description", "type", "date")
             new = dict({k: new[k] for k in keep}, status=new["status"] if rec["data"].get("status") not in LIVE else rec["data"]["status"])
@@ -2370,9 +2486,13 @@ def cmd_memory_adopt(con, a):
             kept = str(e)
     for other in items[1:]:
         render_memory(get_record(con, other[1]), olds[other[1]])
-    write_memory_index(con, slug, force=a.file == "MEMORY.md")
+    try:
+        write_memory_index(con, slug, force=a.file == "MEMORY.md", expected=expected)
+    except FileGuard as e:
+        kept = "%s; %s" % (kept, e) if kept else str(e)
     if kept:
-        raise SystemExit("stored %s but %s; next: records.py memory-adopt %s" % (rid, kept, a.file))
+        raise SystemExit("stored %s but %s; next: %s" % (rid, kept, "records.py memory-adopt " + a.file if note and "MEMORY.md" not in kept
+                         else "compare the kept file with MEMORY.md and apply its changes with records.py memory-index"))
     out_json({"record_id": rid, "op": items[0][2], "status_changes": len(items) - 1})
 
 
@@ -2409,7 +2529,7 @@ def import_memory_dir(con, slug, actor, dry_run):
         texts[f] = t
     idx_text = texts.get("MEMORY.md")
     if idx_text is not None and unmark(idx_text) is not None:
-        idx_text = unmark(idx_text)
+        idx_text = unmark(idx_text, False)
     links = set(index_links(index_payload(slug, idx_text)["lines"])) if idx_text is not None else set()
     source = check_source(None)
     for f, t in texts.items():
@@ -2423,7 +2543,7 @@ def import_memory_dir(con, slug, actor, dry_run):
             else:
                 rep["differs"].append(f)
             continue
-        plain = unmark(t) if unmark(t) is not None else t
+        plain = unmark(t, f != "MEMORY.md") if unmark(t) is not None else t
         p = index_payload(slug, plain) if f == "MEMORY.md" else note_payload(slug, f, plain, "active" if f in links else "unlisted")
         if f != "MEMORY.md" and plain is not t:
             m = CONFIRMED_RE.search(t[:-len(MEM_SUFFIX)])
@@ -2526,7 +2646,7 @@ def task_rid(a):
 
 def task_payload(body, path, repo=None, task=None, project=None):
     p = {"body": body, "title": task_title(body), "status": "open", "date": now()[:10]}
-    for k, v in (("path", os.path.abspath(path) if path else None), ("repo", repo), ("task", task), ("project", project)):
+    for k, v in (("path", os.path.realpath(path) if path else None), ("repo", repo), ("task", task), ("project", project)):
         if v:
             p[k] = v
     return p
@@ -2582,7 +2702,7 @@ def cmd_task_update(con, a):
 
 def import_task(con, path, rid, actor, repo=None, task=None, project=None):
     """Store an existing task file and switch it to rendered output once the bytes round-trip."""
-    path = pathlib.Path(path)
+    path = pathlib.Path(os.path.realpath(path))
     raw = path.read_bytes()
     body = raw.decode("utf-8")
     if get_record(con, rid):
@@ -2676,8 +2796,8 @@ def task_run(rid, d, repos):
 
 
 def gh_prs(gh_repo, numbers=None):
-    """PRs of a repository as dicts with number, state, mergedAt, head ref and commit, fork flag and base; None when gh fails."""
-    fields = "number,state,mergedAt,headRefName,headRefOid,isCrossRepository,baseRefName"
+    """PRs of a repository as dicts with number, state, mergedAt, head ref and commit, merge commit, fork flag and base; None when gh fails."""
+    fields = "number,state,mergedAt,headRefName,headRefOid,isCrossRepository,baseRefName,mergeCommit"
     if numbers is None:
         rc, out = run_out([GH, "pr", "list", "--repo", gh_repo, "--state", "all", "--limit", "100000", "--json", fields])
         return json.loads(out) if rc == 0 else None
@@ -2747,12 +2867,18 @@ def repo_refs(clone):
     return heads, paths, branches
 
 
+def reached_main(clone, pr):
+    """True when the PR targets main and its merge commit is an ancestor of the fetched origin/main."""
+    oid = (pr.get("mergeCommit") or {}).get("oid")
+    return pr.get("baseRefName") == "main" and bool(oid) and run_out(["git", "-C", clone, "merge-base", "--is-ancestor", oid, "origin/main"])[0] == 0
+
+
 def no_ref_close(prs, meta, tdir, clone, refs):
     """Return (class, PR) for a run whose branch has no local ref: close only when every condition holds."""
     end = run_end(tdir, meta.get("task") or os.path.basename(tdir))
     if end is None:
         return "no-ref-no-end", None
-    after = sorted((p for p in prs if p.get("state") == "MERGED" and (p.get("mergedAt") or "") > end), key=lambda p: p["mergedAt"])
+    after = sorted((p for p in prs if p.get("state") == "MERGED" and (p.get("mergedAt") or "") > end and reached_main(clone, p)), key=lambda p: p["mergedAt"])
     if not after:
         return "no-ref-end-after-merge", None
     heads, paths, branches = refs
@@ -2810,7 +2936,7 @@ def task_close_merged(con, apply=False, since_days=None, pr_numbers=None, repo_k
             raise SystemExit("gh could not list pull requests of %s; nothing was written" % repos[key]["gh"])
         for p in (p for p in prs if not p.get("isCrossRepository")):
             by_branch.setdefault((key, p.get("headRefName")), []).append(p)
-        rc, _ = run_out(["git", "-C", repos[key]["repo"], "fetch", "-q", "origin", "main"])
+        rc, _ = run_out(["git", "-C", repos[key]["repo"], "fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main"])
         fetched[key] = rc == 0
     close, listed, memo, refs = [], [], {}, {}
     for rid, key, meta, tdir in runs:
@@ -2822,7 +2948,7 @@ def task_close_merged(con, apply=False, since_days=None, pr_numbers=None, repo_k
             counts["fetch-failed"] = counts.get("fetch-failed", 0) + 1
             continue
         def landed(p, clone=clone, branch=meta["branch"]):
-            head = p.get("headRefOid") if p.get("baseRefName") == "main" else None  # a stacked PR has not reached main
+            head = p.get("headRefOid") if reached_main(clone, p) else None  # a stacked or unlanded PR proves nothing about its head
             return memo.setdefault((key, branch, head), branch_landed(clone, branch, head))
         cls, pr = classify_task(prs, meta["started"], landed)
         cls = "close" if cls == "landed" else cls
@@ -2931,8 +3057,9 @@ def compact_body(body):
         if len(chunks) < 2 or not timed:
             continue
         months = [t[0][0] for t in timed]
-        lift = 12 if max(months) - min(months) > 6 else 0  # notes spanning Dec and Jan: the January ones are newer
-        keep = -max(((st[0] + (lift if st[0] <= 6 else 0),) + st[1:], j) for st, j in timed)[1]
+        if max(months) - min(months) > 6:  # stamps carry no year, so a wide span has no reliable order
+            continue
+        keep = -max(timed)[1]
         gone = [c for j, c in enumerate(chunks) if j != keep]
         kept = m.group(1) + chunks[keep]
         tokens = reader_tokens(" | ".join(NOTE_STAMP.sub("", c, count=1) for c in gone), kept)
@@ -2961,7 +3088,6 @@ def queue_compact(con, rid, apply=False, before_lock=None, actor="records"):
         return plan
     if before_lock:
         before_lock()
-    disk = read_text(task_path(rec))
     con.execute("BEGIN IMMEDIATE")
     try:
         rec = get_record(con, rid)
@@ -2969,8 +3095,11 @@ def queue_compact(con, rid, apply=False, before_lock=None, actor="records"):
         new, moved = compact_body(old_body)
         hrec = get_record(con, hid)
         htext = history_text(hid, hrec["data"]["body"] if hrec else None, moved, now())
-        guard_overwrite(task_path(rec), disk if disk == old_body else None, new, False)
-        guard_overwrite(task_path(hrec or {"record_id": hid, "data": {}}), hrec["data"]["body"] if hrec else None, htext, False)
+        hpath = task_path(hrec or {"record_id": hid, "data": {}})
+        if hrec is None and read_text(hpath) is not None:
+            raise FileGuard("%s exists but the store has no %s record; next: delete it or task-add it first" % (hpath, hid))
+        guard_overwrite(task_path(rec), old_body, new, False)
+        guard_overwrite(hpath, hrec["data"]["body"] if hrec else None, htext, False)
         insert_change(con, "task", rid, "update", {"body": new, "title": task_title(new)}, actor, "queue-compact")
         if hrec:
             insert_change(con, "task", hid, "update", {"body": htext, "title": task_title(htext)}, actor, "queue-compact")
@@ -2980,7 +3109,7 @@ def queue_compact(con, rid, apply=False, before_lock=None, actor="records"):
     except BaseException:
         con.execute("ROLLBACK")
         raise
-    render_task(get_record(con, rid), disk if disk == old_body else None)
+    render_task(get_record(con, rid), old_body)
     render_task(get_record(con, hid), hrec["data"]["body"] if hrec else None)
     render_kind_index(con, "task")
     plan.update(lines_compacted=len(moved), notes_moved=sum(len(cs) for _, cs in moved),
@@ -3044,7 +3173,8 @@ def deferred_candidates(con):
     for rid, st, d in rows:
         if st in DEFERRED_CLOSED:
             continue
-        key = next((k for k, v in repos.items() if v["gh"] == d.get("repo") or os.path.basename(v["repo"]) == d.get("project")), None)
+        key = next((k for k, v in repos.items() if v["gh"] == d.get("repo")), None) or \
+            next((k for k, v in repos.items() if os.path.basename(v["repo"]) == d.get("project")), None)
         ids = sorted(record_comment_ids(rid, d))
         for c in ids:
             if len(open_ids.get(c, [])) > 1:
@@ -3255,6 +3385,8 @@ def archive_unlink(f):
         os.link(str(tmp), str(src))
     except FileExistsError:
         return "file changed during the run; kept as %s" % tmp
+    except OSError as e:
+        return "file changed during the run and could not be restored (%s); kept as %s" % (e, tmp)
     os.unlink(str(tmp))
     return "file changed during the run; kept"
 
@@ -3605,6 +3737,13 @@ def cmd_backup(con, a):
             os.link(tmp, str(dest))
         except FileExistsError:
             raise SystemExit("refused: %s exists" % dest)
+        except OSError:
+            try:
+                dfd = os.open(str(dest), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                raise SystemExit("refused: %s exists" % dest)
+            with os.fdopen(dfd, "wb") as w, open(tmp, "rb") as r:
+                shutil.copyfileobj(r, w)
     finally:
         for suffix in ("", "-journal", "-wal", "-shm"):
             try:
@@ -3880,6 +4019,9 @@ def main(argv=None):
     a = build_parser().parse_args(argv)
     dry = getattr(a, "dry_run", False) or (hasattr(a, "apply") and not a.apply)
     if a.fn == cmd_history_compact and a.apply:
+        if not db_path().exists():
+            raise SystemExit("no store at %s; nothing to compact" % db_path())
+        private_store(create=False)
         con = sqlite3.connect(db_path().resolve().as_uri() + "?mode=rw", uri=True,
                               isolation_level=None, timeout=BUSY_MS / 1000)
         con.row_factory = sqlite3.Row

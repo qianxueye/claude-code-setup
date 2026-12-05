@@ -45,7 +45,7 @@
   - `records.py check` 会报告没有 description 的索引条目，以及旧格式里残留的说明文字；用 `memory-index --normalize` 改成新格式。
   - `memory-index --check` 在 MEMORY.md 超过字节或行数预算的 80% 时多输出一行 `WARNING`，退出码不变；可以放进每日任务，提前提醒清理索引。
 - 路径默认在家目录下，可用环境变量覆盖：`RECORDS_HOME`（默认 `~/records-store`）、`RECORDS_MEMORY_ROOT`（默认 `~/.claude/projects`）、`RECORDS_DEFAULT_SLUG`（默认由当前目录推出）。写入时要设 `RECORDS_ACTOR`。
-- 权限：库目录 0700，数据库和 `-wal`/`-shm` 0600，打开已有的库时也会收紧到这个权限；新生成的 Markdown 是 0400，已有文件只去掉写权限。`backup` 先写临时文件并校验，目标已存在时拒绝，不会覆盖。`--dry-run` 和不带 `--apply` 的命令以只读方式打开库，不建库也不迁移。
+- 权限：库目录 0700，数据库和 `-wal`/`-shm` 0600，打开已有的库时也会收紧到这个权限；生成的 Markdown 一律是 0400。`backup` 先写临时文件并校验，目标已存在时拒绝，不会覆盖。`--dry-run` 和不带 `--apply` 的命令以只读方式打开库，不建库也不迁移。
 
 ### 配置 `config/`
 - `statusline.py`、`statusline-command.sh`：状态栏。

@@ -155,7 +155,9 @@ class NoRefClose(Store):
                 git(self.clone, "push", "-q", "origin", "fix/remote")
                 git(self.clone, "update-ref", "-d", "refs/remotes/origin/fix/remote")
             git(self.clone, "branch", "-q", "-D", "fix/" + n)
-        self.prs = [{"number": 20 + i, "state": "MERGED", "mergedAt": merged_at, "headRefName": "fix/" + n} for i, n in enumerate(names)]
+        main = git(self.clone, "rev-parse", "main").strip()
+        self.prs = [{"number": 20 + i, "state": "MERGED", "mergedAt": merged_at, "headRefName": "fix/" + n, "baseRefName": "main",
+                     "mergeCommit": {"oid": main}} for i, n in enumerate(names)]
         self.write_prs()
         wt = self.t / "wt-left"
         wt.mkdir()
@@ -323,7 +325,7 @@ class TaskHardening(Store):
     def test_a_multi_commit_squash_merge_closes_through_the_pr_head(self):
         tip = self.squash_merge("fix/sq")
         self.prs = [{"number": 31, "state": "MERGED", "mergedAt": "2026-11-20T10:00:00Z", "headRefName": "fix/sq", "headRefOid": tip,
-                     "baseRefName": "main"}]
+                     "baseRefName": "main", "mergeCommit": {"oid": git(self.clone, "rev-parse", "HEAD").strip()}}]
         self.write_prs()
         rid = self.task("sq", "fix/sq", "2026-11-20T09:00:00Z")
         self.r.task_close_merged(self.con, apply=True, actor="test")
@@ -354,6 +356,51 @@ class TaskHardening(Store):
         git(self.clone, "remote", "set-url", "origin", str(self.t / "missing.git"))
         res = self.r.task_close_merged(self.con, apply=True, actor="test")
         self.assertEqual((self.status(rid), res["closed"]), ("open", 0))
+    def test_a_pr_head_does_not_close_the_run_when_the_pr_merge_commit_is_not_on_main(self):
+        tip = self.squash_merge("fix/off")
+        git(self.clone, "push", "-q", "origin", "main")
+        git(self.clone, "checkout", "-q", "-b", "side", "main~1")
+        (self.clone / "side.txt").write_text("s")
+        git(self.clone, "add", "-A")
+        git(self.clone, "commit", "-q", "-m", "side")
+        side = git(self.clone, "rev-parse", "HEAD").strip()
+        git(self.clone, "checkout", "-q", "main")
+        git(self.clone, "reset", "-q", "--hard", "main~1")
+        git(self.clone, "push", "-q", "-f", "origin", "main")
+        self.prs = [{"number": 35, "state": "MERGED", "mergedAt": "2026-11-20T10:00:00Z", "headRefName": "fix/off", "headRefOid": tip,
+                     "baseRefName": "main", "mergeCommit": {"oid": side}}]
+        self.write_prs()
+        rid = self.task("off", "fix/off", "2026-11-20T09:00:00Z")
+        self.r.task_close_merged(self.con, apply=True, actor="test")
+        self.assertEqual(self.status(rid), "open")
+
+    def test_a_stacked_pr_does_not_close_a_run_whose_branch_is_gone(self):
+        import datetime
+        self.branch("fix/stk")
+        git(self.clone, "branch", "-q", "-D", "fix/stk")
+        main = git(self.clone, "rev-parse", "HEAD").strip()
+        self.prs = [{"number": 36, "state": "MERGED", "mergedAt": "2026-11-20T10:00:00Z", "headRefName": "fix/stk",
+                     "baseRefName": "feat/parent", "mergeCommit": {"oid": main}}]
+        self.write_prs()
+        end = int(datetime.datetime(2026, 11, 20, 9, tzinfo=datetime.timezone.utc).timestamp())
+        rid = self.task("stk", "fix/stk", "2026-11-20T08:00:00Z", end=end, wt=str(self.t / "wt-stk"))
+        self.r.task_close_merged(self.con, apply=True, actor="test")
+        self.assertEqual(self.status(rid), "open")
+
+    def test_the_fetch_refreshes_origin_main_even_when_the_clone_refspec_excludes_main(self):
+        self.branch("fix/e", merge=False)
+        git(self.clone, "push", "-q", "origin", "fix/e")
+        other = self.t / "clone2"
+        subprocess.run(["git", "clone", "-q", str(self.origin), str(other)], check=True, capture_output=True)
+        git(other, "merge", "-q", "--no-ff", "-m", "merge e", "origin/fix/e")
+        git(other, "push", "-q", "origin", "main")
+        git(self.clone, "config", "remote.origin.fetch", "+refs/heads/fix/*:refs/remotes/origin/fix/*")
+        self.prs = [{"number": 37, "state": "MERGED", "mergedAt": "2026-11-20T10:00:00Z", "headRefName": "fix/e",
+                     "baseRefName": "main"}]
+        self.write_prs()
+        rid = self.task("e", "fix/e", "2026-11-20T09:00:00Z")
+        self.r.task_close_merged(self.con, apply=True, actor="test")
+        self.assertEqual(self.status(rid), "done")
 
     def old_task(self, rid, body, repo=None, task=None):
         p = self.r.task_payload(body, None, repo, task)
@@ -380,6 +427,15 @@ class TaskHardening(Store):
             self.r.write_change(self.con, "deferred", rid, "add", {"status": "in-pr", "repo": repo, "pr": "#7"}, "test", "t")
         got = [(c["record_id"], c["signal"]) for c in self.r.deferred_candidates(self.con)["candidates"]]
         self.assertEqual(got, [("dfr-r1", "pr-merged")])
+    def test_an_explicit_repository_wins_over_a_clone_with_the_same_basename(self):
+        cfg = json.loads(pathlib.Path(os.environ["RECORDS_REPOS_JSON"]).read_text())
+        cfg["atc2"] = dict(cfg["atc"], gh="o/r2", repo=str(self.t / "z" / os.path.basename(cfg["atc"]["repo"])))
+        pathlib.Path(os.environ["RECORDS_REPOS_JSON"]).write_text(json.dumps(cfg))
+        self.r.gh_prs = lambda gh, nums: [{"number": nums[0], "state": "MERGED" if gh == "o/r2" else "OPEN", "mergedAt": "2026-11-30T00:00:00Z"}]
+        self.r.write_change(self.con, "deferred", "dfr-x", "add", {"status": "in-pr", "repo": "o/r2", "pr": "#7",
+                            "project": os.path.basename(cfg["atc"]["repo"])}, "test", "t")
+        got = [(c["record_id"], c["signal"]) for c in self.r.deferred_candidates(self.con)["candidates"]]
+        self.assertEqual(got, [("dfr-x", "pr-merged")])
 
     def test_a_missing_clone_is_not_anchor_gone_evidence(self):
         self.assertIsNone(self.r.anchor_gone(str(self.t / "no-clone"), "a.py", 1))
@@ -395,14 +451,53 @@ class TaskHardening(Store):
             self.r.queue_compact(self.con, "task-q", apply=True, actor="test")
         self.assertEqual(self.r.get_record(self.con, "task-q")["data"]["body"], QUEUE)
         self.assertIsNone(self.r.get_record(self.con, "task-q-history"))
+    def test_read_only_edits_of_the_queue_or_its_history_file_are_refused_and_a_clean_render_compacts(self):
+        self.r.write_change(self.con, "task", "task-q", "add", self.r.task_payload(QUEUE, None), "test", "t")
+        qpath = self.r.task_path(self.r.get_record(self.con, "task-q"))
+        self.r.render_task(self.r.get_record(self.con, "task-q"))
+        hpath = self.r.task_path({"record_id": "task-q-history", "data": {}})
+        hpath.write_text("unrelated\n")
+        os.chmod(str(hpath), 0o444)
+        with self.assertRaises(self.r.FileGuard):
+            self.r.queue_compact(self.con, "task-q", apply=True, actor="test")
+        os.chmod(str(hpath), 0o644)
+        hpath.unlink()
+        os.chmod(str(qpath), 0o644)
+        qpath.write_text(QUEUE + "\nhand edit\n")
+        os.chmod(str(qpath), 0o444)
+        with self.assertRaises(self.r.FileGuard):
+            self.r.queue_compact(self.con, "task-q", apply=True, actor="test")
+        self.assertEqual(self.r.get_record(self.con, "task-q")["data"]["body"], QUEUE)
+        os.chmod(str(qpath), 0o644)
+        qpath.write_text(QUEUE)
+        os.chmod(str(qpath), 0o444)
+        self.r.queue_compact(self.con, "task-q", apply=True, actor="test")
+        self.assertEqual(qpath.read_text(), self.r.get_record(self.con, "task-q")["data"]["body"])
+        self.assertIn("task-q-history", {r["record_id"] for r in self.con.execute("SELECT record_id FROM records")})
 
-    def test_the_newest_note_wins_across_a_year_boundary(self):
-        body = "# q\n1. [done] 12-30 10:0xZ (c): december | 01-02 09:0xZ (c): january newest"
-        self.assertEqual(self.r.compact_body(body)[0], "# q\n1. [done] 01-02 09:0xZ (c): january newest")
+    def test_an_item_whose_notes_span_more_than_six_months_is_left_uncompacted(self):
+        body = "# q\n1. [done] 12-30 10:0xZ (c): december | 01-02 09:0xZ (c): january\n2. [done] 03-02 10:0xZ (c): new | 03-01 10:0xZ (c): old"
+        new, moved = self.r.compact_body(body)
+        self.assertEqual(new.split("\n")[1], "1. [done] 12-30 10:0xZ (c): december | 01-02 09:0xZ (c): january")
+        self.assertEqual([i for i, _ in moved], ["2"])
 
     def test_copy_import_skips_the_source_issue_number_taken_from_the_comment_url(self):
         c = {"url": "https://github.com/o/r/issues/3000#issuecomment-4700000001", "createdAt": "2026-12-01T00:00:00Z",
              "body": "文案记录\nSee #3000 for the thread; changed in #3001.\n修改前: a / 修改后: b"}
+        adds, _ = self.r.import_copy([c])
+        self.assertEqual(adds[0][1]["pr"], "#3001")
+
+    def test_import_task_registers_the_file_it_read_through_a_symlinked_dotdot_path(self):
+        real = self.t / "real"
+        (real / "sub").mkdir(parents=True)
+        (real / "x.md").write_text("# imported\n")
+        (self.t / "link").symlink_to(real / "sub")
+        self.r.import_task(self.con, str(self.t / "link" / ".." / "x.md"), "task-atc-sym", "test")
+        self.assertEqual(self.r.get_record(self.con, "task-atc-sym")["data"]["path"], os.path.realpath(str(real / "x.md")))
+
+    def test_copy_import_skips_the_source_issue_number_in_the_title_line_too(self):
+        c = {"url": "https://github.com/o/r/issues/3000#issuecomment-4700000002", "createdAt": "2026-12-01T00:00:00Z",
+             "body": "文案记录 #3000\nchanged in #3001.\n修改前: a / 修改后: b"}
         adds, _ = self.r.import_copy([c])
         self.assertEqual(adds[0][1]["pr"], "#3001")
 
