@@ -1,0 +1,59 @@
+#!/usr/bin/python3
+"""UserPromptSubmit hook: register this session for each `<marker>: <role>` line in the prompt with the stop guard."""
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MARKER = os.environ.get("ROLE_MARKER") or "atc-role"
+GUARD = os.environ.get("STOP_GUARD_PATH") or os.path.join(HERE, "dispatch-stop-guard.py")
+
+
+def roles_in(prompt):
+    pat = re.compile(r"^\s*%s:\s*([a-z0-9][a-z0-9-]*)\s*$" % re.escape(MARKER), re.I)
+    seen = []
+    for line in prompt.splitlines():
+        m = pat.match(line)
+        if m and m.group(1) not in seen:
+            seen.append(m.group(1))
+    return seen
+
+
+def register(name):
+    try:
+        spec = importlib.util.spec_from_file_location("stop_guard_for_roles", GUARD)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return str(mod.register_role(name))
+    except Exception as exc:
+        print("role-autoregister: import failed (%s); running --role" % exc, file=sys.stderr)
+    p = subprocess.run([sys.executable, GUARD, "--role", name], capture_output=True, text=True, timeout=20)
+    if p.returncode != 0:
+        raise RuntimeError(p.stderr.strip() or "exit %d" % p.returncode)
+    return p.stdout.strip()
+
+
+def main():
+    data = json.load(sys.stdin)
+    names = roles_in(data.get("prompt") or "")
+    done = []
+    for name in names:
+        result = register(name)
+        if result.startswith("role "):
+            done.append("registered " + result)
+        else:
+            print("role-autoregister: %s: %s" % (name, result), file=sys.stderr)
+    if done:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                                                 "additionalContext": "; ".join(done)}}))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        print("role-autoregister: %s" % exc, file=sys.stderr)
+    sys.exit(0)
