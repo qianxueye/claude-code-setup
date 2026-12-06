@@ -71,14 +71,14 @@ Every brief states:
 - An unpushed committed branch is owed by its owner after 15 min (default, plain configuration) and refuses that session's stop. A wave member is owed only from its wave's close (or close deadline) plus a grace period (default 4 h, plain configuration); unreadable wave state falls back to the 15-minute rule. [dispatch-stop-guard, stale-work-watch.py: report]
 - A wave publishes after its integration pass: `collect-to-pr.py --wave <id> [--spec <json>]` pushes every member as its PR in integration order, chain members stacked on their parent; it checks every member before the first push and refuses if any cannot publish. Reviews run in parallel; each member gets one fix round. [collect-to-pr.py, wave.py]
 - Nothing waits locally for a bundle to fill or for a full preflight; a targeted-test pass on the exact commit is enough to push. [pre-push hook]
-- Open a new PR only when no open PR covers the area, or the change has its own accepted design on a money or persisted-data path. [manual]
+- A new PR opens only through `collect-to-pr.py --new`, which decides from open PRs and git ancestry: a branch with no open PR under it opens against the default branch; a branch built on a root PR opens as that PR's single follow-up, or folds into the follow-up it already has; a branch built on a stacked PR folds into it. Any other stack needs an Owner ruling (`--owner-ruling`). [collect-to-pr.py, block-gh-body-path]
 - Publish with `collect-to-pr.py --repo <key> --branch <b> (--into-pr <n> | --new --title <t> --body-file <f|->) [--draft] [--retire <run>] [--queue <id>]`. [collect-to-pr.py]
   - It refuses a dirty tree, a fold that is not a fast-forward, a branch with nothing beyond the base, and PR text without the configured language.
   - It runs targeted tests unless a pass marker exists for the head, retries network steps with bounded waits, and can be rerun after a failure.
 - A PR is one self-contained, working, revertible increment; commit, file or agent counts do not set its boundary. [manual]
 - A draft whose content is complete and green is marked ready at once, also when stacked; the merge queue takes stacked members with their parent. [manual]
 - Unfinished means draft, not `hold`; `hold` is for a safety stop or an Owner hold. [manual]
-- Review findings and red-check fixes go to the existing PR, never a new one. [manual]
+- A review finding that needs fixing is fixed in the PR under review; a follow-up PR fixes its own findings in place and opens no further PR. Every other finding is recorded as deferred and resolved later in a few batched PRs; PRs open with restraint (rul-directive-2026-12-06-review-fixes-in-pr). [manual]
 - PR and issue text follows the owner's language rule; text goes inline or through stdin, never `body=@file`. [block-gh-body-path]
 - Never force-push, rewrite published history or bypass a required check without explicit authorization. [manual]
 
