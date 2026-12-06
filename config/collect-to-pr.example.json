@@ -1,4 +1,4 @@
 {
- "*": {"pr_text_chinese": false, "tests_dir": "tests", "default_base": "main", "marker_dirs": ["targeted-ok", "preflight-ok"]},
+ "*": {"pr_text_chinese": false, "tests_dir": "tests", "default_base": "main", "marker_dirs": ["targeted-ok", "preflight-ok"], "followup_mode": "single_stack"},
  "myrepo": {"queue_record": "task-my-queue"}
 }
