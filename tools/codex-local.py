@@ -20,6 +20,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import PurePosixPath
 from typing import Any, Dict, Iterator, List, NoReturn, Optional, Tuple
@@ -2993,8 +2994,8 @@ RUN_MARKERS = ("RETIRED", "STOPPED")
 def write_retired(tdir: str, reason: str) -> None:
     """Mark a run as handled: write RETIRED through a temp file and a rename."""
     at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    tmp = os.path.join(tdir, "RETIRED.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
+    fd, tmp = tempfile.mkstemp(prefix="RETIRED.", suffix=".tmp", dir=tdir)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write("%s | by %s | %s\n" % (reason, os.environ.get("CLAUDE_CODE_SESSION_ID", "") or "cli", at))
     os.replace(tmp, os.path.join(tdir, "RETIRED"))
 

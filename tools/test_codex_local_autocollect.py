@@ -161,3 +161,13 @@ def test_a_node_run_whose_diff_was_never_fetched_is_not_retired(world, monkeypat
     (d / "run-meta.json").write_text(json.dumps(dict(meta, host="mac-x", remote_dir="/r/run-n")))
     world.collect()
     assert retired == []
+
+
+def test_write_retired_does_not_follow_a_planted_tmp_link(world, tmp_path):
+    d = world.home / "run-link"
+    d.mkdir()
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep\n")
+    (d / "RETIRED.tmp").symlink_to(victim)
+    world.cl.write_retired(str(d), "test")
+    assert victim.read_text() == "keep\n" and "test" in (d / "RETIRED").read_text()
