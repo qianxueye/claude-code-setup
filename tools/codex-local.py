@@ -2388,7 +2388,7 @@ def web_browser_lines(src: str) -> List[str]:
     w = shlex.quote(src + "/webui")
     return [
         'export npm_config_cache="$NC/cache/npm" PLAYWRIGHT_BROWSERS_PATH="$NC/pw-browsers"',
-        '(cd %s && npm ci --no-audit --no-fund) >>"$D/sync.log" 2>&1 || envfail "npm ci rc=$?"' % w,
+        '(cd %s && npm ci --ignore-scripts --no-audit --no-fund) >>"$D/sync.log" 2>&1 || envfail "npm ci rc=$?"' % w,
         '(cd %s && p=$(node -e \'try{process.stdout.write(require("@playwright/test").chromium.executablePath())}catch(e){}\') '
         '&& { [ -n "$p" ] && [ -e "$p" ] || npx playwright install chromium; }) >>"$D/sync.log" 2>&1 || envfail "playwright install chromium"' % w,
         'PWEP="$D/tmp/pw-endpoint"; rm -f "$PWEP"',

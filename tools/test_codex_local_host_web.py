@@ -47,3 +47,8 @@ def test_host_run_refuses_android_but_lets_web_through(env, monkeypatch):
     with pytest.raises(SystemExit):
         cl.cmd_run_host(ns(android=True), {"repo": "/r"}, *call[1:])
     assert len(refused) == 1 and "--android" in refused[0]
+
+
+def test_a_web_run_installs_npm_dependencies_without_lifecycle_scripts(env):
+    script = env.cl.run_script(env.cl.host_cfg("n1"), ns(web=True), "/home/u", "/home/u/runs/t1", "app")
+    assert "npm ci --ignore-scripts" in script
