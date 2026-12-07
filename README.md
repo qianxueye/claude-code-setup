@@ -207,7 +207,7 @@ cp config/statusline.py ~/.claude/
    - 带迁移的成员先合，按迁移链排序：先把链上前一个成员合进来，再运行 `migrations.rechain` 重新编号。
    - 所有成员按顺序合进基础提交上的集成引用 `refs/waves/<id>/integration`。只在 `generated_files` 上冲突时取本方并运行 `regenerate`；其他冲突的成员不进集成。全部合完后再运行一次 `regenerate`。
 4. 验证 `wave.py verify <id>`（`close` 不带 `--no-verify` 时接着运行）：在集成提交的临时工作树里运行 `verify.command`。失败按成员归因；修好成员分支后重新 `close`，再用 `verify --delta` 只重跑上次失败的部分。通过时记录各成员的 head，并在 git 公共目录的 `pass_marker_dir` 下为每个 head 写一个标记。
-5. 发布：按集成顺序把成员发布成 PR，迁移链上的成员叠在链上前一个成员上。`wave.py passed-heads` 列出验证通过覆盖的 PR head，供合并队列整批合并。
+5. 发布 `collect-to-pr.py --repo <repo_key> --wave <id> [--spec <json>]`：先检查全部成员，有一个不能发布就拒绝，什么都不推送；全部可以发布时按集成顺序逐个发布，迁移链上的成员叠在链上前一个成员上。已有 PR 的成员推到原 PR；没有 PR 的成员用 `--spec`（`{分支: {title, body, draft}}`，`-` 表示从标准输入读）里的标题和正文新开 PR。每发布一个成员就把 PR 号写回 wave 文件；中途失败可以重跑，已发布的成员不会重复推送。`wave.py passed-heads` 列出验证通过覆盖的 PR head，供合并队列整批合并。
 
 ### 欠账规则
 
@@ -234,10 +234,6 @@ cp config/statusline.py ~/.claude/
 ### 验证命令约定
 
 `verify.command` 在集成提交的分离工作树里运行，标准输出和标准错误追加到 `<wave_dir>/<id>.verify.log`。环境变量：`WAVE_ID`、`WAVE_BASE`、`WAVE_HEAD`、`WAVE_MEMBERS`（JSON，成员编号到 head）、`WAVE_LOG`、`WAVE_RESULT`；`--delta` 时另有 `WAVE_DELTA`，指向 JSON 文件 `{"test_ids", "tests", "steps"}`。命令把结果以 JSON 写入 `WAVE_RESULT`：`status`（`pass` 或 `fail`）、`drop`（失败归因的成员编号）、`tests`、`test_ids`、`steps`、`reason`、`degraded`、`seconds`、`runner`。没写结果、超时、`degraded` 为真，或失败却没指出任何测试和步骤时，记为 `undecided`，既不算通过也不算失败。
-
-### 还没有的
-
-一次发布全部成员的 `collect-to-pr.py --wave` 依赖还在 PR 里的 `collect-to-pr.py`，等它合入后再加。在此之前，新开的成员 PR 不会写回 wave 文件，`passed-heads` 只覆盖已登记 PR 号的成员（开 wave 时已有 PR，或用 `wave.py add --pr` 登记）。
 
 测试：`python3 -m pytest tools/test_wave.py`（只用临时 git 仓库，不需要注册表文件）。
 
