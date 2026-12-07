@@ -121,7 +121,7 @@ Every brief states:
 ## 8. Cleanup
 
 - Every branch ends: merged, folded into another branch, or closed with a recorded reason. [stale-work-watch.py: report]
-- Delete a branch or worktree only when every commit is reachable from the default branch or its head equals a merged or closed PR head, nothing is uncommitted and no Owner retention applies; re-check the head at deletion. [manual]
+- Delete a branch or worktree only when every commit is reachable from the default branch or its head equals a merged or closed PR head that is still fetchable (`git ls-remote origin refs/pull/<n>/head` returns that head), nothing is uncommitted and no Owner retention applies; re-check the head at deletion. [manual]
 - Remove a worktree with `git worktree remove`, then `git worktree prune`; never delete its directory. [manual]
 - Record every deletion of a branch, worktree or file set in the PR description or a record. [manual]
 - Before reporting, run `stray-procs.sh <own worktree>` and name what it lists; only the coordinator kills, with scoped evidence. [stray-procs.sh: refuses unsafe kill scopes]
