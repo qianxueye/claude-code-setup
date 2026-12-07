@@ -620,7 +620,9 @@ def wave_join(a: argparse.Namespace, tdir: str, meta: Dict[str, Any]) -> None:
         wave_module().add_member(a.wave, a.branch, a.task, meta.get("owner") or meta.get("claude_session") or "",
                                  [a.item] if getattr(a, "item", None) else [], None, "", getattr(a, "wave_base", ""))
         meta["wave"] = a.wave
-        save_meta(tdir, meta)
+        fresh = load_meta(tdir) or meta
+        fresh["wave"] = a.wave
+        save_meta(tdir, fresh)
         print("wave %s: %s recorded as a member" % (a.wave, a.branch))
     except Exception as e:  # noqa: BLE001 - the run already started; say how to record it
         print("warn: wave %s membership not recorded (%s); next: wave.py add %s --branch %s --task %s"
@@ -861,9 +863,9 @@ def cmd_run(a: argparse.Namespace) -> None:
         except OSError as e:
             die("cannot start %s (%s); next: check that the launcher exists and is executable" % (cmd[0], e))
         report_run("start", meta, state="running", pid=proc.pid)
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, lambda s, _f: proc.send_signal(s))
         wave_join(a, tdir, meta)
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(sig, lambda s, _f: proc.send_signal(s))
     saw_exit = False
     with open(log, "a", encoding="utf-8") as lf:
         assert proc.stdout is not None

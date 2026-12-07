@@ -418,3 +418,70 @@ def test_codex_local_run_wave_needs_an_open_wave_of_its_repo_and_its_base(env, c
     m = env.wave.member(env.wave.load("w1"), "fix/new")
     assert (m["task"], m["owner"], m["items"]) == ("t1", "s1", ["9"])
     assert json.loads((tdir / "run-meta.json").read_text())["wave"] == "w1"
+
+
+def test_dry_run_refuses_explicitly_when_git_lacks_merge_tree_write_tree(env, monkeypatch):
+    monkeypatch.setattr(env.wave, "git_version", lambda: (2, 34))
+    with pytest.raises(env.wave.Refuse, match="git >= 2.38") as e:
+        env.wave.simulate(env.base, [], {})
+    assert e.value.code == 2
+
+
+def test_verify_result_lives_in_a_private_directory_removed_afterwards(env):
+    script = env.tmp / "probe.py"
+    script.write_text('import json, os, stat\nr = os.environ["WAVE_RESULT"]\nd = os.path.dirname(r)\n'
+                      'json.dump({"dir": d, "mode": stat.S_IMODE(os.stat(d).st_mode)}, open(%r, "w"))\n'
+                      'json.dump({"status": "pass"}, open(r, "w"))\n' % str(env.tmp / "probe.json"))
+    configure(env, verify={"command": [sys.executable, str(script)], "timeout_s": 60})
+    closed_wave(env)
+    assert env.wave.verify("w1") == 0
+    probe = json.loads((env.tmp / "probe.json").read_text())
+    assert probe["mode"] == 0o700 and os.path.basename(probe["dir"]).startswith("wave-") and not os.path.exists(probe["dir"])
+
+
+def test_rechain_refuses_without_restoring_when_the_member_worktree_changes_midway(env, monkeypatch):
+    r = env.repo
+    sh("git", "checkout", "-q", "-b", "parent", env.base, cwd=r)
+    parent = commit(r, {"p.txt": "p\n"}, "parent")
+    sh("git", "checkout", "-q", "-b", "fix/m", env.base, cwd=r)
+    head = commit(r, {"base.txt": "member\n"}, "member")
+    configure(env, migrations={"dir": "migrations/versions", "rechain": [sys.executable, "-c", "import sys; sys.exit(1)"]})
+    real = env.wave.member_git
+
+    def racing(*args, cwd):
+        p = real(*args, cwd=cwd)
+        if args[0] == "merge":
+            with open(os.path.join(cwd, "base.txt"), "w") as f:
+                f.write("operator edit\n")
+        return p
+
+    monkeypatch.setattr(env.wave, "member_git", racing)
+    w = make_wave(env, members=("fix/m",))
+    with pytest.raises(env.wave.Refuse, match="changed during the rechain"):
+        env.wave.rechain_member(w, w["members"][0], {"head": head}, parent, "parent", [])
+    assert open(os.path.join(r, "base.txt")).read() == "operator edit\n"
+
+
+def test_wave_join_keeps_meta_saved_while_the_member_was_being_added(env, monkeypatch):
+    make_wave(env)
+    cl = codex_local(env)
+    tdir = env.tmp / "task2"
+    tdir.mkdir()
+    (tdir / "run-meta.json").write_text(json.dumps({"task": "t1"}))
+
+    def slow_add(*args, **kw):
+        (tdir / "run-meta.json").write_text(json.dumps({"task": "t1", "patch_applied": "abc"}))
+        return real(*args, **kw)
+
+    mod = cl.wave_module()
+    real = mod.add_member
+    monkeypatch.setattr(mod, "add_member", slow_add)
+    monkeypatch.setattr(cl, "wave_module", lambda: mod)
+    cl.wave_join(argparse.Namespace(wave="w1", branch="fix/new", task="t1", item=None, wave_base=env.base), str(tdir), {"task": "t1"})
+    assert json.loads((tdir / "run-meta.json").read_text()) == {"task": "t1", "patch_applied": "abc", "wave": "w1"}
+
+
+def test_signal_handlers_are_installed_before_the_wave_join_blocks(env):
+    import inspect
+    src = inspect.getsource(codex_local(env).cmd_run)
+    assert src.index("signal.signal(sig") < src.index("wave_join(a, tdir, meta)")

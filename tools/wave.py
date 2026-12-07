@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -589,8 +590,15 @@ def worktree_of(branch):
     return ""
 
 
+def git_version():
+    m = re.search(r"(\d+)\.(\d+)", git("--version", cwd=REPO or ".").stdout)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
 def simulate(base, order, facts, parents=None):
     """Dry run of the integration with merge-tree and commit-tree: no worktree, branch or ref changes."""
+    if git_version() < (2, 38):
+        raise Refuse("the dry run needs git >= 2.38 for merge-tree --write-tree; found %d.%d" % git_version(), 2)
     tip, rows, prev, blocked, gen = base, [], base, set(), generated_files()
     env = dict(os.environ, GIT_AUTHOR_NAME="wave", GIT_AUTHOR_EMAIL="wave@localhost", GIT_COMMITTER_NAME="wave",
                GIT_COMMITTER_EMAIL="wave@localhost")
@@ -653,6 +661,8 @@ def rechain_member(w, m, f, parent_head, parent_name, log):
                 if not (resolve_generated(wt) and member_git("commit", "-q", "--no-edit", cwd=wt).returncode == 0):
                     git("merge", "--abort", check=False, cwd=wt)
                     raise Refuse("merging %s into %s conflicts: %s" % (parent_name, m["branch"], " ".join(files) or p.stderr.strip()[:200]))
+        if not temp and out("status", "--porcelain", cwd=wt):
+            raise Refuse("worktree %s of %s changed during the rechain; left untouched" % (wt, m["branch"]))
         cmd = [x.replace("{wt}", wt).replace("{base}", parent_head) for x in MIGRATIONS.get("rechain") or []]
         if cmd:
             r = subprocess.run(cmd, cwd=wt, capture_output=True, text=True)
@@ -836,9 +846,8 @@ def verify(wid, delta=False):
     included = [m for m in w["members"] if m.get("head")]
     members = {str(n): m["head"] for n, m in enumerate(included, 1)}
     log = os.path.join(WAVE_DIR, "%s.verify.log" % wid)
-    fd, result = tempfile.mkstemp(prefix="wave-%s-result." % wid)
-    os.close(fd)
-    os.unlink(result)
+    result_dir = tempfile.mkdtemp(prefix="wave-")
+    result = os.path.join(result_dir, "result.json")
     env = dict(os.environ, **{k: str(v) for k, v in (vc.get("env") or {}).items()})
     env.update(WAVE_ID=wid, WAVE_BASE=w["base"], WAVE_HEAD=integ, WAVE_MEMBERS=json.dumps(members), WAVE_LOG=log, WAVE_RESULT=result)
     env.pop("WAVE_DELTA", None)
@@ -873,9 +882,9 @@ def verify(wid, delta=False):
         finally:
             git("worktree", "remove", "--force", wt, check=False)
     finally:
-        for path in (result, delta_file):
-            if path and os.path.exists(path):
-                os.unlink(path)
+        shutil.rmtree(result_dir, ignore_errors=True)
+        if delta_file and os.path.exists(delta_file):
+            os.unlink(delta_file)
     by_n = {str(n): m["branch"] for n, m in enumerate(included, 1)}
     rec = {"at": iso(started), "mode": "delta" if delta else "full", "scope": scope, "integration": integ,
            "heads": {m["branch"]: m["head"] for m in included}, "seconds": res.get("seconds") or int(time.time() - started),
