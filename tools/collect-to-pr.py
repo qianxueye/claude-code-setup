@@ -409,7 +409,7 @@ def publish_members(args, wv, plan, spec, cfg, home):
     for m in plan:
         s = spec.get(m["branch"]) or {}
         sub = argparse.Namespace(repo=args.repo, branch=m["branch"], into_pr=m["pr"], new=not m["pr"], draft=bool(s.get("draft")),
-                                 title=s.get("title"), body_file=None, body_text=s.get("body"), base=None if m["pr"] else m["base"],
+                                 title=s.get("title"), body_file=None, body_text=s.get("body"), base=None if m["pr"] or m["base"] == wv.MAIN else m["base"],
                                  queue=m["items"][0] if not m["pr"] and len(m["items"]) == 1 and cfg["queue_record"] else None,
                                  retire=[m["task"]] if m["task"] else [], tests=["auto"], dry_run=args.dry_run, owner_ruling=None,
                                  skip_stack_rule=m["base"] != wv.MAIN)

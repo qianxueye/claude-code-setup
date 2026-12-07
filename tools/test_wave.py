@@ -546,3 +546,34 @@ def test_collect_to_pr_wave_refuses_a_gh_repo_that_is_not_the_members_repository
     monkeypatch.setattr(ctp, "publish", lambda sub: seen.append(sub) or 0)
     assert ctp.main() == 3
     assert "GH_REPO is other/repo, but the members push to owner/repo" in capsys.readouterr().err and not seen
+
+
+def test_collect_to_pr_wave_member_on_an_open_pr_outside_the_wave_opens_as_its_follow_up(env, monkeypatch, capsys):
+    sh("git", "checkout", "-q", "-b", "fix/root", env.base, cwd=env.repo)
+    root = commit(env.repo, {"root.txt": "root\n"}, "open PR outside the wave")
+    sh("git", "checkout", "-q", "-b", "fix/x", cwd=env.repo)
+    x = commit(env.repo, {"x.txt": "x\n"}, "member")
+    w = make_wave(env, opened_ago_min=30, closed_ago_min=1, state="closed", members=("fix/x",))
+    w["members"][0]["head"] = x
+    w["integration"] = {"ref": "refs/waves/w1/integration", "head": x, "order": ["fix/x"]}
+    env.wave.save(w)
+    give(env, {"status": "pass"})
+    assert env.wave.verify("w1") == 0
+    bare = env.tmp / "remote" / "Owner" / "Repo.git"
+    sh("git", "init", "-q", "--bare", str(bare), cwd=str(env.tmp))
+    sh("git", "remote", "add", "origin", str(bare), cwd=env.repo)
+    sh("git", "push", "-q", "origin", "main", "fix/root", cwd=env.repo)
+    sh("git", "checkout", "-q", "--detach", cwd=env.repo)
+    sh("git", "worktree", "add", "-q", str(env.tmp / "fix-x"), "fix/x", cwd=env.repo)
+    prs = [{"number": 50, "headRefName": "fix/root", "headRefOid": root, "baseRefName": "main"}]
+    stub = env.tmp / "gh"
+    stub.write_text("#!/bin/sh\ncase \"$*\" in *--head*) echo '[]' ;; *) echo '%s' ;; esac\n" % json.dumps(prs))
+    stub.chmod(0o755)
+    (env.tmp / "spec.json").write_text(json.dumps({"fix/x": {"title": "t", "body": "b"}}))
+    monkeypatch.setenv("COLLECT_GH", str(stub))
+    monkeypatch.setenv("COLLECT_CONFIG", str(env.tmp / "none.json"))
+    monkeypatch.delenv("GH_REPO", raising=False)
+    monkeypatch.setattr(sys, "argv", ["collect-to-pr.py", "--repo", "project-a", "--wave", "w1", "--spec", str(env.tmp / "spec.json"), "--dry-run"])
+    ctp = load("ctp_wave_follow_up", os.path.join(TOOLS, "collect-to-pr.py"))
+    assert ctp.main() == 0, capsys.readouterr().err
+    assert "single follow-up of #50, opens against fix/root" in capsys.readouterr().out
