@@ -119,8 +119,12 @@ class OpeningRuleTests(Env):
     def set_cfg(self, mode):
         json.dump({"*": {"pr_text_chinese": True, "followup_mode": mode}}, open(self.cfg, "w"))
 
-    def set_ruling(self, decided_by="owner", text="PR #50 may stack"):
-        json.dump({"data": {"decided_by": decided_by, "application": text}}, open(self.ruling_file, "w"))
+    def slug(self):
+        return os.path.basename(os.path.dirname(self.origin)) + "/origin"
+
+    def set_ruling(self, decided_by="owner", text=None, kind="ruling", decision="批准1"):
+        text = text or "PR %s#50 may stack" % self.slug()
+        json.dump({"kind": kind, "decision": decision, "data": {"decided_by": decided_by, "application": text}}, open(self.ruling_file, "w"))
 
     def test_root_branch_opens_against_default(self):
         self.feature()
@@ -184,7 +188,7 @@ class OpeningRuleTests(Env):
         b = self.push_pr(51, "follow-1", base="root-a", parent="root-a")
         self.set_open(a, b)
         self.child("follow-1")
-        self.set_ruling(text="stack on #51 is fine")
+        self.set_ruling(text="stack on %s#51 is fine" % self.slug())
         r = self.new("--owner-ruling", "rul-x")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("--base follow-1", self.calls())
@@ -196,7 +200,7 @@ class OpeningRuleTests(Env):
         b = self.push_pr(51, "follow-1", base="root-a", parent="root-a")
         self.set_open(a, b)
         self.child("follow-1")
-        self.set_ruling(text="#51")
+        self.set_ruling(text="%s#51" % self.slug())
         r = self.new("--owner-ruling", "rul-x", "--queue", "5")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(open(self.log + ".body").read().strip().splitlines()[-3:], ["Queue: 5", "", "Opened under rul-x"])
@@ -212,9 +216,41 @@ class OpeningRuleTests(Env):
         self.set_ruling(text="mentions #5 and #500 only")
         r = self.new("--owner-ruling", "rul-x")
         self.assertEqual(r.returncode, 3)
-        self.assertIn("does not mention #50", r.stderr)
+        self.assertIn("does not mention", r.stderr)
         os.remove(self.ruling_file)
         self.assertEqual(self.new("--owner-ruling", "rul-x").returncode, 3)
+
+    def test_owner_rejection_does_not_authorize_stack(self):
+        self.set_open(self.push_pr(50, "root-a"))
+        self.set_cfg("after_merge")
+        self.child("root-a")
+        self.set_ruling(decision="退回")
+        r = self.new("--owner-ruling", "rul-x")
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("not an affirmative ruling", r.stderr)
+        self.set_ruling(kind="deferred")
+        self.assertEqual(self.new("--owner-ruling", "rul-x").returncode, 3)
+        self.assertEqual(self.remote_has("feat"), "")
+
+    def test_ruling_for_another_repository_does_not_authorize_stack(self):
+        self.set_open(self.push_pr(50, "root-a"))
+        self.set_cfg("after_merge")
+        self.child("root-a")
+        self.set_ruling(text="elsewhere/other#50 and bare #50")
+        r = self.new("--owner-ruling", "rul-x")
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("does not mention", r.stderr)
+
+    def test_fold_suggestion_is_shell_quoted(self):
+        a = self.push_pr(50, "root-a")
+        b = self.push_pr(51, "follow-1", base="root-a", parent="root-a")
+        self.set_open(a, b)
+        git(self.clone, "checkout", "-q", "-b", "feat;touch$x", "follow-1")
+        self.write("src/feat.py", "F = 1\n")
+        self.commit("feat")
+        r = self.run_tool("--branch", "feat;touch$x", "--new", "--title", "标题", "--body-file", "-", "--tests", "tests/test_a.py", stdin="正文")
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("--branch 'feat;touch$x' --into-pr 51", r.stderr)
 
     def test_ancestor_already_on_main_is_ignored(self):
         git(self.clone, "checkout", "-q", "-b", "merged")

@@ -6,6 +6,7 @@ Chinese rule; only repositories outside the user's accounts (your-account, your-
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 
@@ -17,23 +18,41 @@ API_BODY = re.compile(r"""(?:-f|-F|--raw-field|--field)(?:\s+|=)['"]?(?:body|tit
 GRAPHQL_BODY = re.compile(r"""mutation[\s\S]*\bbody\s*:""")
 FOREIGN_REPO = re.compile(r"""(?:--repo(?:\s+|=)|-R\s+|repos/)['"]?(?!(?i:your-account|your-org)/)[\w.-]+/""")
 CHINESE = re.compile(r"[㐀-鿿]")
-PR_CREATE = re.compile(r"""(?:^|[\s;&|(])gh\s+pr\s+(?:(?:-R|--repo)(?:\s+|=)?\S+\s+)?(?:create|new)\b""")
-REPO_FLAG = re.compile(r"""(?:--repo(?:\s+|=)|-R\s*)['"]?([\w.-]+/[\w.-]+)""")
-API_PULLS = re.compile(r"""(?:^|[\s'"])/?repos/([^\s'"/]+/[^\s'"/]+)/pulls(?=[\s'"?]|$)""")
-API_METHOD = re.compile(r"""(?:-X|--method)(?:\s+|=)['"]?(\w+)""", re.I)
-API_WRITE = re.compile(r"""(?:^|\s)(?:-f|-F|--field|--raw-field|--input)""")
+SEPARATORS = ";&|()`\n"
+ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
+API_PULLS_PATH = re.compile(r"^/?repos/([^/\s]+/[^/\s]+)/pulls(?:\?.*)?$")
+API_METHOD_FLAG = re.compile(r"^(?:-X|--method)(?:=?(\w+))?$", re.I)
+API_WRITE_FLAG = re.compile(r"^(?:-f|-F|--field|--raw-field|--input)(?:=|$)|^-[fF]\S")
 CD_TARGET = re.compile(r"""(?:^|[\s;&|(])cd\s+("[^"]+"|'[^']+'|\S+)""")
+PASS_THROUGH = {"env", "command", "exec", "time", "nohup", "sudo", "export"}
+NOT_EXECUTING = {"echo", "printf", "git", "cat"}
 CONFIG = os.environ.get("PR_OPENING_CONFIG") or os.path.expanduser("~/.claude/hooks/block-gh-body-path.json")
 
 
+class ConfigError(Exception):
+    pass
+
+
 def pr_open_config():
-    """Return (gated repo slugs, ruling id) from the config file; no file gates nothing."""
+    """Return (gated repo slugs, ruling id); a missing file gates nothing, a broken one raises ConfigError."""
     try:
         with open(CONFIG, encoding="utf-8") as f:
             data = json.load(f)
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return [], ""
-    return [r.lower() for r in data.get("pr_open_repos", [])], data.get("pr_open_ruling", "")
+    except (OSError, ValueError) as e:
+        raise ConfigError("%s: %s" % (CONFIG, e))
+    repos = data.get("pr_open_repos", []) if isinstance(data, dict) else None
+    ruling = data.get("pr_open_ruling", "") if isinstance(data, dict) else None
+    if not (isinstance(repos, list) and all(isinstance(r, str) for r in repos) and isinstance(ruling, str)):
+        raise ConfigError("%s: expected an object with a list pr_open_repos and a string pr_open_ruling" % CONFIG)
+    return [slug_of(r) for r in repos], ruling
+
+
+def slug_of(text: str) -> str:
+    """Return the lower-case owner/name tail of a repository URL or slug, or an empty string."""
+    parts = [x for x in re.split(r"[/:]", re.sub(r"\.git/?$", "", text.strip().rstrip("/"))) if x]
+    return "/".join(parts[-2:]).lower() if len(parts) >= 2 else ""
 
 
 def needs_chinese(cmd: str) -> bool:
@@ -44,39 +63,124 @@ def needs_chinese(cmd: str) -> bool:
     return bool(GH_API.search(cmd) and (API_BODY.search(cmd) or GRAPHQL_BODY.search(cmd)))
 
 
+def segments(cmd: str):
+    """Yield the token list of each simple command in cmd, split on ; && || | newlines and subshell marks."""
+    try:
+        lex = shlex.shlex(cmd, posix=True, punctuation_chars=SEPARATORS)
+        lex.whitespace, lex.whitespace_split, lex.commenters = " \t\r", True, ""
+        tokens = list(lex)
+    except ValueError:
+        for part in re.split(r"[;&|()`\n]+", cmd):
+            try:
+                yield shlex.split(part)
+            except ValueError:
+                yield part.split()
+        return
+    seg = []
+    for t in tokens:
+        if t and all(c in SEPARATORS for c in t):
+            if seg:
+                yield seg
+            seg = []
+        else:
+            seg.append(t)
+    if seg:
+        yield seg
+
+
+def pr_creations(cmd: str, env=None, depth=0):
+    """Return (named repo slug or '', GH_REPO slug or '', api endpoint has placeholder) for each PR creation in cmd."""
+    env = dict(env or {})
+    found = []
+    for seg in segments(cmd):
+        local = dict(env)
+        i = 0
+        while i < len(seg) and (ASSIGNMENT.match(seg[i]) or seg[i] in PASS_THROUGH):
+            if ASSIGNMENT.match(seg[i]):
+                k, _, v = seg[i].partition("=")
+                local[k] = v
+            i += 1
+        rest = seg[i:]
+        if not rest:
+            env.update(local)
+            continue
+        if os.path.basename(rest[0]) != "gh":
+            if os.path.basename(rest[0]) not in NOT_EXECUTING and depth < 3:
+                for t in rest[1:]:
+                    if "gh" in t and re.search(r"\s", t):
+                        found += pr_creations(t, local, depth + 1)
+            continue
+        args, gh_repo = rest[1:], slug_of(local.get("GH_REPO", ""))
+        named = ""
+        for j, t in enumerate(args):
+            m = re.match(r"^(?:--repo=|-R=?)(\S+)$", t) if t not in ("-R", "--repo") else None
+            value = m.group(1) if m else (args[j + 1] if t in ("-R", "--repo") and j + 1 < len(args) else "")
+            if value and slug_of(value):
+                named = slug_of(value)
+        if args[:1] == ["pr"]:
+            sub = []
+            skip = False
+            for t in args[1:]:
+                if skip:
+                    skip = False
+                elif t in ("-R", "--repo"):
+                    skip = True
+                elif not t.startswith("-"):
+                    sub.append(t)
+                    break
+            if sub and sub[0] in ("create", "new"):
+                found.append((named, gh_repo, False))
+        elif args[:1] == ["api"]:
+            endpoint = next((m for m in (API_PULLS_PATH.match(t) for t in args[1:]) if m), None)
+            if not endpoint:
+                continue
+            methods = []
+            for j, t in enumerate(args[1:], 1):
+                m = API_METHOD_FLAG.match(t)
+                value = m.group(1) or (args[j + 1] if j + 1 < len(args) else "") if m else ""
+                if value:
+                    methods.append(value.upper())
+            writes = any(API_WRITE_FLAG.match(t) for t in args[1:])
+            if (methods[-1] == "POST") if methods else writes:
+                path_repo = endpoint.group(1)
+                found.append(("" if "{" in path_repo else slug_of(path_repo), gh_repo, "{" in path_repo))
+    return found
+
+
 def creates_pr(cmd: str) -> bool:
     """True for `gh pr create` and for a `gh api` call that writes to a repository's /pulls endpoint."""
-    if PR_CREATE.search(cmd):
-        return True
-    if not (GH_API.search(cmd) and API_PULLS.search(cmd)):
-        return False
-    method = API_METHOD.search(cmd)
-    return method.group(1).upper() == "POST" if method else bool(API_WRITE.search(cmd))
+    return bool(pr_creations(cmd))
+
+
+def clone_slugs(dirs):
+    for d in dirs:
+        url = subprocess.run(["git", "-C", d, "remote", "get-url", "origin"], capture_output=True, text=True).stdout
+        if slug_of(url):
+            yield slug_of(url)
 
 
 def in_gated_clone(dirs, slugs) -> bool:
-    for d in dirs:
-        url = subprocess.run(["git", "-C", d, "remote", "get-url", "origin"], capture_output=True, text=True).stdout.lower()
-        if any(s in url for s in slugs):
-            return True
-    return False
+    return any(s in slugs for s in clone_slugs(dirs))
 
 
 def pr_create_verdict(cmd: str, cwd: str = ""):
     """Return a refusal text for a direct PR creation aimed at a gated repository, else None."""
-    slugs, ruling = pr_open_config()
-    if not creates_pr(cmd) or not slugs:
+    creations = pr_creations(cmd)
+    if not creations:
+        return None
+    try:
+        slugs, ruling = pr_open_config()
+    except ConfigError as e:
+        return "PR-opening gate config is unusable, so PR creation is refused until it is fixed: %s" % e
+    if not slugs:
         return None
     where = cwd or os.getcwd()
     dirs = [where] + [os.path.join(where, os.path.expanduser(d.strip("\"'"))) for d in CD_TARGET.findall(cmd)]
-    if PR_CREATE.search(cmd):
-        gated = any(n.lower() in slugs for n in REPO_FLAG.findall(cmd)) or in_gated_clone(dirs, slugs)
-    else:
-        named = [m.lower() for m in API_PULLS.findall(cmd)]
-        gated = any(n in slugs for n in named) or (any("{" in n for n in named) and in_gated_clone(dirs, slugs))
-    if not gated:
-        return None
-    return "Open PRs only with collect-to-pr.py --new (%s)" % ruling
+    for named, gh_repo, _placeholder in creations:
+        target = named or gh_repo
+        if (target in slugs) if target else in_gated_clone(dirs, slugs):
+            return "Open PRs only with collect-to-pr.py --new (%s)" % ruling
+    return None
 
 
 def main() -> None:

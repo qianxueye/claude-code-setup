@@ -77,8 +77,17 @@ def is_ancestor(a, b):
     return rc == 0
 
 
+def origin_slug():
+    """Return the owner/name slug of the push remote origin, parsed from its URL."""
+    url = git("remote", "get-url", "--push", "origin")
+    parts = [x for x in re.split(r"[/:]", re.sub(r"\.git/?$", "", url.rstrip("/"))) if x]
+    if len(parts) < 2:
+        raise Stop("cannot read an owner/name slug from origin %s" % url)
+    return "/".join(parts[-2:])
+
+
 def check_ruling(rid, pr_num):
-    """Raise Stop unless record rid is an Owner decision that mentions #pr_num."""
+    """Raise Stop unless record rid is an affirmative Owner ruling that names this repository's PR as owner/name#N."""
     p = subprocess.run(tool("COLLECT_RECORDS") + ["get", rid], capture_output=True, text=True)
     try:
         rec = json.loads(p.stdout)
@@ -86,8 +95,15 @@ def check_ruling(rid, pr_num):
         raise Stop("owner ruling %s cannot be read" % rid)
     if p.returncode or (rec.get("data") or {}).get("decided_by") != "owner":
         raise Stop("owner ruling %s is not an Owner decision" % rid)
-    if not re.search(r"#%d(?!\d)" % pr_num, json.dumps(rec, ensure_ascii=False)):
-        raise Stop("owner ruling %s does not mention #%d" % (rid, pr_num))
+    if rec.get("kind") != "ruling" or not str(rec.get("decision") or "").startswith("批准"):
+        raise Stop("owner ruling %s is not an affirmative ruling record" % rid)
+    slug = origin_slug()
+    if not re.search(r"(?<![\w./-])%s#%d(?!\d)" % (re.escape(slug), pr_num), json.dumps(rec, ensure_ascii=False), re.I):
+        raise Stop("owner ruling %s does not mention %s#%d" % (rid, slug, pr_num))
+
+
+def fold_cmd(args, n):
+    return shlex.join(["collect-to-pr.py", "--repo", args.repo, "--branch", args.branch, "--into-pr", str(n)])
 
 
 def decide_new(args, cfg, gh, head):
@@ -113,7 +129,7 @@ def decide_new(args, cfg, gh, head):
             raise Stop("no open PR is under this branch, so it opens against %s; drop --base %s" % (default, args.base))
         return default, "root package, opens against %s" % default, None
     n, ref = near["number"], near["headRefName"]
-    fold = "fold it into #%d: collect-to-pr.py --repo %s --branch %s --into-pr %d" % (n, args.repo, args.branch, n)
+    fold = "fold it into #%d: %s" % (n, fold_cmd(args, n))
     if near["baseRefName"] != default:
         problem = "branch is built on stacked PR #%d; %s" % (n, fold)
     elif mode == "after_merge":
@@ -121,8 +137,8 @@ def decide_new(args, cfg, gh, head):
     else:
         other = next((p for p in prs if p["baseRefName"] == ref), None)
         if other:
-            problem = ("#%d already has the follow-up #%d; rebuild the branch on its head and fold with: collect-to-pr.py --repo %s --branch %s --into-pr %d"
-                       % (n, other["number"], args.repo, args.branch, other["number"]))
+            problem = ("#%d already has the follow-up #%d; rebuild the branch on its head and fold with: %s"
+                       % (n, other["number"], fold_cmd(args, other["number"])))
         else:
             if args.base and args.base != ref:
                 raise Stop("this branch opens as the follow-up of #%d against %s; drop --base %s" % (n, ref, args.base))

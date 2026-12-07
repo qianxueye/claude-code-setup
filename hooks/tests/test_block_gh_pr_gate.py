@@ -27,6 +27,9 @@ class PrCreateGateTests(unittest.TestCase):
         with open(cfg, "w") as f:
             json.dump({"pr_open_repos": ["Your-Org/gated-repo"], "pr_open_ruling": "rul-test"}, f)
         cls.env = {"PR_OPENING_CONFIG": cfg}
+        cls.lookalike = cls.tmp + "/lookalike"
+        subprocess.run(["git", "init", "-q", cls.lookalike], check=True)
+        subprocess.run(["git", "-C", cls.lookalike, "remote", "add", "origin", "git@github.com:your-org/gated-repo-fork.git"], check=True)
         cls.clone = cls.tmp + "/clone"
         subprocess.run(["git", "init", "-q", cls.clone], check=True)
         subprocess.run(["git", "-C", cls.clone, "remote", "add", "origin", "git@github.com:your-org/gated-repo.git"], check=True)
@@ -78,6 +81,41 @@ class PrCreateGateTests(unittest.TestCase):
     def test_no_config_gates_nothing(self):
         rc, _ = run_hook(GH_HOOK, "gh pr create -R your-org/gated-repo --title 修复 --body 中文", "/tmp", {"PR_OPENING_CONFIG": self.tmp + "/none.json"})
         self.assertEqual(rc, 0)
+
+    def test_gh_repo_env_names_the_target(self):
+        gated = "GH_REPO=your-org/gated-repo gh pr create --title 修复 --body 中文"
+        self.assertTrue(self.refused(gated))
+        self.assertTrue(self.refused("export GH_REPO=your-org/gated-repo; gh pr create --title 修复 --body 中文"))
+        self.assertFalse(self.refused("GH_REPO=someone/else gh pr create --title 修复 --body 中文", self.clone))
+        self.assertFalse(self.refused("GH_REPO=your-org/gated-repo gh pr create -R someone/else --title 修复 --body 中文"))
+
+    def test_named_ungated_repo_not_blocked_by_gated_clone(self):
+        self.assertFalse(self.refused("gh pr create -R someone/else --title 修复 --body 中文", self.clone))
+
+    def test_similarly_named_clone_is_not_gated(self):
+        self.assertFalse(self.refused("gh pr create --title 修复 --body 中文", self.lookalike))
+        self.assertFalse(self.refused("gh pr create -R your-org/gated-repo-fork --title 修复 --body 中文"))
+
+    def test_api_method_is_read_per_command(self):
+        cmd = "gh api -X GET repos/someone/else/pulls && gh api repos/your-org/gated-repo/pulls -f title=中文 -f head=a"
+        self.assertTrue(self.refused(cmd))
+        self.assertTrue(self.refused(cmd.replace("&&", "\n")))
+        self.assertTrue(self.refused("bash -c 'gh api repos/your-org/gated-repo/pulls -f title=中文'"))
+        self.assertFalse(self.refused("gh api -X POST repos/someone/else/pulls -f title=中文; gh api -X GET repos/your-org/gated-repo/pulls"))
+
+    def test_quoted_text_is_not_a_command(self):
+        self.assertFalse(self.refused("gh pr comment 3 -R your-org/gated-repo --body '中文 gh pr create -R your-org/gated-repo'"))
+
+    def test_broken_config_refuses_pr_creation(self):
+        for text in ("{not json", "[]", '{"pr_open_repos": "your-org/gated-repo"}', '{"pr_open_repos": [1]}', ""):
+            cfg = self.tmp + "/broken.json"
+            with open(cfg, "w") as f:
+                f.write(text)
+            rc, err = run_hook(GH_HOOK, "gh pr create -R your-org/gated-repo --title 修复 --body 中文", "/tmp", {"PR_OPENING_CONFIG": cfg})
+            self.assertEqual(rc, 2, text)
+            self.assertIn("config", err)
+            rc, _ = run_hook(GH_HOOK, "gh pr list -R your-org/gated-repo", "/tmp", {"PR_OPENING_CONFIG": cfg})
+            self.assertEqual(rc, 0, text)
 
 
 if __name__ == "__main__":
