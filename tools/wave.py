@@ -846,10 +846,8 @@ def verify(wid, delta=False):
     included = [m for m in w["members"] if m.get("head")]
     members = {str(n): m["head"] for n, m in enumerate(included, 1)}
     log = os.path.join(WAVE_DIR, "%s.verify.log" % wid)
-    result_dir = tempfile.mkdtemp(prefix="wave-")
-    result = os.path.join(result_dir, "result.json")
     env = dict(os.environ, **{k: str(v) for k, v in (vc.get("env") or {}).items()})
-    env.update(WAVE_ID=wid, WAVE_BASE=w["base"], WAVE_HEAD=integ, WAVE_MEMBERS=json.dumps(members), WAVE_LOG=log, WAVE_RESULT=result)
+    env.update(WAVE_ID=wid, WAVE_BASE=w["base"], WAVE_HEAD=integ, WAVE_MEMBERS=json.dumps(members), WAVE_LOG=log)
     env.pop("WAVE_DELTA", None)
     scope, delta_file = "full; base %s" % w["base"][:10], None
     if delta:
@@ -865,6 +863,8 @@ def verify(wid, delta=False):
             json.dump(rows, f)
         env["WAVE_DELTA"] = delta_file
         scope = "delta of the %s failure: %d row(s)" % (last["at"], sum(len(x) for x in rows.values()))
+    result_dir = tempfile.mkdtemp(prefix="wave-")
+    result = env["WAVE_RESULT"] = os.path.join(result_dir, "result.json")
     wt = os.path.join(WAVE_DIR, "wt", wid + "-verify")
     started = time.time()
     timeout = vc.get("timeout_s") or DEFAULTS["verify"]["timeout_s"]
