@@ -66,6 +66,7 @@
 - `wave.example.json`：`wave.py` 的配置示例。
 - `conflict-matrix.example.json`：`conflict-matrix.py` 默认排除文件的示例，复制到仓库根目录并改名为 `.conflict-matrix.json`。
 - `settings.example.json`：主题、状态栏、hooks 和插件启用项的示例，自己合并进 `~/.claude/settings.json`。
+- `codex/AGENTS.md`：Codex 任务运行的通用说明。装到每台运行 Codex 的主机上（见「安装」里的「Codex 主机」）；仓库自己的 `AGENTS.md` 在它之上补充本仓库的细则。
 
 ### 脚本 `scripts/`
 - `check-secrets.sh`：扫密钥、令牌、本机路径和内网地址，pre-commit 和 CI 都会跑。
@@ -84,6 +85,22 @@ cp config/statusline.py ~/.claude/
 ```
 
 然后把 `config/settings.example.json` 里要的部分合并进你的 `settings.json`。hook 命令默认 `/usr/bin/python3` 和 `~/.claude/...`。
+
+### Codex 主机
+
+每台运行 Codex 的主机（本机和 `codex-local.hosts.json` 里的每个节点）都要有 `~/.codex/AGENTS.md`，Codex 把它当作所有运行的全局说明；设了 `CODEX_HOME` 的主机放到 `$CODEX_HOME/AGENTS.md`。只装这一个文件，不要改各仓库自己的 `AGENTS.md`。
+
+```bash
+mkdir -p ~/.codex && cp config/codex/AGENTS.md ~/.codex/AGENTS.md
+```
+
+远端节点（`<节点>` 换成 `codex-local.hosts.json` 里的主机名）：
+
+```bash
+ssh <节点> 'mkdir -p ~/.codex' && scp config/codex/AGENTS.md <节点>:.codex/AGENTS.md
+```
+
+装好后用 `shasum -a 256` 核对各主机上的副本与仓库里的文件一致。`config/codex/AGENTS.md` 更新后，每台主机都要重新装一次。
 
 ### 注册 main-merge-guard 和 role-autoregister
 
