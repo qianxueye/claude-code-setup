@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -797,33 +798,16 @@ class StoreHardening(Base):
             self.records.cmd_backup(type("C", (), {"backup": staticmethod(no_bytes)})(), type("A", (), {"dest": str(out)})())
         self.assertIn("private", str(ctx.exception))
         self.assertEqual([p.name for p in out.parent.iterdir()], [])
-        with unittest.mock.patch("os.link", side_effect=OSError(errno.EPERM, "no links")), \
-                unittest.mock.patch("os.fstat", lambda fd: loose(fd, True)), self.assertRaises(SystemExit) as ctx:
+        seen = []
+
+        def no_link(*a, **k):
+            seen.append(1)
+            raise OSError(errno.EPERM, "no links")
+        with unittest.mock.patch("os.link", no_link), \
+                unittest.mock.patch("os.fstat", lambda fd: loose(fd) if seen else real(fd)), self.assertRaises(SystemExit) as ctx:
             self.records.cmd_backup(self.con, type("A", (), {"dest": str(out)})())
         self.assertIn("private", str(ctx.exception))
         self.assertEqual([p.name for p in out.parent.iterdir()], [])
-
-    def test_failed_backup_copy_removes_only_the_file_it_created(self):
-        out = pathlib.Path(self.tmp.name) / "bk4" / "copy.sqlite3"
-        other = b"another process"
-
-        def fail(src, dst, *a):
-            dst.write(b"partial")
-            dst.flush()
-            raise OSError(errno.ENOSPC, "disk full")
-        with unittest.mock.patch("os.link", side_effect=OSError(errno.EPERM, "no links")), \
-                unittest.mock.patch("shutil.copyfileobj", fail), self.assertRaises(OSError):
-            self.records.cmd_backup(self.con, type("A", (), {"dest": str(out)})())
-        self.assertFalse(out.exists())
-
-        def swap(src, dst, *a):
-            out.unlink()
-            out.write_bytes(other)
-            raise OSError(errno.EIO, "io")
-        with unittest.mock.patch("os.link", side_effect=OSError(errno.EPERM, "no links")), \
-                unittest.mock.patch("shutil.copyfileobj", swap), self.assertRaises(OSError):
-            self.records.cmd_backup(self.con, type("A", (), {"dest": str(out)})())
-        self.assertEqual(out.read_bytes(), other)
 
     def test_render_tightens_unchanged_legacy_files_and_check_flags_them(self):
         r = self.records
@@ -1024,6 +1008,223 @@ class FileSwitchHardening(Base):
         self.assertEqual(f.read_text(encoding="utf-8"), "edited")
         self.assertEqual([p.name for p in f.parent.iterdir() if p.name.startswith(".displaced-")], [])
 
+    def no_links(self):
+        return unittest.mock.patch("os.link", side_effect=OSError(errno.EPERM, "no links"))
+
+    def test_copy_publish_refuses_a_file_the_mount_leaves_readable_by_others(self):
+        d = pathlib.Path(self.tmp.name) / "cp1"
+        d.mkdir()
+        src, dst = d / "src", d / "dst"
+        src.write_text("x")
+        os.chmod(str(src), 0o400)
+        real = os.fstat
+
+        def loose(fd):
+            st = real(fd)
+            return os.stat_result((0o100644,) + tuple(st)[1:])
+        with self.no_links(), unittest.mock.patch("os.fstat", loose), self.assertRaises(SystemExit):
+            self.records.link_no_replace(src, dst)
+        self.assertEqual(sorted(p.name for p in d.iterdir()), ["src"])
+
+    def test_failed_copy_publish_never_unlinks_the_destination(self):
+        d = pathlib.Path(self.tmp.name) / "cp2"
+        d.mkdir()
+        src, dst = d / "src", d / "dst"
+        src.write_text("mine")
+        real = os.fdopen
+
+        class Failing:
+            def __init__(self, f):
+                self.f = f
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                self.f.close()
+
+            def fileno(self):
+                return self.f.fileno()
+
+            def write(self, data):
+                dst.write_text("another process")
+                raise OSError(errno.ENOSPC, "disk full")
+        with self.no_links(), unittest.mock.patch("os.fdopen", lambda fd, *a, **k: Failing(real(fd, *a, **k))), \
+                self.assertRaises(OSError):
+            self.records.link_no_replace(src, dst)
+        self.assertEqual(dst.read_text(), "another process")
+        self.assertEqual(sorted(p.name for p in d.iterdir()), ["dst", "src"])
+
+    def test_copy_publish_never_replaces_an_existing_destination(self):
+        d = pathlib.Path(self.tmp.name) / "cp3"
+        d.mkdir()
+        src, dst = d / "src", d / "dst"
+        src.write_text("mine")
+        dst.write_text("theirs")
+        with self.no_links(), self.assertRaises(FileExistsError):
+            self.records.link_no_replace(src, dst)
+        self.assertEqual((dst.read_text(), sorted(p.name for p in d.iterdir())), ("theirs", ["dst", "src"]))
+
+    def test_recovery_without_hard_links_keeps_the_displaced_file(self):
+        f = pathlib.Path(self.tmp.name) / "s3.md"
+        f.write_text("edited", encoding="utf-8")
+
+        def broken(*a, **k):
+            raise OSError(28, "No space left on device")
+        with self.no_links(), unittest.mock.patch.object(self.records, "write_readonly", broken), \
+                self.assertRaises(self.records.FileGuard) as ctx:
+            self.records.switch_to_generated(f, b"edited", "generated")
+        kept = [p for p in f.parent.iterdir() if p.name.startswith(".displaced-")]
+        self.assertEqual([p.read_text(encoding="utf-8") for p in kept], ["edited"])
+        self.assertEqual(f.read_text(encoding="utf-8"), "edited")
+        self.assertIn(str(kept[0]), str(ctx.exception))
+
+    def render_task_at(self, path, body):
+        self.records.render_task({"record_id": "task-x", "data": {"path": str(path), "body": body}})
+
+    def test_unchanged_output_behind_a_link_is_republished_not_chmodded(self):
+        d = pathlib.Path(self.tmp.name) / "lk"
+        d.mkdir()
+        shared = d / "shared.md"
+        shared.write_text("# T\n")
+        os.chmod(str(shared), 0o444)
+        for kind in ("symlink", "hardlink"):
+            out = d / (kind + ".md")
+            (out.symlink_to(shared) if kind == "symlink" else os.link(str(shared), str(out)))
+            self.render_task_at(out, "# T\n")
+            self.assertEqual(os.stat(str(shared)).st_mode & 0o777, 0o444, kind)
+            self.assertEqual((os.stat(str(out)).st_mode & 0o777, out.is_symlink()), (0o400, False), kind)
+            self.assertNotEqual(os.stat(str(out)).st_ino, os.stat(str(shared)).st_ino, kind)
+
+    def test_unchanged_output_the_mount_will_not_chmod_is_republished_private(self):
+        out = pathlib.Path(self.tmp.name) / "nochmod.md"
+        out.write_text("# T\n")
+        os.chmod(str(out), 0o444)
+        with unittest.mock.patch("os.chmod", lambda *a, **k: None):
+            self.render_task_at(out, "# T\n")
+        self.assertEqual(os.stat(str(out)).st_mode & 0o077, 0)
+        real = os.stat
+
+        def loose(path, *a, **k):
+            st = real(path, *a, **k)
+            return os.stat_result((0o100644,) + tuple(st)[1:]) if ".tmp-" in str(path) else st
+        with unittest.mock.patch("os.stat", loose), self.assertRaises(SystemExit):
+            self.records.write_readonly(out, "new")
+
+    def test_index_read_refuses_a_path_swapped_after_the_folder_check(self):
+        self.mcli("import-memory")
+        idx = self.dir / "MEMORY.md"
+        outside = pathlib.Path(self.tmp.name) / "outside.md"
+        outside.write_text("secret")
+        real = self.records.own_folder
+        saved = self.dir.with_name("memory.real")
+
+        def swap_file(slug):
+            ok = real(slug)
+            os.chmod(str(idx), 0o644)
+            idx.unlink()
+            idx.symlink_to(outside)
+            return ok
+        with unittest.mock.patch.object(self.records, "own_folder", swap_file), self.assertRaises(SystemExit) as ctx:
+            self.records.check_index_file(self.con, SLUG)
+        self.assertIn("without following a link", str(ctx.exception))
+        idx.unlink()
+        shutil.copy(str(self.dir / "note-a.md"), str(idx))
+        elsewhere = pathlib.Path(self.tmp.name) / "elsewhere"
+        elsewhere.mkdir()
+        shutil.copy(str(idx), str(elsewhere / "MEMORY.md"))
+
+        def swap_dir(slug):
+            ok = real(slug)
+            self.dir.rename(saved)
+            self.dir.symlink_to(elsewhere)
+            return ok
+        with unittest.mock.patch.object(self.records, "own_folder", swap_dir), self.assertRaises(SystemExit) as ctx:
+            self.records.check_index_file(self.con, SLUG)
+        self.assertIn("outside the slug folder", str(ctx.exception))
+        self.dir.unlink()
+        saved.rename(self.dir)
+
+    def test_bulk_import_keeps_the_displaced_index_and_reports_it(self):
+        rep = self.records.import_memory_dir(self.con, SLUG, "t", False)
+        kept = [p for p in self.dir.iterdir() if p.name.startswith(".displaced-")]
+        self.assertEqual([p.read_text(encoding="utf-8") for p in kept], [INDEX], rep)
+        self.assertEqual(rep["displaced"], [str(kept[0])])
+        self.assertEqual([x for x in self.records.check(self.con) if "displaced" in x], [])
+
+    def test_task_import_identity_and_bytes_come_from_one_open_file(self):
+        f = pathlib.Path(self.tmp.name) / "t8.md"
+        f.write_text("# T\n\nbody\n", encoding="utf-8")
+        real_wc, real_lstat, real_rb = self.records.write_changes, os.lstat, pathlib.Path.read_bytes
+        state = {"in": False}
+
+        def guarded_lstat(p, *a, **k):
+            assert not (state["in"] and str(p) == str(os.path.realpath(f))), "identity checked by path"
+            return real_lstat(p, *a, **k)
+
+        def guarded_read(self_, *a, **k):
+            assert not (state["in"] and str(self_) == str(os.path.realpath(f))), "bytes read by path"
+            return real_rb(self_, *a, **k)
+
+        def wc(con, items, actor, reason, before_commit=None, **k):
+            def bc():
+                state["in"] = True
+                try:
+                    return before_commit()
+                finally:
+                    state["in"] = False
+            return real_wc(con, items, actor, reason, before_commit=bc, **k)
+        with unittest.mock.patch.object(self.records, "write_changes", wc), unittest.mock.patch("os.lstat", guarded_lstat), \
+                unittest.mock.patch.object(pathlib.Path, "read_bytes", guarded_read):
+            self.records.import_task(self.con, f, "task-x-one-fd", "t")
+        self.assertEqual(self.records.get_record(self.con, "task-x-one-fd")["data"]["body"], "# T\n\nbody\n")
+
+    def test_backup_failure_never_unlinks_the_destination_by_name(self):
+        out = pathlib.Path(self.tmp.name) / "bk5" / "copy.sqlite3"
+        real_fdopen, real_unlink, unlinked = os.fdopen, os.unlink, []
+
+        class Failing:
+            def __init__(self, f):
+                self.f = f
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                self.f.close()
+
+            def fileno(self):
+                return self.f.fileno()
+
+            def write(self, data):
+                raise OSError(errno.ENOSPC, "disk full")
+
+        def spy(path, *a, **k):
+            unlinked.append(str(path))
+            return real_unlink(path, *a, **k)
+        with self.no_links(), unittest.mock.patch("os.fdopen", lambda fd, *a, **k: Failing(real_fdopen(fd, *a, **k))), \
+                unittest.mock.patch("os.unlink", spy), self.assertRaises(OSError):
+            self.records.cmd_backup(self.con, type("A", (), {"dest": str(out)})())
+        self.assertNotIn(str(out), unlinked)
+        self.assertEqual([p.name for p in out.parent.iterdir()], [])
+
+    def test_backup_database_is_built_in_a_private_staging_directory(self):
+        out = pathlib.Path(self.tmp.name) / "bk6" / "copy.sqlite3"
+        seen = []
+
+        class Proxy:
+            def __init__(self, con):
+                self.con = con
+
+            def backup(self, target):
+                path = pathlib.Path(target.execute("PRAGMA database_list").fetchone()[2])
+                seen.append((path.parent, os.stat(str(path.parent)).st_mode & 0o077))
+                return self.con.backup(target)
+        self.records.cmd_backup(Proxy(self.con), type("A", (), {"dest": str(out)})())
+        self.assertNotEqual(seen[0][0], out.parent)
+        self.assertEqual((seen[0][0].parent.resolve(), seen[0][1]), (out.parent.resolve(), 0))
+        self.assertEqual([p.name for p in out.parent.iterdir()], ["copy.sqlite3"])
+
     def test_archive_unlink_reports_restore_failure_with_kept_path(self):
         src = pathlib.Path(self.tmp.name) / "a.md"
         src.write_text("edited", encoding="utf-8")
@@ -1063,7 +1264,8 @@ class FileSwitchHardening(Base):
         self.addCleanup(setattr, self.records, "write_changes", orig)
 
     def kept_texts(self):
-        return [p.read_text(encoding="utf-8") for p in self.dir.iterdir() if p.name.startswith(".displaced-")]
+        texts = [p.read_text(encoding="utf-8") for p in self.dir.iterdir() if p.name.startswith(".displaced-")]
+        return [t for t in texts if t != INDEX]
 
     def test_mem_write_keeps_index_edit_saved_after_check(self):
         self.cli("import-memory", "--slug=" + SLUG)
@@ -1143,7 +1345,7 @@ class FileSwitchHardening(Base):
         finally:
             os.link, self.records.write_readonly = orig_link, orig_wr
         self.assertEqual(f.read_text(encoding="utf-8"), "generated")
-        self.assertEqual([p.name for p in f.parent.iterdir() if p.name.startswith((".displaced-", ".tmp-"))], [])
+        self.assertEqual([p.name for p in f.parent.iterdir() if p.name.startswith(".tmp-")], [])
 
 
 class ArchiveFiles(Base):

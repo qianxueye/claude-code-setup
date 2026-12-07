@@ -218,6 +218,25 @@ class QueueCompact(Store):
             self.assertIn(moved + "\n", hist)
         self.assertEqual(self.r.queue_compact(self.con, "task-q", apply=True)["lines_compacted"], 0)
 
+    def test_failed_commit_keeps_a_history_file_another_process_saved(self):
+        con, r = self.con, self.r
+
+        class Proxy:
+            def __getattr__(self, name):
+                return getattr(con, name)
+
+            def execute(self, sql, *a):
+                if sql == "COMMIT":
+                    h = r.record_path("task", "task-q-history")
+                    os.chmod(str(h), 0o600)
+                    h.unlink()
+                    h.write_text("another process")
+                    raise r.sqlite3.OperationalError("disk I/O error")
+                return con.execute(sql, *a)
+        with self.assertRaises(r.sqlite3.OperationalError):
+            self.r.queue_compact(Proxy(), "task-q", apply=True, actor="test")
+        self.assertEqual(r.record_path("task", "task-q-history").read_text(), "another process")
+
     def test_an_update_landing_before_the_lock_is_kept(self):
         def concurrent():
             other = self.r.connect()

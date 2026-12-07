@@ -3,8 +3,10 @@
 import argparse
 import bisect
 import collections
+import ctypes
 import datetime
 import errno
+import fcntl
 import getpass
 import hashlib
 import itertools
@@ -14,6 +16,7 @@ import pathlib
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -701,23 +704,67 @@ def render_index(kind, rows, generated):
     return "\n".join(lines) + "\n"
 
 
-def link_no_replace(src, dst):
-    """Give dst the content of src without replacing an existing dst; copies with O_EXCL where hard links are unsupported."""
+def exclusive_rename(src, dst):
+    """Rename src to dst, raising FileExistsError when dst exists; return False where the platform has no such call."""
     try:
-        os.link(str(src), str(dst))
-        return
+        libc = ctypes.CDLL(None, use_errno=True)
+        if hasattr(libc, "renamex_np"):
+            rc = libc.renamex_np(os.fsencode(str(src)), os.fsencode(str(dst)), 4)
+        elif hasattr(libc, "renameat2"):
+            rc = libc.renameat2(-100, os.fsencode(str(src)), -100, os.fsencode(str(dst)), 1)
+        else:
+            return False
+    except (OSError, AttributeError):
+        return False
+    if rc == 0:
+        return True
+    err = ctypes.get_errno()
+    if err in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP):
+        return False
+    if err == errno.EEXIST:
+        raise FileExistsError(err, os.strerror(err), str(dst))
+    raise OSError(err, os.strerror(err), str(dst))
+
+
+def link_no_replace(src, dst):
+    """Give dst the content of src without replacing an existing dst; return True when dst is a hard link of src."""
+    src, dst = str(src), str(dst)
+    try:
+        os.link(src, dst)
+        return True
     except FileExistsError:
         raise
     except OSError:
         pass
+    loose = "refused: the filesystem for %s does not keep files private (group or other bits set)" % dst
     data = pathlib.Path(src).read_bytes()
-    fd = os.open(str(dst), os.O_CREAT | os.O_EXCL | os.O_WRONLY, os.stat(str(src)).st_mode & 0o777)
+    mode = os.stat(src).st_mode & 0o700
+    stage = os.path.join(os.path.dirname(dst) or ".", ".tmp-nr-%d-%s" % (os.getpid(), os.urandom(4).hex()))
+    fd = os.open(stage, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, mode)
     try:
         with os.fdopen(fd, "wb") as f:
+            if os.fstat(f.fileno()).st_mode & 0o077:
+                raise SystemExit(loose)
             f.write(data)
-    except BaseException:
-        os.unlink(str(dst))
-        raise
+        if exclusive_rename(stage, dst):
+            return False
+        dfd = os.open(dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, mode)
+        try:
+            with os.fdopen(dfd, "wb") as f:
+                if os.fstat(f.fileno()).st_mode & 0o077:
+                    raise SystemExit(loose)
+                f.write(data)
+        except BaseException as e:
+            if isinstance(e, SystemExit):
+                raise
+            raise OSError(getattr(e, "errno", None) or errno.EIO,
+                          "%s was created but not completed (%s); it is left in place" % (dst, e))
+        return False
+    finally:
+        try:
+            os.unlink(stage)
+        except FileNotFoundError:
+            pass
 
 
 def write_readonly(path, text, exclusive=False):
@@ -728,6 +775,8 @@ def write_readonly(path, text, exclusive=False):
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
         os.chmod(tmp, 0o400)
+        if os.stat(tmp).st_mode & 0o077:
+            raise SystemExit("refused: the filesystem for %s does not keep files private (group or other bits set)" % path)
         if exclusive:
             link_no_replace(tmp, path)
             os.unlink(tmp)
@@ -739,8 +788,26 @@ def write_readonly(path, text, exclusive=False):
         raise
 
 
-def switch_to_generated(path, raw, text):
-    """Replace path by generated text; a displaced file whose bytes are not raw is kept and named in a FileGuard."""
+def keep_private(path, text):
+    """Make an unchanged generated file owner-only; a link or shared inode is republished as a new private file."""
+    try:
+        st = os.lstat(str(path))
+    except FileNotFoundError:
+        return
+    if not st.st_mode & 0o077:
+        return
+    if not stat.S_ISLNK(st.st_mode) and st.st_nlink == 1:
+        drop_group_other(path)
+        if not os.stat(str(path)).st_mode & 0o077:
+            return
+    write_readonly(path, text)
+
+
+def switch_to_generated(path, raw, text, kept=None):
+    """Replace path by generated text; a displaced file whose bytes are not raw is kept and named in a FileGuard.
+
+    With a kept list the displaced file is always kept and its name appended, as a writer may still hold it open.
+    """
     aside = path.with_name(".displaced-%d-%s-%s" % (os.getpid(), os.urandom(4).hex(), path.name))
     try:
         os.rename(str(path), str(aside))
@@ -754,14 +821,20 @@ def switch_to_generated(path, raw, text):
         if aside is None:
             raise FileGuard("%s was not written: %s" % (path, e))
         try:
-            link_no_replace(aside, path)
-            os.unlink(str(aside))
-        except OSError:
+            linked = link_no_replace(aside, path)
+            if linked:
+                os.unlink(str(aside))
+        except (OSError, SystemExit):
             raise FileGuard("%s was not written (%s); the earlier file is kept as %s" % (path, e, aside))
+        if not linked:
+            raise FileGuard("%s was not written (%s); its content is restored as a copy and the earlier file is kept as %s"
+                            % (path, e, aside))
         raise FileGuard("%s was not written (%s); the earlier file is restored" % (path, e))
     if aside is None:
         return
-    if aside.read_bytes() == raw:
+    if kept is not None:
+        kept.append(str(aside))
+    elif aside.read_bytes() == raw:
         os.unlink(str(aside))
     else:
         raise FileGuard("%s changed during the switch; the edited file is kept as %s" % (path, aside))
@@ -1204,20 +1277,39 @@ def retire_displaced(path, expected):
     os.unlink(str(aside))
 
 
+def read_in_folder(path, slug):
+    """Read path through one no-follow open and require that open file to sit in the slug's memory folder; None when absent."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise SystemExit("refused: %s cannot be opened without following a link (%s)" % (path, e))
+    with os.fdopen(fd, "rb") as f:
+        if hasattr(fcntl, "F_GETPATH"):
+            real = fcntl.fcntl(f.fileno(), fcntl.F_GETPATH, b"\0" * 1024).split(b"\0")[0].decode("utf-8", "surrogateescape")
+        else:
+            real = os.readlink("/proc/self/fd/%d" % f.fileno())
+        want = os.path.join(os.path.realpath(str(MEMORY_ROOT)), slug, "memory")
+        if os.path.dirname(os.path.realpath(real)) != want:
+            raise SystemExit("refused: %s opened %s, outside the slug folder %s" % (path, real, want))
+        return f.read().decode("utf-8")
+
+
 def check_index_file(con, slug):
     """Refuse when MEMORY.md on disk is not the text the store's current state renders; return the text read, or None."""
     g = generate_memory_index(con, slug)
     p = memory_path(slug, "MEMORY.md")
     if not own_folder(slug):
         return None
-    cur = read_text(p)
+    cur = read_in_folder(p, slug)
     if g is not None and cur not in (None, g["text"]):
         raise SystemExit("refused: %s differs from the store's last render (edited by hand?); next: records.py render --kind "
                          "memory overwrites it, or save your edit elsewhere first" % p)
     return cur
 
 
-def write_memory_index(con, slug, force=False, expected=ANY):
+def write_memory_index(con, slug, force=False, expected=ANY, kept=None):
     """The only writer of MEMORY.md; with expected (text or None) a file whose bytes differ is kept, never replaced."""
     g = generate_memory_index(con, slug)
     if g is None:
@@ -1235,14 +1327,14 @@ def write_memory_index(con, slug, force=False, expected=ANY):
     cur = read_text(p)
     writable = cur is not None and os.stat(str(p)).st_mode & 0o222
     if cur == g["text"] and not writable:
-        drop_group_other(p)
+        keep_private(p, g["text"])
         return False
     if cur is not None and not force and (writable or unmark(cur) is None):
         raise FileGuard("%s is not a generated file (edited by hand?); next: delete it and run records.py render --kind memory" % p)
     if expected is ANY:
         write_readonly(p, g["text"])
     else:
-        switch_to_generated(p, None if expected is None else expected.encode("utf-8"), g["text"])
+        switch_to_generated(p, None if expected is None else expected.encode("utf-8"), g["text"], kept)
     return True
 
 
@@ -1262,7 +1354,7 @@ def render_memory(rec, old_state=None):
     if read_text(p) != new or os.stat(str(p)).st_mode & 0o222:
         write_readonly(p, new)
     else:
-        drop_group_other(p)
+        keep_private(p, new)
 
 
 def render_task(rec, old_body=None):
@@ -1271,7 +1363,7 @@ def render_task(rec, old_body=None):
     if read_text(p) != body or os.stat(str(p)).st_mode & 0o222:
         write_readonly(p, body)
     else:
-        drop_group_other(p)
+        keep_private(p, body)
 
 
 def task_path(rec):
@@ -2558,7 +2650,7 @@ def import_memory_dir(con, slug, actor, dry_run):
     """Import one memory directory, verify the byte round trip, then switch its files to rendered output."""
     d = MEMORY_ROOT / slug / "memory"
     rep = {"slug": slug, "files": 0, "new": 0, "present": 0, "differs": [], "mismatch": [], "switched": 0,
-           "roundtrip_ok": 0, "aborted": None, "untracked_after": []}
+           "roundtrip_ok": 0, "aborted": None, "untracked_after": [], "displaced": []}
     names = sorted(f for f in os.listdir(str(d)) if f.endswith(".md") and not f.startswith("."))
     if "MEMORY.md" not in names:
         rep["aborted"] = "no MEMORY.md"
@@ -2651,7 +2743,7 @@ def import_memory_dir(con, slug, actor, dry_run):
         rec = get_record(con, mem_rid(slug, f))
         if f == "MEMORY.md":
             try:
-                rep["switched"] += write_memory_index(con, slug, force=True, expected=texts[f])
+                rep["switched"] += write_memory_index(con, slug, force=True, expected=texts[f], kept=rep["displaced"])
                 rep["roundtrip_ok"] += 1
             except FileGuard as e:
                 rep["mismatch"].append(str(e))
@@ -2661,7 +2753,7 @@ def import_memory_dir(con, slug, actor, dry_run):
             write_readonly(d / f, want)
             rep["switched"] += 1
         else:
-            drop_group_other(d / f)
+            keep_private(d / f, want)
         plain = unmark(texts[f]) if unmark(texts[f]) is not None else texts[f]
         if unmark((d / f).read_bytes().decode("utf-8")) == plain:
             rep["roundtrip_ok"] += 1
@@ -2772,9 +2864,14 @@ def import_task(con, path, rid, actor, repo=None, task=None, project=None):
     p = task_payload(body, str(path), repo, task, project)
 
     def unchanged():
-        now_id = os.lstat(path)
-        if (now_id.st_dev, now_id.st_ino) != (ident.st_dev, ident.st_ino) or path.read_bytes() != raw:
+        try:
+            fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
             raise FileGuard("%s changed during import" % path)
+        with os.fdopen(fd, "rb") as f:
+            now_id = os.fstat(f.fileno())
+            if (now_id.st_dev, now_id.st_ino) != (ident.st_dev, ident.st_ino) or f.read() != raw:
+                raise FileGuard("%s changed during import" % path)
 
     try:
         write_changes(con, [("task", rid, "add", p)], actor, "import-task", before_commit=unchanged)
@@ -3182,12 +3279,18 @@ def queue_compact(con, rid, apply=False, before_lock=None, actor="records"):
                 write_readonly(hpath, htext, exclusive=True)
             except FileExistsError:
                 raise FileGuard("%s appeared during the compaction and is kept; nothing was changed" % hpath)
-            published = hpath
+            made = os.lstat(str(hpath))
+            published = (hpath, made.st_dev, made.st_ino)
         con.execute("COMMIT")
     except BaseException:
         con.execute("ROLLBACK")
         if published:
-            os.unlink(str(published))
+            try:
+                now_st = os.lstat(str(published[0]))
+                if (now_st.st_dev, now_st.st_ino) == published[1:]:
+                    os.unlink(str(published[0]))
+            except OSError:
+                pass
         raise
     render_task(get_record(con, rid), old_body)
     if hrec:
@@ -3807,12 +3910,17 @@ def cmd_history_compact(con, a):
 def cmd_backup(con, a):
     dest = pathlib.Path(a.dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(dest.parent), prefix=".tmp-backup-")
-    loose = os.fstat(fd).st_mode & 0o077
-    os.close(fd)
+    stage = tempfile.mkdtemp(dir=str(dest.parent), prefix=".tmp-backup-")
+    loose = "refused: the filesystem for %s does not keep files private (group or other bits set)" % dest
     try:
-        if loose:
-            raise SystemExit("refused: the filesystem for %s does not keep files private (group or other bits set)" % dest)
+        if os.stat(stage).st_mode & 0o077:
+            raise SystemExit(loose)
+        tmp = os.path.join(stage, "backup.sqlite3")
+        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        bad = os.fstat(fd).st_mode & 0o077
+        os.close(fd)
+        if bad:
+            raise SystemExit(loose)
         out = sqlite3.connect(tmp)
         try:
             con.backup(out)
@@ -3822,34 +3930,11 @@ def cmd_backup(con, a):
         if check != "ok":
             raise SystemExit("backup %s failed integrity_check: %s" % (dest, check))
         try:
-            os.link(tmp, str(dest))
+            link_no_replace(tmp, str(dest))
         except FileExistsError:
             raise SystemExit("refused: %s exists" % dest)
-        except OSError:
-            try:
-                dfd = os.open(str(dest), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            except FileExistsError:
-                raise SystemExit("refused: %s exists" % dest)
-            made = os.fstat(dfd)
-            try:
-                with os.fdopen(dfd, "wb") as w, open(tmp, "rb") as r:
-                    if os.fstat(w.fileno()).st_mode & 0o077:
-                        raise SystemExit("refused: the filesystem for %s does not keep files private (group or other bits set)" % dest)
-                    shutil.copyfileobj(r, w)
-            except BaseException:
-                try:
-                    now_st = os.lstat(str(dest))
-                    if (now_st.st_ino, now_st.st_dev) == (made.st_ino, made.st_dev):
-                        os.unlink(str(dest))
-                except OSError:
-                    pass
-                raise
     finally:
-        for suffix in ("", "-journal", "-wal", "-shm"):
-            try:
-                os.unlink(tmp + suffix)
-            except FileNotFoundError:
-                pass
+        shutil.rmtree(stage, ignore_errors=True)
     out_json({"backup": str(dest), "bytes": dest.stat().st_size, "integrity_check": check})
 
 
