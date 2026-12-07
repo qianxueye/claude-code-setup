@@ -485,3 +485,24 @@ def test_signal_handlers_are_installed_before_the_wave_join_blocks(env):
     import inspect
     src = inspect.getsource(codex_local(env).cmd_run)
     assert src.index("signal.signal(sig") < src.index("wave_join(a, tdir, meta)")
+
+
+def test_collect_to_pr_wave_refuses_before_any_push_when_a_member_cannot_publish(env, monkeypatch, capsys):
+    closed_wave(env)
+    give(env, {"status": "pass"})
+    assert env.wave.verify("w1") == 0
+    w = env.wave.load("w1")
+    w["members"][1]["pr"] = None
+    env.wave.save(w)
+    calls = env.tmp / "gh-calls"
+    stub = env.tmp / "gh"
+    stub.write_text("#!/bin/sh\necho \"$@\" >> %s\n" % calls)
+    stub.chmod(0o755)
+    monkeypatch.setenv("COLLECT_GH", str(stub))
+    monkeypatch.setenv("COLLECT_CONFIG", str(env.tmp / "none.json"))
+    ctp = load("ctp_wave_test", os.path.join(TOOLS, "collect-to-pr.py"))
+    monkeypatch.setattr(sys, "argv", ["collect-to-pr.py", "--repo", "project-a", "--wave", "w1"])
+    assert ctp.main() == 3
+    err = capsys.readouterr().err
+    assert "nothing pushed" in err and "fix/c has no PR and no title and body" in err and "checked out in no worktree" in err
+    assert not calls.exists()

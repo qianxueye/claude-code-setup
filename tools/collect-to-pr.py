@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Publish a collected local branch into a PR: tests, push, PR, retire runs, optional queue line.
+"""Publish a collected local branch into a PR: tests, push, PR, retire runs, optional queue line; --wave publishes every member of a verified wave.
 
 --new opens a PR only where open PRs and git ancestry allow it (decide_new); --owner-ruling lifts the stacked-follow-up refusals.
 
@@ -21,6 +21,7 @@ DEFAULTS = {
     "COLLECT_CODEX_LOCAL": "/usr/bin/python3 %s/codex-local.py" % TOOLS,
     "COLLECT_RECORDS": "/usr/bin/python3 %s/records.py" % TOOLS,
 }
+WAVE_TOOL = os.environ.get("WAVE_TOOL") or os.path.join(TOOLS, "wave.py")
 TEST_FILE = re.compile(r"(test_.*|.*_test)\.py$")
 CJK = re.compile("[一-鿿]")
 DRY = False
@@ -212,8 +213,10 @@ def main():
     global DRY
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--repo", required=True, help="codex-local repo key")
-    ap.add_argument("--branch", required=True)
-    g = ap.add_mutually_exclusive_group(required=True)
+    ap.add_argument("--branch")
+    ap.add_argument("--wave", help="publish every member of this verified wave (wave.py) in integration order")
+    ap.add_argument("--spec", help="with --wave: JSON file or - with {branch: {title, body, draft}} for members without a PR")
+    g = ap.add_mutually_exclusive_group()
     g.add_argument("--into-pr", type=int)
     g.add_argument("--new", action="store_true")
     ap.add_argument("--draft", action="store_true")
@@ -227,8 +230,13 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
     DRY = args.dry_run
+    if args.wave:
+        if args.branch or args.into_pr or args.new or args.queue or args.retire:
+            ap.error("--wave takes members from the wave; drop --branch, --into-pr, --new, --queue and --retire")
+    elif not args.branch or not (args.into_pr or args.new):
+        ap.error("--branch and one of --into-pr or --new are required (or --wave)")
     try:
-        return publish(args)
+        return publish_wave(args) if args.wave else publish(args)
     except Stop as e:
         print("collect-to-pr: refused: %s" % e, file=sys.stderr)
         return e.code
@@ -236,7 +244,8 @@ def main():
 
 def publish(args):
     cfg = load_config(args.repo)
-    if args.new and not (args.title and args.body_file):
+    body_text = getattr(args, "body_text", None)
+    if args.new and not (args.title and (args.body_file or body_text is not None)):
         raise Stop("--new needs --title and --body-file", 2)
     if args.queue and not cfg["queue_record"]:
         raise Stop("--queue given but repo %s has no queue_record in the config" % args.repo, 2)
@@ -276,7 +285,7 @@ def publish(args):
         raise Stop("branch has no commits beyond %s" % base)
     body = None
     if args.new:
-        body = sys.stdin.read() if args.body_file == "-" else open(args.body_file, encoding="utf-8").read()
+        body = body_text if body_text is not None else sys.stdin.read() if args.body_file == "-" else open(args.body_file, encoding="utf-8").read()
         if cfg["pr_text_chinese"] and not CJK.search(args.title + body):
             raise Stop("PR title and body contain no Chinese")
         if args.queue and not existing:
@@ -309,6 +318,7 @@ def publish(args):
                 num, url = int(m.group(1)), out.splitlines()[-1]
             else:
                 raise Stop("could not read the PR number from gh output: %s" % out, 5)
+    args.published = num
     failed = []
     for task in args.retire:
         try:
@@ -330,6 +340,67 @@ def publish(args):
     for f in failed:
         print("collect-to-pr: after-publish step failed (rerun to retry): %s" % f, file=sys.stderr)
     return 6 if failed else 0
+
+
+def wave_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("wave_tool", WAVE_TOOL)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def publish_wave(args):
+    """Every member of a verified wave as its PR, parents first; all members are checked before the first push, and a rerun skips what is published."""
+    wv = wave_module()
+    try:
+        w, plan = wv.publish_plan(args.wave)
+    except wv.Refuse as e:
+        raise Stop(str(e))
+    spec = {}
+    if args.spec:
+        spec = json.load(sys.stdin if args.spec == "-" else open(args.spec, encoding="utf-8"))
+    cfg = load_config(args.repo)
+    problems = []
+    for m in plan:
+        s = spec.get(m["branch"]) or {}
+        if not m["worktree"]:
+            problems.append("%s is checked out in no worktree" % m["branch"])
+        if not m["pr"] and not (s.get("title") and s.get("body")):
+            problems.append("%s has no PR and no title and body in --spec" % m["branch"])
+        if not m["pr"] and len(m["items"]) == 1 and cfg["queue_record"]:
+            try:
+                if "pr=new" not in queue_line(cfg, m["items"][0]):
+                    problems.append("queue line %s of %s does not carry {pr=new}" % (m["items"][0], m["branch"]))
+            except Stop as e:
+                problems.append(str(e))
+    if problems:
+        raise Stop("wave %s not published, nothing pushed:\n  %s" % (args.wave, "\n  ".join(problems)))
+    home = os.getcwd()
+    gh = tool("COLLECT_GH")
+    for m in plan:
+        s = spec.get(m["branch"]) or {}
+        sub = argparse.Namespace(repo=args.repo, branch=m["branch"], into_pr=m["pr"], new=not m["pr"], draft=bool(s.get("draft")),
+                                 title=s.get("title"), body_file=None, body_text=s.get("body"), base=None if m["pr"] else m["base"],
+                                 queue=m["items"][0] if not m["pr"] and len(m["items"]) == 1 and cfg["queue_record"] else None,
+                                 retire=[m["task"]] if m["task"] else [], tests=["auto"], dry_run=args.dry_run, owner_ruling=None, skip_stack_rule=True)
+        print("wave %s: %s (%s%s)" % (args.wave, m["branch"], "PR #%s" % m["pr"] if m["pr"] else "new PR", ", on " + m["base"]))
+        os.chdir(m["worktree"])
+        try:
+            rc = publish(sub)
+            if m["pr"] and m["base"] != wv.MAIN:
+                cur = json.loads(run(gh + ["pr", "view", str(m["pr"]), "--json", "baseRefName"], net=True))["baseRefName"]
+                if cur != m["base"]:
+                    run(gh + ["pr", "edit", str(m["pr"]), "--base", m["base"]], write=True, net=True)
+        finally:
+            os.chdir(home)
+        if not DRY and getattr(sub, "published", None) not in (None, "<new>"):
+            wv.record_published(args.wave, m["branch"], int(sub.published))
+        if rc:
+            print("collect-to-pr: wave %s stopped after %s (exit %d); rerun to continue" % (args.wave, m["branch"], rc), file=sys.stderr)
+            return rc
+    print("wave %s: %d member(s) published" % (args.wave, len(plan)))
+    return 0
 
 
 if __name__ == "__main__":
