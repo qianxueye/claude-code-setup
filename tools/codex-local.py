@@ -20,6 +20,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import PurePosixPath
 from typing import Any, Dict, Iterator, List, NoReturn, Optional, Tuple
@@ -2987,6 +2988,184 @@ def host_status_entry(repo: str, task: str, cfg: Cfg, tdir: str, meta: Dict[str,
 
 # ---------------------------------------------------------------- cli
 
+RUN_MARKERS = ("RETIRED", "STOPPED")
+
+
+def write_retired(tdir: str, reason: str) -> None:
+    """Mark a run as handled: write RETIRED through a temp file and a rename."""
+    at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fd, tmp = tempfile.mkstemp(prefix="RETIRED.", suffix=".tmp", dir=tdir)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("%s | by %s | %s\n" % (reason, os.environ.get("CLAUDE_CODE_SESSION_ID", "") or "cli", at))
+    os.replace(tmp, os.path.join(tdir, "RETIRED"))
+
+
+def _git_out(path: str, *args: str, stdin: Optional[str] = None) -> str:
+    r = sh(["git", "--no-optional-locks", "-C", path] + list(args), stdin=stdin)
+    if r.returncode:
+        raise RuntimeError("git %s failed: %s" % (args[0], trunc(r.stderr)))
+    return r.stdout
+
+
+def pr_candidates(repo_dir: str, slug: str, since_h: float = 72, fetch: bool = True) -> List[Dict[str, Any]]:
+    """Pushed heads that may hold local work: open or merged PRs updated in the window, then origin/main; raises on any gh or git failure."""
+    r = sh(["gh", "pr", "list", "-R", slug, "--state", "all", "--limit", "200", "--json",
+            "number,headRefOid,headRefName,state,updatedAt"])
+    if r.returncode:
+        raise RuntimeError("gh pr list failed: %s" % trunc(r.stderr))
+    cutoff = time.time() - since_h * 3600
+    prs = [x for x in json.loads(r.stdout) if x.get("state") in ("OPEN", "MERGED") and x.get("headRefOid")
+           and calendar.timegm(time.strptime(x["updatedAt"], "%Y-%m-%dT%H:%M:%SZ")) >= cutoff]
+    missing = [x for x in prs if git(repo_dir, "cat-file", "-e", x["headRefOid"] + "^{commit}").returncode]
+    specs = (["main"] if fetch else []) + ["refs/pull/%d/head" % x["number"] for x in missing]
+    if specs:
+        _git_out(repo_dir, "fetch", "-q", "origin", *specs)
+    out = [{"label": "#%d" % x["number"], "sha": x["headRefOid"], "pr": True} for x in sorted(prs, key=lambda x: -x["number"])]
+    return out + [{"label": "main", "sha": _git_out(repo_dir, "rev-parse", "origin/main").strip(), "pr": False}]
+
+
+def _cand_base(repo_dir: str, base: str, cand: Dict[str, Any]) -> str:
+    return _git_out(repo_dir, "merge-base", "origin/main" if cand["pr"] else base, cand["sha"] if cand["pr"] else "origin/main").strip()
+
+
+def _patch_ids(repo_dir: str, *rng: str) -> Dict[str, str]:
+    """Commit -> stable patch id for the non-merge commits of a git log range."""
+    ids = _git_out(repo_dir, "patch-id", "--stable", stdin=_git_out(repo_dir, "log", "--no-merges", "-p", *rng))
+    return {c: p for p, c in (row.split() for row in ids.splitlines() if len(row.split()) == 2)}
+
+
+def _file_sections(diff: str) -> List[str]:
+    parts = re.split(r"(?m)^(?=diff --git )", diff)
+    return [p for p in parts if p.startswith("diff --git ")]
+
+
+def _section_id(repo_dir: str, section: str) -> str:
+    out = _git_out(repo_dir, "patch-id", "--stable", stdin=section).split()
+    return out[0] if out else ""
+
+
+def _cherry_plus(repo_dir: str, upstream: str, tip: str) -> set:
+    """Commits of tip with no patch-equivalent commit in upstream since their merge base."""
+    return {row[2:] for row in _git_out(repo_dir, "cherry", upstream, tip).splitlines() if row.startswith("+ ")}
+
+
+def work_contained(repo_dir: str, base: str, tip: str, cands: List[Dict[str, Any]], cache: Dict[Any, Any]) -> Optional[Tuple[str, str]]:
+    """(label, sha7) of the first candidate that holds every commit of base..tip by ancestry or patch-id; None when none does."""
+    work = _git_out(repo_dir, "rev-list", "--no-merges", "%s..%s" % (base, tip)).split()
+    if not work:
+        return None
+    pr_shas = [c["sha"] for c in cands if c["pr"]]
+    main = next((c for c in cands if not c["pr"]), None)
+    reach = "\n".join([tip] + ["^" + c["sha"] for c in cands]) + "\n"
+    if not _git_out(repo_dir, "rev-list", "--stdin", stdin=reach).strip():
+        for c in cands:
+            rc = git(repo_dir, "merge-base", "--is-ancestor", tip, c["sha"]).returncode
+            if rc == 0:
+                return c["label"], c["sha"][:7]
+            if rc != 1:
+                raise RuntimeError("git merge-base --is-ancestor failed for %s" % c["sha"][:7])
+    left = [x for x in work if main is None or x in _cherry_plus(repo_dir, main["sha"], tip)]
+    if main is not None and not left:
+        return main["label"], main["sha"][:7]
+    if "union" not in cache:
+        cache["union"] = set(_patch_ids(repo_dir, *pr_shas, "--not", "origin/main").values()) if pr_shas else set()
+    mine = _patch_ids(repo_dir, "%s..%s" % (base, tip))
+    if any(x not in mine or mine[x] not in cache["union"] for x in left):
+        return None
+    for c in cands:
+        if c["pr"] and not set(left) & _cherry_plus(repo_dir, c["sha"], tip):
+            return c["label"], c["sha"][:7]
+    return None
+
+
+def patch_contained(repo_dir: str, base: str, patch: str, cands: List[Dict[str, Any]], cache: Dict[Any, Any]) -> Optional[Tuple[str, str]]:
+    """(label, sha7) of the first candidate whose range diff carries every file section of the patch; a partial match is None."""
+    ids = [_section_id(repo_dir, s) for s in _file_sections(patch)]
+    if not ids or not all(ids):
+        return None
+    for c in cands:
+        key = ("diff", base if not c["pr"] else "", c["sha"])
+        if key not in cache:
+            diff = _git_out(repo_dir, "diff", "--binary", _cand_base(repo_dir, base, c), c["sha"])
+            cache[key] = {_section_id(repo_dir, s) for s in _file_sections(diff)}
+        if all(i in cache[key] for i in ids):
+            return c["label"], c["sha"][:7]
+    return None
+
+
+def _ended_unclaimed_runs(cfg: Cfg, repo: str, since_h: float) -> List[Tuple[str, str, Dict[str, Any]]]:
+    """(task, dir, meta) of runs started in the window with no marker and no report."""
+    out = []
+    cutoff = time.time() - since_h * 3600
+    for task in sorted(os.listdir(cfg["home"])):
+        tdir = os.path.join(cfg["home"], task)
+        if any(os.path.exists(os.path.join(tdir, m)) for m in RUN_MARKERS):
+            continue
+        meta = load_meta(tdir)
+        try:
+            started = calendar.timegm(time.strptime(meta["started"], "%Y-%m-%dT%H:%M:%SZ"))
+        except (KeyError, TypeError, ValueError):
+            continue
+        digest = meta.get("patch_applied")
+        reported = bool(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)) if meta.get("host") else meta.get("reported") is True
+        if started >= cutoff and not reported and meta.get("repo", repo) == repo:
+            out.append((task, tdir, meta))
+    return out
+
+
+def cmd_auto_collect(a: argparse.Namespace) -> None:
+    cfg = REPOS[repo_key(a.repo)]
+    repo_dir = cfg.get("repo")
+    if not repo_dir:
+        die("repo %s has no fixed clone; next: auto-collect needs a registry entry with a repo path" % a.repo)
+    runs = _ended_unclaimed_runs(cfg, a.repo, a.since_hours)
+    if not runs:
+        return
+    active = {(r["repo"], r["task"]) for r in active_runs()}
+    try:
+        cands = pr_candidates(repo_dir, cfg["gh"], a.since_hours)
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as e:
+        for task, _, _ in runs:
+            print("%s\tskip\t%s" % (task, trunc(str(e))))
+        return
+    cache: Dict[Any, Any] = {}
+    for task, tdir, meta in runs:
+        if (a.repo, task) in active:
+            print("%s\tskip\trunning" % task)
+            continue
+        try:
+            base, branch = meta.get("base_sha") or "", meta.get("branch") or ""
+            if not base:
+                print("%s\tskip\tno base_sha" % task)
+                continue
+            if meta.get("host") and not os.path.exists(os.path.join(tdir, "node.patch")):
+                print("%s\tskip\tnode diff was never fetched; run report first" % task)
+                continue
+            tip = sh(["git", "-C", repo_dir, "rev-parse", "--verify", "-q", "refs/heads/%s^{commit}" % branch]).stdout.strip() if branch else ""
+            if tip:
+                if git(repo_dir, "merge-base", "--is-ancestor", base, tip).returncode:
+                    print("%s\tskip\tbase_sha is not an ancestor of the branch tip" % task)
+                    continue
+                found = work_contained(repo_dir, base, tip, cands, cache)
+            elif os.path.isfile(os.path.join(tdir, "node.patch")):
+                with open(os.path.join(tdir, "node.patch"), encoding="utf-8", errors="replace") as f:
+                    found = patch_contained(repo_dir, base, f.read(), cands, cache)
+            else:
+                print("%s\tskip\tbranch is gone and there is no node.patch" % task)
+                continue
+            if not found:
+                print("%s\tkeep\twork is not fully in a pushed PR or main" % task)
+                continue
+            reason = "auto: collected into %s (%s)" % found
+            if a.apply:
+                write_retired(tdir, reason)
+                print("retired %s: %s" % (task, reason))
+            else:
+                print("%s\tcollected\t%s (dry run)" % (task, reason))
+        except (RuntimeError, OSError, subprocess.SubprocessError, SystemExit) as e:
+            print("%s\tskip\t%s" % (task, trunc(str(e))))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(prog="codex-local.py", description=__doc__,
                                  epilog="flow: inputs -> new -> edit task -> run (background) -> report -> review diff -> commit")
@@ -3053,6 +3232,12 @@ def main() -> None:
     p.add_argument("--active-only", action="store_true", help="only runs in setup or running; skip threads")
     p.add_argument("--session", help="only runs whose run-meta.json claude_session equals this id; no threads")
     p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("auto-collect", help="Retire ended runs whose work is already in a pushed PR or origin/main; dry run unless --apply.")
+    p.add_argument("--repo", required=True, type=repo_key, choices=sorted(REPOS), help="project key from %s" % REGISTRY_PATH)
+    p.add_argument("--apply", action="store_true", help="write the RETIRED marker (default: print only)")
+    p.add_argument("--since-hours", type=float, default=72, help="only runs started within this many hours (default 72)")
+    p.set_defaults(fn=cmd_auto_collect)
 
     p = sub.add_parser("hosts-refresh", help=argparse.SUPPRESS)
     p.set_defaults(fn=lambda _a: refresh_hosts())
