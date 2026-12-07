@@ -108,6 +108,22 @@ def live_sessions():
     return {r.get("session") for r in _roles().values() if isinstance(r, dict) and r.get("session")}
 
 
+ROLE_LOCK_WAIT_S = 3  # plain configuration: longest wait for roles.lock
+
+
+def _lock_within(fh, seconds):
+    """Take an exclusive flock, polling without blocking; False when seconds pass first."""
+    end = time.monotonic() + seconds
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.05)
+
+
 def register_role(name, now=None):
     """Record the calling session (CLAUDE_CODE_SESSION_ID) as the holder of a role."""
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
@@ -115,7 +131,11 @@ def register_role(name, now=None):
         return "no CLAUDE_CODE_SESSION_ID: run this from inside the session that takes the role"
     os.makedirs(cfg()["state_dir"], exist_ok=True)
     with open(path("roles.lock"), "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not _lock_within(lock, ROLE_LOCK_WAIT_S):
+            msg = "roles lock busy for %ss; role %s was not registered" % (ROLE_LOCK_WAIT_S, name)
+            print("register_role: " + msg, file=sys.stderr)
+            _log(msg)
+            return msg
         doc = _load(path("roles.json"), {}) or {}
         roles = doc.get("roles") if isinstance(doc.get("roles"), dict) else {}
         roles[name] = {"session": sid, "at": now or time.time()}

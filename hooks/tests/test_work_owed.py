@@ -489,3 +489,19 @@ def test_concurrent_role_registrations_do_not_lose_a_role(env, monkeypatch):
     [t.join() for t in ts]
     roles = json.loads((tmp / "roles.json").read_text())["roles"]
     assert {"lane-x", "lane-y"} <= set(roles)
+
+
+def test_a_held_roles_lock_makes_registration_give_up_within_the_bound(env, monkeypatch):
+    import fcntl
+    import time
+    g, _, tmp = env
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", S1)
+    g.register_role("before")
+    before = (tmp / "roles.json").read_text()
+    with open(tmp / "roles.lock", "a") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        t0 = time.monotonic()
+        result = g.register_role("blocked")
+        elapsed = time.monotonic() - t0
+    assert elapsed < 3.5 and not result.startswith("role ") and "not registered" in result
+    assert (tmp / "roles.json").read_text() == before

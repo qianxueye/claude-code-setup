@@ -46,7 +46,7 @@ def main():
     for name in names:
         try:
             result = register(name)
-        except Exception as exc:
+        except (Exception, SystemExit) as exc:
             print("role-autoregister: %s: %s" % (name, exc), file=sys.stderr)
             continue
         if result.startswith("role "):

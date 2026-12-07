@@ -97,6 +97,15 @@ class RoleTest(unittest.TestCase):
         self.assertIn("registered role good-two", json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"])
         self.assertIn("bad-one", p.stderr)
 
+    def test_system_exit_in_a_backend_skips_that_role_and_keeps_the_others(self):
+        with open(self.guard, "w") as fh:
+            fh.write(STUB.replace("    sid = os.environ", "    if name == 'two':\n        sys.exit()\n    sid = os.environ", 1))
+        p = self.run_hook("atc-role: one\natc-role: two")
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(sorted(self.roles_doc()), ["one"])
+        self.assertIn("registered role one", json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("two", p.stderr)
+
     def test_relative_guard_path_is_refused(self):
         p = self.run_hook("atc-role: lane-a", guard="guard.py")
         self.assertEqual((p.returncode, p.stdout), (0, ""))
