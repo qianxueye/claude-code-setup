@@ -7,6 +7,7 @@ Paths, roles, routing and thresholds come from one JSON config (WORK_OWED_CONFIG
 from __future__ import annotations
 
 import datetime
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -112,10 +113,13 @@ def register_role(name, now=None):
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
     if not sid:
         return "no CLAUDE_CODE_SESSION_ID: run this from inside the session that takes the role"
-    doc = _load(path("roles.json"), {}) or {}
-    roles = doc.get("roles") if isinstance(doc.get("roles"), dict) else {}
-    roles[name] = {"session": sid, "at": now or time.time()}
-    _save(path("roles.json"), {"roles": roles})
+    os.makedirs(cfg()["state_dir"], exist_ok=True)
+    with open(path("roles.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        doc = _load(path("roles.json"), {}) or {}
+        roles = doc.get("roles") if isinstance(doc.get("roles"), dict) else {}
+        roles[name] = {"session": sid, "at": now or time.time()}
+        _save(path("roles.json"), {"roles": roles})
     return "role %s -> session %s" % (name, sid)
 
 

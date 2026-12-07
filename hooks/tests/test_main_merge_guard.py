@@ -74,6 +74,11 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(run("MAIN_MERGE_GUARD_ALLOW=1 git merge origin/main", self.repo)[0], 0)
         self.assertEqual(run("git merge origin/main", self.repo, {"MAIN_MERGE_GUARD_ALLOW": "1"})[0], 0)
 
+    def test_prefix_exempts_only_its_own_segment(self):
+        self.merge_main()
+        self.assertEqual(run("MAIN_MERGE_GUARD_ALLOW=1 git merge origin/main && git merge origin/main", self.repo)[0], 2)
+        self.assertEqual(run("git merge origin/main && MAIN_MERGE_GUARD_ALLOW=1 git merge origin/main", self.repo)[0], 2)
+
     def test_non_merge_commands_ignored(self):
         self.merge_main()
         for cmd in ('echo "git merge origin/main"', 'git commit -m "git merge origin/main"',

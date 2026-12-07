@@ -134,7 +134,7 @@ def check(command, cwd):
         if not base:
             continue
         if env.get(ALLOW_VAR) == "1":
-            return None
+            continue
         repo = os.path.normpath(os.path.join(cur, os.path.expanduser(cdir))) if cdir else cur
         try:
             branch = git_out(repo, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip()

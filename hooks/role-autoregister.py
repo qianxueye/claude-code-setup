@@ -9,7 +9,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MARKER = os.environ.get("ROLE_MARKER") or "atc-role"
-GUARD = os.environ.get("STOP_GUARD_PATH") or os.path.join(HERE, "dispatch-stop-guard.py")
+GUARD = os.path.expanduser(os.environ.get("STOP_GUARD_PATH") or "") or os.path.join(HERE, "dispatch-stop-guard.py")
 
 
 def roles_in(prompt):
@@ -40,8 +40,15 @@ def main():
     data = json.load(sys.stdin)
     names = roles_in(data.get("prompt") or "")
     done = []
+    if names and not os.path.isabs(GUARD):
+        print("role-autoregister: STOP_GUARD_PATH must be absolute (got %r); nothing registered" % GUARD, file=sys.stderr)
+        return
     for name in names:
-        result = register(name)
+        try:
+            result = register(name)
+        except Exception as exc:
+            print("role-autoregister: %s: %s" % (name, exc), file=sys.stderr)
+            continue
         if result.startswith("role "):
             done.append("registered " + result)
         else:

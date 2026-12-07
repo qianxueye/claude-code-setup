@@ -475,3 +475,17 @@ def test_a_claimed_file_in_the_working_directory_is_not_a_claim(env, monkeypatch
     monkeypatch.chdir(cwd)
     publish(g, at("12:00"), [pr_item()])
     assert "pr:301" in stop(g, at("12:00"), S1) and stop(g, at("12:00"), S2) is None
+
+
+def test_concurrent_role_registrations_do_not_lose_a_role(env, monkeypatch):
+    import threading
+    import time
+    g, _, tmp = env
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", S1)
+    real = g._load
+    monkeypatch.setattr(g, "_load", lambda p, d: (lambda v: (time.sleep(0.3), v)[1])(real(p, d)))
+    ts = [threading.Thread(target=g.register_role, args=(n,)) for n in ("lane-x", "lane-y")]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    roles = json.loads((tmp / "roles.json").read_text())["roles"]
+    assert {"lane-x", "lane-y"} <= set(roles)

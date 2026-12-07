@@ -88,6 +88,25 @@ class RoleTest(unittest.TestCase):
         self.assertNotIn("lane-b", p.stdout)
         self.assertIn("role-autoregister", p.stderr)
 
+    def test_failed_role_does_not_block_later_roles_or_context(self):
+        with open(self.guard, "w") as fh:
+            fh.write(STUB.replace("    sid = os.environ", "    if name.startswith('bad'):\n        raise RuntimeError('boom')\n    sid = os.environ", 1))
+        p = self.run_hook("atc-role: bad-one\natc-role: good-two")
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(sorted(self.roles_doc()), ["good-two"])
+        self.assertIn("registered role good-two", json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("bad-one", p.stderr)
+
+    def test_relative_guard_path_is_refused(self):
+        p = self.run_hook("atc-role: lane-a", guard="guard.py")
+        self.assertEqual((p.returncode, p.stdout), (0, ""))
+        self.assertIn("absolute", p.stderr)
+        self.assertFalse(os.path.exists(self.roles))
+
+    def test_tilde_guard_path_is_expanded(self):
+        p = self.run_hook("atc-role: lane-a", guard="~/guard.py", extra={"HOME": self.tmp.name})
+        self.assertIn("registered role lane-a", p.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
