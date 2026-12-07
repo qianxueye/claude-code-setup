@@ -1,0 +1,29 @@
+{
+  "repo_key": "project-a",
+  "clone": "~/src/your-repo",
+  "remote": "origin",
+  "main": "main",
+  "wave_dir": "~/.claude/waves",
+  "close_after_h": 4,
+  "grace_min": 240,
+  "gh_repo": "your-account/your-repo",
+  "queue_file": "~/.claude/work-owed/queue.txt",
+  "ready_marks": ["next"],
+  "generated_files": ["docs/MANIFEST.sha256"],
+  "regenerate": [["python3", "scripts/gen_manifest.py", "--write"]],
+  "migrations": {
+    "dir": "migrations/versions",
+    "rechain": ["python3", "scripts/rechain_migrations.py", "{wt}", "--base", "{base}"],
+    "heads_check": ["python3", "scripts/check_migration_heads.py"]
+  },
+  "verify": {
+    "command": ["sh", "scripts/full-suite.sh"],
+    "timeout_s": 10800,
+    "env": {}
+  },
+  "pass_marker_dir": "targeted-ok",
+  "sign_commits": false,
+  "git_signed": "",
+  "commit_trailer": "",
+  "risks": ["money", "stop", "security"]
+}

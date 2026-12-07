@@ -194,10 +194,36 @@ def _fresh_report(now):
     return (rep, at) if now - at <= cfg()["report_stale_min"] * 60 else (None, at)
 
 
+WAVE = os.environ.get("WAVE_TOOL") or os.path.join(HERE, "..", "tools", "wave.py")
+_WAVE = []
+
+
+def _wave_exempt(branch, now=None):
+    """Wave note when branch is a member of a wave not owed yet; "" otherwise, also when wave state is unreadable (the old rule applies)."""
+    if not branch or not os.path.isfile(WAVE):
+        return ""
+    try:
+        if not _WAVE:
+            spec = importlib.util.spec_from_file_location("wave_tool", WAVE)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _WAVE.append(mod)
+        ex = _WAVE[0].exempt_branches(now)
+        if ex is None:
+            _log("wave state unreadable; branch %s judged by the old rule" % branch)
+        info = (ex or {}).get(branch)
+        return _WAVE[0].exempt_note(info) if info else ""
+    except Exception as e:  # noqa: BLE001 - a broken wave tool must not release or block the gate
+        _log("wave tool failed (%r); branch %s judged by the old rule" % (e, branch))
+        return ""
+
+
 def _owed_item(item):
-    """False for a branch or leftover item younger than branch_min_age_min since it was first seen."""
+    """False for a branch or leftover item younger than branch_min_age_min since it was first seen, or a wave member before close + grace."""
     if item.get("kind") not in ("branch", "leftover"):
         return True
+    if _wave_exempt(item.get("branch")):
+        return False
     age = item.get("age_min", item.get("minutes"))
     return age is None or age >= cfg()["branch_min_age_min"]
 

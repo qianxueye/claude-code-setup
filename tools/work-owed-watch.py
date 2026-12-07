@@ -110,7 +110,7 @@ def gate_suppressions(st, items):
         suppress("HOLD present: the gate refuses nothing", "*")
     for i in items:
         if not g._owed_item(i):
-            suppress("branch or leftover younger than branch_min_age_min", i["id"])
+            suppress(g._wave_exempt(i.get("branch")) or "branch or leftover younger than branch_min_age_min", i["id"])
         elif not g.owner_session(i):
             suppress("no owner session registered", i["id"])
     try:
