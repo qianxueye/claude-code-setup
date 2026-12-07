@@ -335,8 +335,9 @@ def test_a_later_failure_withdraws_the_recorded_pass(env):
     closed_wave(env)
     give(env, {"status": "pass"})
     env.wave.verify("w1")
-    give(env, {"status": "fail", "drop": ["1"], "tests": ["tests/t.py"]})
+    give(env, {"status": "fail", "test_ids": ["tests/t.py::test_x"]})
     env.wave.verify("w1")
+    assert env.wave.load("w1")["verify"][-1]["status"] == "fail"
     assert env.wave.passed_heads() == []
 
 
@@ -379,6 +380,20 @@ def codex_local(e):
     (d / "codex-local.repos.json").write_text(json.dumps({"project-a": {
         "home": str(e.tmp / "home"), "launcher": "launcher.sh", "wt_parent": str(e.tmp / "wt"), "gh": "your-account/your-repo", "repo": e.repo}}))
     return load("codex_local_wave_test", str(d / "codex-local.py"))
+
+
+def test_open_refuses_when_open_prs_are_unreadable(env, monkeypatch):
+    queue = env.tmp / "queue.txt"
+    queue.write_text("7. [next] {pr=#11} has a PR\n")
+    bin_dir = env.tmp / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "gh").write_text("#!/bin/sh\nexit 1\n")
+    (bin_dir / "gh").chmod(0o755)
+    monkeypatch.setenv("PATH", "%s%s%s" % (bin_dir, os.pathsep, os.environ["PATH"]))
+    configure(env, queue_file=str(queue), gh_repo="your-account/your-repo")
+    with pytest.raises(env.wave.Refuse, match="open PRs of your-account/your-repo unreadable"):
+        env.wave.cmd_open(argparse.Namespace(id="w3", base=None, item=None, exclude=None, force=False, dry_run=False))
+    assert not os.path.exists(env.wave.wave_path("w3"))
 
 
 def test_codex_local_run_wave_needs_an_open_wave_of_its_repo_and_its_base(env, capsys):

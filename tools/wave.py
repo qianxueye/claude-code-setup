@@ -450,11 +450,16 @@ def cmd_open(a):
     sel = triage(src, lines, items, extra=a.item or [], exclude=a.exclude or []) if src else []
     if not src:
         print("wave: no queue_file configured; triage skipped (members join with codex-local run --wave or wave.py add)")
+    open_list = src.open_prs() if src else []
+    if open_list is None:  # unknown never counts as "no open PR": items with a PR would be listed to dispatch again
+        if not a.dry_run:
+            raise Refuse("open PRs of %s unreadable; nothing recorded (check gh auth and gh_repo)" % (CFG["gh_repo"] or "gh_repo (unset)"))
+        print("wave: dry run continues without open PRs", file=sys.stderr)
     if not a.dry_run:
         git("fetch", "-q", REMOTE, MAIN)
     base = out("rev-parse", (a.base or "%s/%s" % (REMOTE, MAIN)) + "^{commit}")
     wid = a.id or "w" + time.strftime("%Y%m%d-%H%M", time.gmtime())
-    prs = {p["number"]: p for p in (src.open_prs() or [])} if src else {}
+    prs = {p["number"]: p for p in open_list or []}
     now = time.time()
     w = {"id": wid, "repo": CFG["repo_key"], "base": base, "opened_at": iso(now), "state": "open", "closed_at": None, "members": [],
          "pending": [], "removed": [], "verify": []}
@@ -877,7 +882,7 @@ def verify(wid, delta=False):
            "runner": res.get("runner") or "", "log": log}
     if res.get("status") == "pass":
         rec["status"] = "pass"
-    elif res.get("status") == "fail" and not res.get("degraded") and (res.get("drop") or res.get("tests") or res.get("steps")):
+    elif res.get("status") == "fail" and not res.get("degraded") and (res.get("drop") or res.get("tests") or res.get("test_ids") or res.get("steps")):
         rec.update(status="fail", members=[by_n[str(d)] for d in res.get("drop") or [] if str(d) in by_n], tests=res.get("tests") or [],
                    test_ids=res.get("test_ids") or [], steps=res.get("steps") or [], reason=res.get("reason") or "")
     else:
