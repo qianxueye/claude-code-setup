@@ -539,13 +539,19 @@ def script_postmerge(main_files, branch_files):
         "cat \"$PM/note\"; echo 'post-merge checks passed'"]) + "\n"
 
 
+def worker_flags(args):
+    """Vitest worker cap that keeps min at or below max; flags the caller already passed are not repeated."""
+    given = lambda name: any(a == name or a.startswith(name + "=") for a in args)
+    return " ".join(f for f in ("" if given("--minWorkers") else "--minWorkers=1", "" if given("--maxWorkers") else "--maxWorkers=4") if f)
+
+
 def script_web(files, specs):
     related = [f[len("webadmin/"):] for f in files if re.match(r"^webadmin/(src/.*\.(ts|tsx)|tests/.*\.test\.(ts|tsx))$", f)]
     L = ["ensure_web", "cd webadmin || exit 1", "s=$(tick)", "echo '== npm run typecheck'", "npm run typecheck || exit 1",
          'echo "typecheck $(( $(tick) - s ))s"']
     if related:
         L += ["s=$(tick)", "echo '== vitest related'",
-              "npx vitest related --run --reporter=dot --passWithNoTests --testTimeout=60000 --maxWorkers=4 %s || exit 1" % " ".join(map(shlex.quote, related)),
+              "npx vitest related --run --reporter=dot --passWithNoTests --testTimeout=60000 %s %s || exit 1" % (worker_flags([]), " ".join(map(shlex.quote, related))),
               'echo "vitest related $(( $(tick) - s ))s"']
     if specs:
         L += ["ensure_chromium", "s=$(tick)", "echo '== build'", "npm run build || exit 1", "export E2E_PORT=$(free_port)",
@@ -565,7 +571,7 @@ def script_test(kind, args):
         return ("ensure_py\nJX=%s\n.venv/bin/python -m pytest %s %s; rc=$?\npython3 - \"$JX\" <<'NCPY'\n%sNCPY\n%sexit $rc\n"
                 % (jx, "" if given else '--junitxml="$JX"', a, JUNIT_SUM, "" if given else 'rm -f "$JX"\n'))
     if kind == "vitest":
-        return "ensure_web\ncd webadmin || exit 1\nnpx vitest run --maxWorkers=4 %s\n" % strip
+        return "ensure_web\ncd webadmin || exit 1\nnpx vitest run %s %s\n" % (worker_flags(args), strip)
     return ("ensure_web\nensure_chromium\ncd webadmin || exit 1\nnpm run build || exit 1\nexport E2E_PORT=$(free_port)\n"
             "npx playwright test %s\n" % strip)
 
