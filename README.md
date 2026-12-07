@@ -91,16 +91,18 @@ cp config/statusline.py ~/.claude/
 每台运行 Codex 的主机（本机和 `codex-local.hosts.json` 里的每个节点）都要有 `~/.codex/AGENTS.md`，Codex 把它当作所有运行的全局说明；设了 `CODEX_HOME` 的主机放到 `$CODEX_HOME/AGENTS.md`。只装这一个文件，不要改各仓库自己的 `AGENTS.md`。
 
 ```bash
-mkdir -p ~/.codex && cp config/codex/AGENTS.md ~/.codex/AGENTS.md
+mkdir -p ~/.codex && test ! -e ~/.codex/AGENTS.md && cp config/codex/AGENTS.md ~/.codex/AGENTS.md
 ```
 
 远端节点（`<节点>` 换成 `codex-local.hosts.json` 里的主机名）：
 
 ```bash
-ssh <节点> 'mkdir -p ~/.codex' && scp config/codex/AGENTS.md <节点>:.codex/AGENTS.md
+ssh <节点> 'mkdir -p ~/.codex && test ! -e ~/.codex/AGENTS.md' && scp config/codex/AGENTS.md <节点>:.codex/AGENTS.md
 ```
 
-装好后用 `shasum -a 256` 核对各主机上的副本与仓库里的文件一致。`config/codex/AGENTS.md` 更新后，每台主机都要重新装一次。
+两条命令只在目标文件还不存在时复制；目标已存在时不复制，并以非零状态退出。这时先备份原文件（例如 `cp -p ~/.codex/AGENTS.md ~/.codex/AGENTS.md.bak`），把其中要保留的规则合并进新文件，再替换。
+
+装好后用 `shasum -a 256` 核对各主机上的副本与仓库里的文件一致。`config/codex/AGENTS.md` 更新后，每台主机都要按同样的方法重新装一次：先备份旧文件，再替换。
 
 ### 注册 main-merge-guard 和 role-autoregister
 
