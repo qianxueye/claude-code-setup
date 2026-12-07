@@ -88,7 +88,7 @@ class Env(unittest.TestCase):
         """Create a PR head branch on origin from the current main and describe it to the gh stub."""
         git(self.clone, "push", "-q", "origin", "main:refs/heads/" + head_branch)
         sha = git(self.clone, "rev-parse", "main")
-        json.dump({"headRefName": head_branch, "headRefOid": sha, "baseRefName": "main"}, open(self.pr_json, "w"))
+        json.dump({"headRefName": head_branch, "headRefOid": sha, "baseRefName": "main", "isCrossRepository": False}, open(self.pr_json, "w"))
 
 
 class CollectTests(Env):
@@ -107,13 +107,45 @@ class CollectTests(Env):
         self.commit("pr side")
         git(self.clone, "push", "-q", "origin", "other:pr-branch")
         pr_sha = git(self.clone, "rev-parse", "other")
-        json.dump({"headRefName": "pr-branch", "headRefOid": pr_sha, "baseRefName": "main"}, open(self.pr_json, "w"))
+        json.dump({"headRefName": "pr-branch", "headRefOid": pr_sha, "baseRefName": "main", "isCrossRepository": False}, open(self.pr_json, "w"))
         git(self.clone, "checkout", "-q", "main")
         self.feature()
         r = self.run_tool("--branch", "feat", "--into-pr", "9", "--tests", "tests/test_a.py")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("fast-forward", r.stderr)
         self.assertEqual(self.remote_has("pr-branch"), pr_sha)
+
+    def test_plus_prefixed_branch_is_not_a_force_refspec(self):
+        git(self.clone, "push", "-q", "origin", "main:refs/heads/plusb")
+        git(self.clone, "checkout", "-q", "-b", "+plusb")
+        self.write("src/a.py", "X = 2\n")
+        self.commit("change")
+        r = self.run_tool("--branch", "+plusb", "--new", "--title", "标题", "--body-file", "-", "--tests", "tests/test_a.py", stdin="正文")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.remote_has("plusb"), git(self.clone, "rev-parse", "main"))
+        self.assertEqual(self.remote_has("+plusb"), git(self.clone, "rev-parse", "HEAD"))
+
+    def test_cross_repository_pr_refused(self):
+        self.open_pr()
+        info = json.load(open(self.pr_json))
+        info.update(isCrossRepository=True, headRepositoryOwner={"login": "someone"})
+        json.dump(info, open(self.pr_json, "w"))
+        self.feature()
+        r = self.run_tool("--branch", "feat", "--into-pr", "9", "--tests", "tests/test_a.py")
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("another repository", r.stderr)
+        self.assertEqual(self.remote_has("pr-branch"), git(self.clone, "rev-parse", "main"))
+
+    def test_conftest_change_maps_to_directory_tests(self):
+        self.write("tests/conftest.py", "import pytest\n")
+        self.commit("fixture base")
+        git(self.clone, "push", "-q", "origin", "main")
+        git(self.clone, "checkout", "-q", "-b", "feat")
+        self.write("tests/conftest.py", "import pytest\nX = 1\n")
+        self.commit("fixture change")
+        r = self.run_tool("--branch", "feat", "--new", "--title", "标题", "--body-file", "-", stdin="正文")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("node test --clean pytest tests/test_a.py\n", self.calls())
 
     def test_dirty_tree_refused(self):
         self.open_pr()
@@ -201,7 +233,7 @@ class CollectTests(Env):
         self.assertEqual(self.run_tool(*a).returncode, 0)
         self.assertEqual(self.calls().count("task-update"), 0)
         first = git(self.origin, "rev-parse", "pr-branch")
-        json.dump({"headRefName": "pr-branch", "headRefOid": first, "baseRefName": "main"}, open(self.pr_json, "w"))
+        json.dump({"headRefName": "pr-branch", "headRefOid": first, "baseRefName": "main", "isCrossRepository": False}, open(self.pr_json, "w"))
         r = self.run_tool(*a)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(git(self.origin, "rev-parse", "pr-branch"), first)

@@ -19,6 +19,7 @@ DEFAULTS = {
     "COLLECT_CODEX_LOCAL": "/usr/bin/python3 %s/codex-local.py" % TOOLS,
     "COLLECT_RECORDS": "/usr/bin/python3 %s/records.py" % TOOLS,
 }
+TEST_FILE = re.compile(r"(test_.*|.*_test)\.py$")
 CJK = re.compile("[一-鿿]")
 DRY = False
 
@@ -70,7 +71,15 @@ def load_config(key):
 def source_tests(base, branch, tests_dir):
     """Changed test files plus tests that import a changed source module."""
     changed = git("diff", "--name-only", "%s...%s" % (base, branch)).splitlines()
-    found = {f for f in changed if f.startswith(tests_dir + "/") and f.endswith(".py") and os.path.exists(f)}
+    found = set()
+    for f in changed:
+        if not (f.startswith(tests_dir + "/") and f.endswith(".py") and os.path.exists(f)):
+            continue
+        if TEST_FILE.match(os.path.basename(f)):
+            found.add(f)
+        else:
+            d = os.path.dirname(f) + "/"
+            found.update(t for t in git("ls-files", d).splitlines() if TEST_FILE.match(os.path.basename(t)) and os.path.exists(t))
     for f in changed:
         if not f.endswith(".py") or f.startswith(tests_dir + "/") or not os.path.exists(f):
             continue
@@ -158,7 +167,10 @@ def publish(args):
     pr_branch = pr_head = None
     existing = None
     if args.into_pr:
-        info = json.loads(run(gh + ["pr", "view", str(args.into_pr), "--json", "headRefName,headRefOid,baseRefName"], net=True))
+        info = json.loads(run(gh + ["pr", "view", str(args.into_pr), "--json", "headRefName,headRefOid,baseRefName,isCrossRepository,headRepositoryOwner"], net=True))
+        if info.get("isCrossRepository") is not False:
+            owner = (info.get("headRepositoryOwner") or {}).get("login", "unknown")
+            raise Stop("PR #%d head lives in another repository (%s); publish to it directly" % (args.into_pr, owner))
         pr_branch, base_name = info["headRefName"], info["baseRefName"]
         git("fetch", "origin", pr_branch, base_name, net=True)
         pr_head = git("rev-parse", "origin/" + pr_branch)
@@ -193,7 +205,8 @@ def publish(args):
         if not pushed:
             run(["git", "push", "origin", "%s:refs/heads/%s" % (head, pr_branch)], write=True, net=True)
     else:
-        run(["git", "push", "-u", "origin", args.branch], write=True, net=True)
+        run(["git", "push", "origin", "%s:refs/heads/%s" % (head, args.branch)], write=True, net=True)
+        run(["git", "branch", "--set-upstream-to=origin/" + args.branch, args.branch], check=False, write=True)
         if existing:
             num, url = existing["number"], existing["url"]
         else:
