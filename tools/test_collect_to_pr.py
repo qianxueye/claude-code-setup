@@ -41,11 +41,14 @@ class Env(unittest.TestCase):
         self.cfg = t + "/cfg.json"
         open(self.cfg, "w").write(json.dumps({"*": {"pr_text_chinese": True}, "atc": {"queue_record": "task-queue-test"}, "plain": {}}))
         self.stub("gh", 'echo "gh $*" >> "$LOG"\n'
-                  'case "$1 $2" in "pr view") cat "$PRJSON";; "pr create") cat >/dev/null; echo https://example.test/o/r/pull/77;; "pr list") cat "$LISTJSON";; esac')
+                  'case "$1 $2" in "pr view") cat "$PRJSON";; "pr create") cat >"$LOG.body"; echo https://example.test/o/r/pull/77;; "pr list") case "$*" in *--head*) cat "$LISTJSON";; *) cat "$OPENJSON";; esac;; esac')
         self.stub("node-check", 'echo "node $*" >> "$LOG"')
         self.stub("codex-local", 'echo "codex $*" >> "$LOG"')
-        self.stub("records", 'echo "records $*" >> "$LOG"\n[ "$1" = get ] && cat "$QFILE"; exit 0')
-        self.env = dict(os.environ, LOG=self.log, PRJSON=self.pr_json, LISTJSON=self.list_json, COLLECT_CONFIG=self.cfg, COLLECT_RETRY_DELAYS="0,0,0", QFILE=self.queue_file,
+        self.open_json = t + "/open.json"
+        self.ruling_file = t + "/ruling.json"
+        open(self.open_json, "w").write("[]")
+        self.stub("records", 'echo "records $*" >> "$LOG"\n[ "$1" = get ] && { case "$2" in rul-*) cat "$RFILE" || exit 1;; *) cat "$QFILE";; esac; }; exit 0')
+        self.env = dict(os.environ, LOG=self.log, PRJSON=self.pr_json, LISTJSON=self.list_json, OPENJSON=self.open_json, RFILE=self.ruling_file, COLLECT_CONFIG=self.cfg, COLLECT_RETRY_DELAYS="0,0,0", QFILE=self.queue_file,
                         COLLECT_GH=self.bin + "/gh", COLLECT_NODE_CHECK=self.bin + "/node-check",
                         COLLECT_CODEX_LOCAL=self.bin + "/codex-local", COLLECT_RECORDS=self.bin + "/records")
 
@@ -91,6 +94,207 @@ class Env(unittest.TestCase):
         json.dump({"headRefName": head_branch, "headRefOid": sha, "baseRefName": "main", "isCrossRepository": False}, open(self.pr_json, "w"))
 
 
+class OpeningRuleTests(Env):
+    """--new decides from open PRs and ancestry; the gh stub serves open.json for the open-PR listing."""
+
+    def push_pr(self, num, branch, base="main", parent=None):
+        """Commit on top of parent (a local branch) as `branch`, push it and return its open-PR entry."""
+        git(self.clone, "checkout", "-q", "-b", branch, parent or "main")
+        self.write("src/%s.py" % branch.replace("-", "_"), "V = 1\n")
+        self.commit(branch)
+        git(self.clone, "push", "-q", "origin", branch)
+        return {"number": num, "headRefName": branch, "headRefOid": git(self.clone, "rev-parse", branch), "baseRefName": base}
+
+    def set_open(self, *prs):
+        json.dump(list(prs), open(self.open_json, "w"))
+
+    def new(self, *extra, repo="atc"):
+        return self.run_tool("--branch", "feat", "--new", "--title", "标题", "--body-file", "-", "--tests", "tests/test_a.py", *extra, stdin="正文", repo=repo)
+
+    def child(self, parent):
+        git(self.clone, "checkout", "-q", "-b", "feat", parent)
+        self.write("src/feat.py", "F = 1\n")
+        self.commit("feat")
+
+    def set_cfg(self, mode):
+        json.dump({"*": {"pr_text_chinese": True, "followup_mode": mode}}, open(self.cfg, "w"))
+
+    def slug(self):
+        return os.path.basename(os.path.dirname(self.origin)) + "/origin"
+
+    def set_ruling(self, decided_by="owner", text=None, kind="ruling", decision="批准1"):
+        text = text or "PR %s#50 may stack" % self.slug()
+        json.dump({"kind": kind, "decision": decision, "data": {"decided_by": decided_by, "application": text}}, open(self.ruling_file, "w"))
+
+    def test_root_branch_opens_against_default(self):
+        self.feature()
+        r = self.new()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("decision: root package", r.stdout)
+        self.assertIn("--base main", self.calls())
+
+    def test_root_branch_with_other_base_refused(self):
+        self.feature()
+        r = self.new("--base", "dev")
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("opens against main", r.stderr)
+
+    def test_follow_up_of_root_pr_forces_base(self):
+        self.set_open(self.push_pr(50, "root-a"))
+        self.child("root-a")
+        r = self.new()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("single follow-up of #50", r.stdout)
+        self.assertIn("--base root-a", self.calls())
+        self.assertEqual(self.new("--base", "main").returncode, 3)
+
+    def test_second_follow_up_refused_naming_first(self):
+        a = self.push_pr(50, "root-a")
+        git(self.clone, "checkout", "-q", "main")
+        b = self.push_pr(51, "follow-1", base="root-a", parent="root-a")
+        self.set_open(a, b)
+        self.child("root-a")
+        r = self.new()
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("#50 already has the follow-up #51", r.stderr)
+        self.assertIn("--into-pr 51", r.stderr)
+        self.assertEqual(self.remote_has("feat"), "")
+
+    def test_branch_on_stacked_pr_refused_to_fold(self):
+        a = self.push_pr(50, "root-a")
+        b = self.push_pr(51, "follow-1", base="root-a", parent="root-a")
+        self.set_open(a, b)
+        self.child("follow-1")
+        r = self.new()
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("stacked PR #51", r.stderr)
+        self.assertIn("--into-pr 51", r.stderr)
+
+    def test_after_merge_mode_refused(self):
+        self.set_cfg("after_merge")
+        self.set_open(self.push_pr(50, "root-a"))
+        self.child("root-a")
+        r = self.new()
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("after #50 merges", r.stderr)
+
+    def test_unknown_mode_is_a_config_error(self):
+        self.set_cfg("sideways")
+        self.feature()
+        self.assertEqual(self.new().returncode, 2)
+
+    def test_owner_ruling_allows_stack_and_marks_body(self):
+        a = self.push_pr(50, "root-a")
+        b = self.push_pr(51, "follow-1", base="root-a", parent="root-a")
+        self.set_open(a, b)
+        self.child("follow-1")
+        self.set_ruling(text="stack on %s#51 is fine" % self.slug())
+        r = self.new("--owner-ruling", "rul-x")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--base follow-1", self.calls())
+        self.assertIn("stacked on #51 under rul-x", r.stdout)
+        self.assertEqual(open(self.log + ".body").read().rstrip("\n").splitlines()[-1], "Opened under rul-x")
+
+    def test_ruling_line_follows_queue_line(self):
+        a = self.push_pr(50, "root-a")
+        b = self.push_pr(51, "follow-1", base="root-a", parent="root-a")
+        self.set_open(a, b)
+        self.child("follow-1")
+        self.set_ruling(text="%s#51" % self.slug())
+        r = self.new("--owner-ruling", "rul-x", "--queue", "5")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(open(self.log + ".body").read().strip().splitlines()[-3:], ["Queue: 5", "", "Opened under rul-x"])
+
+    def test_owner_ruling_must_be_owner_and_name_the_pr(self):
+        self.set_open(self.push_pr(50, "root-a"))
+        self.set_cfg("after_merge")
+        self.child("root-a")
+        self.set_ruling(decided_by="main-session")
+        r = self.new("--owner-ruling", "rul-x")
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("not an Owner decision", r.stderr)
+        self.set_ruling(text="mentions #5 and #500 only")
+        r = self.new("--owner-ruling", "rul-x")
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("does not mention", r.stderr)
+        os.remove(self.ruling_file)
+        self.assertEqual(self.new("--owner-ruling", "rul-x").returncode, 3)
+
+    def test_owner_rejection_does_not_authorize_stack(self):
+        self.set_open(self.push_pr(50, "root-a"))
+        self.set_cfg("after_merge")
+        self.child("root-a")
+        self.set_ruling(decision="退回")
+        r = self.new("--owner-ruling", "rul-x")
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("not an affirmative ruling", r.stderr)
+        self.set_ruling(kind="deferred")
+        self.assertEqual(self.new("--owner-ruling", "rul-x").returncode, 3)
+        self.assertEqual(self.remote_has("feat"), "")
+
+    def test_ruling_for_another_repository_does_not_authorize_stack(self):
+        self.set_open(self.push_pr(50, "root-a"))
+        self.set_cfg("after_merge")
+        self.child("root-a")
+        self.set_ruling(text="elsewhere/other#50 and bare #50")
+        r = self.new("--owner-ruling", "rul-x")
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("does not mention", r.stderr)
+
+    def test_fold_suggestion_is_shell_quoted(self):
+        a = self.push_pr(50, "root-a")
+        b = self.push_pr(51, "follow-1", base="root-a", parent="root-a")
+        self.set_open(a, b)
+        git(self.clone, "checkout", "-q", "-b", "feat;touch$x", "follow-1")
+        self.write("src/feat.py", "F = 1\n")
+        self.commit("feat")
+        r = self.run_tool("--branch", "feat;touch$x", "--new", "--title", "标题", "--body-file", "-", "--tests", "tests/test_a.py", stdin="正文")
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("--branch 'feat;touch$x' --into-pr 51", r.stderr)
+
+    def test_ancestor_already_on_main_is_ignored(self):
+        git(self.clone, "checkout", "-q", "-b", "merged")
+        self.write("src/m.py", "M = 1\n")
+        self.commit("merged work")
+        entry = {"number": 40, "headRefName": "merged", "headRefOid": git(self.clone, "rev-parse", "merged"), "baseRefName": "main"}
+        git(self.clone, "checkout", "-q", "main")
+        git(self.clone, "merge", "-q", "--ff-only", "merged")
+        git(self.clone, "push", "-q", "origin", "main")
+        self.set_open(entry)
+        self.child("main")
+        r = self.new()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("decision: root package", r.stdout)
+
+    def test_two_unchained_ancestors_refused(self):
+        a = self.push_pr(50, "root-a")
+        b = self.push_pr(51, "root-b")
+        self.set_open(a, b)
+        git(self.clone, "checkout", "-q", "-b", "feat", "root-a")
+        git(self.clone, "merge", "-q", "--no-edit", "root-b")
+        r = self.new()
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("heads of #50 and #51", r.stderr)
+
+    def test_dry_run_prints_decision_and_writes_nothing(self):
+        self.set_open(self.push_pr(50, "root-a"))
+        self.child("root-a")
+        r = self.new("--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("single follow-up of #50", r.stdout)
+        self.assertNotIn("pr create", self.calls())
+        self.assertEqual(self.remote_has("feat"), "")
+
+    def test_rerun_with_own_open_pr_skips_rule(self):
+        a = self.push_pr(50, "root-a")
+        self.set_open(a, {"number": 77, "headRefName": "feat", "headRefOid": "0" * 40, "baseRefName": "root-a"})
+        self.child("root-a")
+        json.dump([{"number": 77, "url": "https://example.test/o/r/pull/77"}], open(self.list_json, "w"))
+        r = self.new()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("decision:", r.stdout)
+
+
 class CollectTests(Env):
     def test_fast_forward_into_existing_pr(self):
         self.open_pr()
@@ -124,6 +328,7 @@ class CollectTests(Env):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.remote_has("plusb"), git(self.clone, "rev-parse", "main"))
         self.assertEqual(self.remote_has("+plusb"), git(self.clone, "rev-parse", "HEAD"))
+        self.assertEqual(git(self.clone, "rev-parse", "--abbrev-ref", "+plusb@{u}"), "origin/+plusb")
 
     def test_cross_repository_pr_refused(self):
         self.open_pr()

@@ -1,6 +1,8 @@
 #!/usr/bin/python3
 """Publish a collected local branch into a PR: tests, push, PR, retire runs, optional queue line.
 
+--new opens a PR only where open PRs and git ancestry allow it (decide_new); --owner-ruling lifts the stacked-follow-up refusals.
+
 Exit codes: 2 usage or config, 3 precondition, 4 tests failed, 5 publish failed, 6 after-publish step failed.
 """
 import argparse
@@ -60,12 +62,91 @@ def git(*args, check=True, net=False):
 def load_config(key):
     path = os.environ.get("COLLECT_CONFIG") or os.path.join(TOOLS, "collect-to-pr.json")
     cfg = {"pr_text_chinese": False, "tests_dir": "tests", "default_base": "main",
-           "marker_dirs": ["targeted-ok", "preflight-ok"], "queue_record": None}
+           "marker_dirs": ["targeted-ok", "preflight-ok"], "queue_record": None, "followup_mode": "single_stack"}
     if os.path.exists(path):
         data = json.load(open(path, encoding="utf-8"))
         cfg.update(data.get("*", {}))
         cfg.update(data.get(key, {}))
     return cfg
+
+
+def is_ancestor(a, b):
+    rc = subprocess.run(["git", "merge-base", "--is-ancestor", a, b], capture_output=True).returncode
+    if rc not in (0, 1):
+        raise Stop("cannot compare %s and %s (git exit %d)" % (a[:7], b[:7], rc))
+    return rc == 0
+
+
+def origin_slug():
+    """Return the owner/name slug of the push remote origin, parsed from its URL."""
+    url = git("remote", "get-url", "--push", "origin")
+    parts = [x for x in re.split(r"[/:]", re.sub(r"\.git/?$", "", url.rstrip("/"))) if x]
+    if len(parts) < 2:
+        raise Stop("cannot read an owner/name slug from origin %s" % url)
+    return "/".join(parts[-2:])
+
+
+def check_ruling(rid, pr_num):
+    """Raise Stop unless record rid is an affirmative Owner ruling that names this repository's PR as owner/name#N."""
+    p = subprocess.run(tool("COLLECT_RECORDS") + ["get", rid], capture_output=True, text=True)
+    try:
+        rec = json.loads(p.stdout)
+    except ValueError:
+        raise Stop("owner ruling %s cannot be read" % rid)
+    if p.returncode or (rec.get("data") or {}).get("decided_by") != "owner":
+        raise Stop("owner ruling %s is not an Owner decision" % rid)
+    if rec.get("kind") != "ruling" or not str(rec.get("decision") or "").startswith("批准"):
+        raise Stop("owner ruling %s is not an affirmative ruling record" % rid)
+    slug = origin_slug()
+    if not re.search(r"(?<![\w./-])%s#%d(?!\d)" % (re.escape(slug), pr_num), json.dumps(rec, ensure_ascii=False), re.I):
+        raise Stop("owner ruling %s does not mention %s#%d" % (rid, slug, pr_num))
+
+
+def fold_cmd(args, n):
+    return shlex.join(["collect-to-pr.py", "--repo", args.repo, "--branch", args.branch, "--into-pr", str(n)])
+
+
+def decide_new(args, cfg, gh, head):
+    """Return (base branch, decision text, ruling id or None) for --new from open PRs and ancestry; raise Stop when it must fold or wait."""
+    default = cfg["default_base"]
+    mode = cfg["followup_mode"]
+    if mode not in ("single_stack", "after_merge"):
+        raise Stop("followup_mode %r is neither single_stack nor after_merge" % mode, 2)
+    prs = [p for p in json.loads(run(gh + ["pr", "list", "--state", "open", "--limit", "300", "--json",
+                                           "number,headRefName,headRefOid,baseRefName"], net=True) or "[]")
+           if p["headRefName"] != args.branch]
+    missing = [p["headRefName"] for p in prs if subprocess.run(["git", "cat-file", "-e", p["headRefOid"] + "^{commit}"], capture_output=True).returncode]
+    if missing:
+        run(["git", "fetch", "origin", *missing], check=False)
+    have = [p for p in prs if subprocess.run(["git", "cat-file", "-e", p["headRefOid"] + "^{commit}"], capture_output=True).returncode == 0]
+    anc = [p for p in have if is_ancestor(p["headRefOid"], head) and not is_ancestor(p["headRefOid"], "origin/" + default)]
+    near = next((a for a in anc if all(b is a or is_ancestor(b["headRefOid"], a["headRefOid"]) for b in anc)), None)
+    if anc and not near:
+        a, b = next((a, b) for a in anc for b in anc if a["number"] < b["number"] and not is_ancestor(a["headRefOid"], b["headRefOid"]) and not is_ancestor(b["headRefOid"], a["headRefOid"]))
+        raise Stop("branch contains the heads of #%d and #%d, which are not on one chain; rebuild it on one of them" % (a["number"], b["number"]))
+    if not near:
+        if args.base and args.base != default:
+            raise Stop("no open PR is under this branch, so it opens against %s; drop --base %s" % (default, args.base))
+        return default, "root package, opens against %s" % default, None
+    n, ref = near["number"], near["headRefName"]
+    fold = "fold it into #%d: %s" % (n, fold_cmd(args, n))
+    if near["baseRefName"] != default:
+        problem = "branch is built on stacked PR #%d; %s" % (n, fold)
+    elif mode == "after_merge":
+        problem = "branch is built on open PR #%d; open it from %s after #%d merges" % (n, default, n)
+    else:
+        other = next((p for p in prs if p["baseRefName"] == ref), None)
+        if other:
+            problem = ("#%d already has the follow-up #%d; rebuild the branch on its head and fold with: %s"
+                       % (n, other["number"], fold_cmd(args, other["number"])))
+        else:
+            if args.base and args.base != ref:
+                raise Stop("this branch opens as the follow-up of #%d against %s; drop --base %s" % (n, ref, args.base))
+            return ref, "single follow-up of #%d, opens against %s" % (n, ref), None
+    if args.owner_ruling:
+        check_ruling(args.owner_ruling, n)
+        return ref, "stacked on #%d under %s" % (n, args.owner_ruling), args.owner_ruling
+    raise Stop(problem)
 
 
 def source_tests(base, branch, tests_dir):
@@ -139,6 +220,7 @@ def main():
     ap.add_argument("--title")
     ap.add_argument("--body-file")
     ap.add_argument("--base")
+    ap.add_argument("--owner-ruling", help="record id of an Owner decision naming the PR this branch may stack on")
     ap.add_argument("--queue")
     ap.add_argument("--retire", action="append", default=[])
     ap.add_argument("--tests", nargs="+", default=["auto"])
@@ -164,7 +246,7 @@ def publish(args):
     if git("status", "--porcelain"):
         raise Stop("working tree is not clean")
     gh = tool("COLLECT_GH")
-    pr_branch = pr_head = None
+    pr_branch = pr_head = ruling = None
     existing = None
     if args.into_pr:
         info = json.loads(run(gh + ["pr", "view", str(args.into_pr), "--json", "headRefName,headRefOid,baseRefName,isCrossRepository,headRepositoryOwner"], net=True))
@@ -176,9 +258,13 @@ def publish(args):
         pr_head = git("rev-parse", "origin/" + pr_branch)
     else:
         base_name = args.base or cfg["default_base"]
-        git("fetch", "origin", base_name, net=True)
+        git("fetch", "origin", cfg["default_base"], net=True)
         found = json.loads(run(gh + ["pr", "list", "--head", args.branch, "--state", "open", "--json", "number,url"], net=True) or "[]")
         existing = found[0] if found else None
+        if args.new and not existing and not getattr(args, "skip_stack_rule", False):
+            base_name, decision, ruling = decide_new(args, cfg, gh, head)
+            print("collect-to-pr: decision: " + decision)
+        git("fetch", "origin", base_name, net=True)
     base = "origin/" + base_name
     pushed = False
     if args.into_pr:
@@ -199,6 +285,8 @@ def publish(args):
                 raise Stop("queue line %s does not carry {pr=new}: %s" % (args.queue, line))
             if not re.search(r"^Queue:\s*%s\b" % re.escape(args.queue), body, re.M):
                 body = body.rstrip("\n") + "\n\nQueue: %s\n" % args.queue
+    if body is not None and ruling:
+        body = body.rstrip("\n") + "\n\nOpened under %s\n" % ruling
     tests = ensure_tests(args, cfg, base, head)
     if args.into_pr:
         num, url = args.into_pr, "(existing PR)"
