@@ -1225,6 +1225,73 @@ class FileSwitchHardening(Base):
         self.assertEqual((seen[0][0].parent.resolve(), seen[0][1]), (out.parent.resolve(), 0))
         self.assertEqual([p.name for p in out.parent.iterdir()], ["copy.sqlite3"])
 
+    def test_bulk_switch_still_reports_a_file_edited_during_the_switch(self):
+        f = pathlib.Path(self.tmp.name) / "s7.md"
+        f.write_text("edited later", encoding="utf-8")
+        with self.assertRaises(self.records.FileGuard) as ctx:
+            self.records.switch_to_generated(f, b"original", "generated", [])
+        kept = [p for p in f.parent.iterdir() if p.name.startswith(".displaced-")]
+        self.assertEqual([p.read_text(encoding="utf-8") for p in kept], ["edited later"])
+        self.assertIn(str(kept[0]), str(ctx.exception))
+
+    def test_refused_publish_names_the_displaced_file_when_it_cannot_be_restored(self):
+        f = pathlib.Path(self.tmp.name) / "s2.md"
+        f.write_text("edited", encoding="utf-8")
+        real_stat, real_fstat = os.stat, os.fstat
+
+        def loose_stat(path, *a, **k):
+            st = real_stat(path, *a, **k)
+            return os.stat_result((0o100644,) + tuple(st)[1:]) if ".tmp-" in str(path) else st
+
+        def loose_fstat(fd):
+            return os.stat_result((0o100644,) + tuple(real_fstat(fd))[1:])
+        with self.no_links(), unittest.mock.patch("os.stat", loose_stat), unittest.mock.patch("os.fstat", loose_fstat), \
+                self.assertRaises(self.records.FileGuard) as ctx:
+            self.records.switch_to_generated(f, b"edited", "generated")
+        kept = [p for p in f.parent.iterdir() if p.name.startswith(".displaced-")]
+        self.assertEqual([p.read_text(encoding="utf-8") for p in kept], ["edited"])
+        self.assertIn(str(kept[0]), str(ctx.exception))
+
+    def test_copy_publish_without_exclusive_rename_completes_or_leaves_the_named_file(self):
+        d = pathlib.Path(self.tmp.name) / "cp4"
+        d.mkdir()
+        src, dst = d / "src", d / "dst"
+        src.write_text("mine")
+        os.chmod(str(src), 0o400)
+        with self.no_links(), unittest.mock.patch.object(self.records, "exclusive_rename", lambda *a: False):
+            self.assertFalse(self.records.link_no_replace(src, dst))
+            self.assertEqual((dst.read_text(), os.stat(str(dst)).st_mode & 0o777), ("mine", 0o400))
+            with self.assertRaises(FileExistsError):
+                self.records.link_no_replace(src, dst)
+        self.assertEqual(sorted(p.name for p in d.iterdir()), ["dst", "src"])
+        dst2 = d / "dst2"
+        real, calls = os.fdopen, []
+
+        class Failing:
+            def __init__(self, f):
+                self.f = f
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                self.f.close()
+
+            def fileno(self):
+                return self.f.fileno()
+
+            def write(self, data):
+                raise OSError(errno.ENOSPC, "disk full")
+
+        def second_fails(fd, *a, **k):
+            calls.append(fd)
+            return real(fd, *a, **k) if len(calls) == 1 else Failing(real(fd, *a, **k))
+        with self.no_links(), unittest.mock.patch.object(self.records, "exclusive_rename", lambda *a: False), \
+                unittest.mock.patch("os.fdopen", second_fails), self.assertRaises(OSError) as ctx:
+            self.records.link_no_replace(src, dst2)
+        self.assertIn(str(dst2), str(ctx.exception))
+        self.assertEqual(sorted(p.name for p in d.iterdir()), ["dst", "dst2", "src"])
+
     def test_archive_unlink_reports_restore_failure_with_kept_path(self):
         src = pathlib.Path(self.tmp.name) / "a.md"
         src.write_text("edited", encoding="utf-8")

@@ -188,6 +188,31 @@ QUEUE = "\n".join([
 ])
 
 
+class QueueCompactRollback(Store):
+    def setUp(self):
+        super().setUp()
+        self.r.write_change(self.con, "task", "task-q", "add", self.r.task_payload(QUEUE, None), "test", "t")
+
+    def test_failed_commit_keeps_a_history_file_another_process_saved(self):
+        con, r = self.con, self.r
+
+        class Proxy:
+            def __getattr__(self, name):
+                return getattr(con, name)
+
+            def execute(self, sql, *a):
+                if sql == "COMMIT":
+                    h = r.record_path("task", "task-q-history")
+                    os.chmod(str(h), 0o600)
+                    h.unlink()
+                    h.write_text("another process")
+                    raise r.sqlite3.OperationalError("disk I/O error")
+                return con.execute(sql, *a)
+        with self.assertRaises(r.sqlite3.OperationalError):
+            self.r.queue_compact(Proxy(), "task-q", apply=True, actor="test")
+        self.assertEqual(r.record_path("task", "task-q-history").read_text(), "another process")
+
+
 @unittest.skipUnless((TOOLS / "atc-reconcile.py").exists() and (TOOLS / "train_followups.py").exists(),
                      "needs the queue watch tools next to records.py")
 class QueueCompact(Store):
@@ -217,25 +242,6 @@ class QueueCompact(Store):
                       "4 | 11-27 08:1xZ (c): older first"):
             self.assertIn(moved + "\n", hist)
         self.assertEqual(self.r.queue_compact(self.con, "task-q", apply=True)["lines_compacted"], 0)
-
-    def test_failed_commit_keeps_a_history_file_another_process_saved(self):
-        con, r = self.con, self.r
-
-        class Proxy:
-            def __getattr__(self, name):
-                return getattr(con, name)
-
-            def execute(self, sql, *a):
-                if sql == "COMMIT":
-                    h = r.record_path("task", "task-q-history")
-                    os.chmod(str(h), 0o600)
-                    h.unlink()
-                    h.write_text("another process")
-                    raise r.sqlite3.OperationalError("disk I/O error")
-                return con.execute(sql, *a)
-        with self.assertRaises(r.sqlite3.OperationalError):
-            self.r.queue_compact(Proxy(), "task-q", apply=True, actor="test")
-        self.assertEqual(r.record_path("task", "task-q-history").read_text(), "another process")
 
     def test_an_update_landing_before_the_lock_is_kept(self):
         def concurrent():

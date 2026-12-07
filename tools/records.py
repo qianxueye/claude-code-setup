@@ -754,9 +754,7 @@ def link_no_replace(src, dst):
                 if os.fstat(f.fileno()).st_mode & 0o077:
                     raise SystemExit(loose)
                 f.write(data)
-        except BaseException as e:
-            if isinstance(e, SystemExit):
-                raise
+        except Exception as e:
             raise OSError(getattr(e, "errno", None) or errno.EIO,
                           "%s was created but not completed (%s); it is left in place" % (dst, e))
         return False
@@ -806,7 +804,7 @@ def keep_private(path, text):
 def switch_to_generated(path, raw, text, kept=None):
     """Replace path by generated text; a displaced file whose bytes are not raw is kept and named in a FileGuard.
 
-    With a kept list the displaced file is always kept and its name appended, as a writer may still hold it open.
+    With a kept list the displaced file is never unlinked and its name is appended, as a writer may still hold it open.
     """
     aside = path.with_name(".displaced-%d-%s-%s" % (os.getpid(), os.urandom(4).hex(), path.name))
     try:
@@ -817,7 +815,7 @@ def switch_to_generated(path, raw, text, kept=None):
         write_readonly(path, text, exclusive=True)
     except FileExistsError:
         raise FileGuard("%s was recreated during the switch%s" % (path, "; the earlier file is kept as %s" % aside if aside else ""))
-    except Exception as e:
+    except (Exception, SystemExit) as e:
         if aside is None:
             raise FileGuard("%s was not written: %s" % (path, e))
         try:
@@ -832,12 +830,12 @@ def switch_to_generated(path, raw, text, kept=None):
         raise FileGuard("%s was not written (%s); the earlier file is restored" % (path, e))
     if aside is None:
         return
+    if aside.read_bytes() != raw:
+        raise FileGuard("%s changed during the switch; the edited file is kept as %s" % (path, aside))
     if kept is not None:
         kept.append(str(aside))
-    elif aside.read_bytes() == raw:
-        os.unlink(str(aside))
     else:
-        raise FileGuard("%s changed during the switch; the edited file is kept as %s" % (path, aside))
+        os.unlink(str(aside))
 
 
 def id_problem(kind, rid):
