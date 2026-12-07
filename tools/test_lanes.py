@@ -185,3 +185,50 @@ def test_usage_threshold(tmp_path, capsys):
     f.write_text(json.dumps({"rate_limits": {"seven_day": {"used_percentage": "unknown"}}}))
     assert usage.main(["x", str(f), "85"]) == 2
     assert usage.main(["x", str(tmp_path / "none.json"), "85"]) == 2
+
+
+def test_invalid_nested_usage_falls_back_to_root_reading(tmp_path, capsys):
+    f = tmp_path / "rate.json"
+    for bad in (None, "unknown"):
+        f.write_text(json.dumps({"rate_limits": {"seven_day": {"used_percentage": bad}}, "seven_day": {"used_percentage": 86.5}}))
+        assert usage.main(["x", str(f), "85"]) == 3
+
+
+def test_malformed_registry_entries_are_listed_as_unverified(tmp_path, capsys, monkeypatch):
+    point_guard_at(tmp_path, monkeypatch)
+    (tmp_path / "roles.json").write_text(json.dumps({"roles": {"closeout": {"session": "s1"}, "bad-list": {"session": ["x"]},
+                                                                 "no-session": {"note": 1}, "plain": "s9"}}))
+    assert wind.main(["--dry-run"], now=NOW) == 0
+    out = capsys.readouterr().out
+    assert "closeout (session s1)" in out
+    assert "UNVERIFIED recipients" in out and "bad-list, no-session, plain" in out
+
+
+def test_overwrite_keeps_the_old_record_when_the_write_fails(tmp_path, monkeypatch):
+    point_guard_at(tmp_path, monkeypatch)
+    target = tmp_path / "resume.txt"
+    target.write_text("my notes")
+    real_open = open
+
+    class Failing:
+        def __init__(self, f):
+            self.f = f
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.f.close()
+
+        def write(self, text):
+            raise OSError("no space left")
+
+    monkeypatch.setattr(wind, "open", lambda p, m="r": Failing(real_open(p, m)) if str(p).startswith(str(target)) else real_open(p, m), raising=False)
+    assert wind.main(["--apply", "--overwrite", "--resume-file", str(target)], now=NOW) == 2
+    assert target.read_text() == "my notes"
+    assert sorted(os.listdir(tmp_path)).count("resume.txt") == 1 and not [n for n in os.listdir(tmp_path) if ".tmp." in n]
+
+
+def test_title_marker_rejects_underscore_prefix():
+    assert reg.role_from_title("backup_lane: closeout checklist") == ""
+    assert reg.role_from_title("Project lane: closeout") == "closeout"

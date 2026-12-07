@@ -18,7 +18,10 @@ def main(argv):
             doc = json.load(f)
         for holder in (doc.get("rate_limits"), doc):
             week = holder.get("seven_day") if isinstance(holder, dict) else None
-            v = float(week["used_percentage"]) if isinstance(week, dict) and "used_percentage" in week else None
+            try:
+                v = float(week["used_percentage"]) if isinstance(week, dict) and "used_percentage" in week else None
+            except (ValueError, TypeError):
+                v = None
             if v is not None and math.isfinite(v):
                 pct = v
                 break

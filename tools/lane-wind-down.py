@@ -103,9 +103,14 @@ def recipients(roles, fallback):
     boss = (roles.get(fallback) or {}).get("session") if isinstance(roles.get(fallback), dict) else None
     by = {}
     for r, v in roles.items():
-        if isinstance(v, dict) and v.get("session") and v["session"] != boss:
+        if isinstance(v, dict) and isinstance(v.get("session"), str) and v["session"] and v["session"] != boss:
             by.setdefault(v["session"], []).append(r)
     return sorted((sorted(rs), sid) for sid, rs in by.items())
+
+
+def unverified(roles):
+    """Role names whose registry entry has no usable string session id."""
+    return sorted(str(r) for r, v in roles.items() if not (isinstance(v, dict) and isinstance(v.get("session"), str) and v["session"]))
 
 
 def plan(roles, problem, report, now, message=STOP_MESSAGE, crons=(), monitors=(), usage="", stale_min=40, fallback=""):
@@ -123,6 +128,8 @@ def plan(roles, problem, report, now, message=STOP_MESSAGE, crons=(), monitors=(
         out.append("RECIPIENTS UNKNOWN: %s. Repair the registry or message every lane by hand." % problem)
     else:
         out += ["- %s (session %s)" % (", ".join(rs), sid) for rs, sid in recipients(roles, fallback)] or ["- no lane is registered: nothing to message"]
+        if unverified(roles):
+            out.append("UNVERIFIED recipients (no valid session id in the registry; message by hand): %s" % ", ".join(unverified(roles)))
     out += ["", "## 3. Still owed (work-owed report)"]
     if note:
         out.append("NOTE: %s" % note)
@@ -180,11 +187,20 @@ def main(argv=None, now=None):
     print("\n".join(plan(roles, problem, report, now, a.message, a.cron, a.monitor, usage, stale_min, fallback)))
     record = "\n".join(resume_record(roles, problem, report, now, stale_min, fallback)) + "\n"
     if a.apply and a.resume_file:
+        target = os.path.expanduser(a.resume_file)
+        tmp = "%s.tmp.%d" % (target, os.getpid())
         try:
-            with open(os.path.expanduser(a.resume_file), "w" if a.overwrite else "x") as f:
+            with open(tmp if a.overwrite else target, "w" if a.overwrite else "x") as f:
                 f.write(record)
+            if a.overwrite:
+                os.replace(tmp, target)
         except FileExistsError:
             print("resume file exists, not replaced (use --overwrite): %s" % a.resume_file, file=sys.stderr)
+            return 2
+        except OSError as exc:
+            if a.overwrite and os.path.exists(tmp):
+                os.remove(tmp)
+            print("resume record not written (%s); %s is unchanged" % (exc, a.resume_file), file=sys.stderr)
             return 2
         print("resume record written to %s" % a.resume_file)
     else:

@@ -17,7 +17,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GUARD = os.environ.get("WORK_OWED_GUARD") or os.path.join(HERE, "..", "hooks", "work-owed-guard.py")
-TITLE = re.compile(r"(?<![A-Za-z0-9])lane:\s*([A-Za-z0-9][A-Za-z0-9_.-]*)", re.I)
+TITLE = re.compile(r"(?<![A-Za-z0-9_])lane:\s*([A-Za-z0-9][A-Za-z0-9_.-]*)", re.I)
 
 
 def guard_cfg():
