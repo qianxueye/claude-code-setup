@@ -2384,6 +2384,22 @@ def atc_env_lines(task: str, src: str) -> List[str]:
     ]
 
 
+def web_browser_lines(src: str) -> List[str]:
+    """run.sh lines installing webui dependencies and serving Chromium outside the Codex sandbox, which cannot start it."""
+    w = shlex.quote(src + "/webui")
+    return [
+        'export npm_config_cache="$NC/cache/npm" PLAYWRIGHT_BROWSERS_PATH="$NC/pw-browsers"',
+        '(cd %s && npm ci --ignore-scripts --no-audit --no-fund) >>"$D/sync.log" 2>&1 || envfail "npm ci rc=$?"' % w,
+        '(cd %s && p=$(node -e \'try{process.stdout.write(require("@playwright/test").chromium.executablePath())}catch(e){}\') '
+        '&& { [ -n "$p" ] && [ -e "$p" ] || npx playwright install chromium; }) >>"$D/sync.log" 2>&1 || envfail "playwright install chromium"' % w,
+        'PWEP="$D/tmp/pw-endpoint"; rm -f "$PWEP"',
+        'node "$D/pw-browser-server.mjs" %s "$PWEP" $$ >"$D/tmp/pw-server.log" 2>&1 & pwpid=$!' % shlex.quote(src),
+        'for _ in $(seq 300); do [ -s "$PWEP" ] && break; kill -0 "$pwpid" 2>/dev/null || break; sleep 0.1; done',
+        '[ -s "$PWEP" ] || { kill -TERM "$pwpid" 2>/dev/null; envfail "browser server did not start; see $D/tmp/pw-server.log"; }',
+        'export PW_TEST_CONNECT_WS_ENDPOINT="$(cat "$PWEP")"',
+    ]
+
+
 def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: str) -> str:
     """The detached launcher: exports, stall watchdog around codex, then the exit-status file."""
     src = "%s/src/%s" % (rdir, repo_dir)
@@ -2402,14 +2418,19 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
           "GIT_CONFIG_VALUE_1=%s GIT_CONFIG_KEY_2=user.email GIT_CONFIG_VALUE_2=noreply@openai.com"
           % shlex.quote("codex (%s) via %s" % (a.model, a.host)),
           "mkdir -p \"$D/tmp\"", "cd %s" % shlex.quote(src)]
+    web = webapp and bool(getattr(a, "web", False))
     if webapp:
         L += atc_env_lines(a.task, src)
+    if web:
+        L += web_browser_lines(src)
     L.append("python3 %s --events \"$D/events.jsonl\" --stall-sec %d -- %s exec --json -C %s -m %s -s workspace-write "
              "-c sandbox_workspace_write.network_access=true -c %s -c 'approval_policy=\"never\"' -c model_reasoning_effort=%s "
              "-o \"$D/last-message.md\" - < \"$D/prompt.txt\" > \"$D/events.jsonl\" 2> \"$D/stderr.log\""
              % (shlex.quote(watch), a.stall_sec or 1800, shlex.quote(codex), shlex.quote(src), shlex.quote(a.model),
                 shlex.quote("sandbox_workspace_write.writable_roots=" + json.dumps(roots)), shlex.quote(a.effort)))
     L.append("rc=$?")
+    if web:
+        L.append('kill -TERM "$pwpid" 2>/dev/null')
     if webapp:
         L.append('pg_ctl -D "$D/pg" -m fast stop >/dev/null 2>&1')
     L += ["dirty=$(git -C %s status --short | wc -l | tr -d ' ')" % shlex.quote(src),
@@ -2458,10 +2479,6 @@ def tar_bytes(files: List[Tuple[str, bytes, int]]) -> bytes:
     return buf.getvalue()
 
 
-def mode_flags(a: argparse.Namespace) -> bool:
-    return bool(getattr(a, "web", False) or getattr(a, "android", False))
-
-
 def ship_inputs(cfg: Cfg, task: str, text: str, rdir: str) -> Tuple[str, List[Tuple[str, bytes, int]]]:
     """The task text with its inputs directory rewritten to the node path, and the inputs files to ship."""
     real = os.path.join(os.path.realpath(cfg["home"]), task + "-inputs")
@@ -2480,8 +2497,8 @@ def ship_inputs(cfg: Cfg, task: str, text: str, rdir: str) -> Tuple[str, List[Tu
 
 def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: Any, con: Any, text: str, disk: Optional[str],
                  tfile: str, rid: str, warns: List[str], kind: str, triage: bool) -> None:
-    if triage or mode_flags(a):
-        die("--host runs plain fix tasks only; next: run triage, --web and --android locally")
+    if triage or getattr(a, "android", False):
+        die("--host runs fix tasks and webapp --web only; next: run triage and --android locally")
     h = host_cfg(a.host)
     repo_dir = os.path.basename(cfg["repo"])
     if os.path.exists(os.path.join(tdir, "events.jsonl")) or load_meta(tdir).get("host"):
@@ -2546,6 +2563,9 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
             extra: List[Tuple[str, bytes, int]] = []
             if webapp:
                 shipped_text, extra = ship_inputs(cfg, a.task, text, rdir)
+            if getattr(a, "web", False):
+                with open(os.path.join(os.path.dirname(os.path.realpath(__file__)), "pw-browser-server.mjs"), "rb") as f:
+                    extra.append(("pw-browser-server.mjs", f.read(), 0o644))
             if gate:
                 with open(os.path.join(tdir, STRUCTURE_RULES_LOG), "rb") as f:
                     extra.append((STRUCTURE_RULES_LOG, f.read(), 0o644))
@@ -2562,7 +2582,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
             die("shipping to %s failed (%s); next: ssh %s and check %s" % (a.host, ssh_err(r), h["ssh"], rdir))
         started = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         meta = {"task": a.task, "repo": a.repo, "base": a.base, "base_sha": base_sha, "branch": a.branch, "wt": wt, "model": a.model,
-                "effort": a.effort, "mode": "", "stall_sec": a.stall_sec or 1800, "host": a.host, "remote_dir": rdir,
+                "effort": a.effort, "mode": "web" if getattr(a, "web", False) else "", "stall_sec": a.stall_sec or 1800, "host": a.host, "remote_dir": rdir,
                 "repo_dir": repo_dir, "pid": None, "siblings": ["%s@%s" % (n, s) for n, _, s in sibs],
                 "cmd": "run --host %s" % a.host, "claude_session": os.environ.get("CLAUDE_CODE_SESSION_ID", ""), "started": started}
         if cfg.get("_generic"):
