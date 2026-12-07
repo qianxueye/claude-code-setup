@@ -361,11 +361,22 @@ def publish_wave(args):
     if args.spec:
         spec = json.load(sys.stdin if args.spec == "-" else open(args.spec, encoding="utf-8"))
     cfg = load_config(args.repo)
-    problems = []
+    home = os.getcwd()
+    problems, slugs = [], set()
+    if wv.REMOTE != "origin":
+        problems.append("the wave remote is %s, but publishing pushes to origin" % wv.REMOTE)
     for m in plan:
         s = spec.get(m["branch"]) or {}
         if not m["worktree"]:
             problems.append("%s is checked out in no worktree" % m["branch"])
+        else:
+            os.chdir(m["worktree"])
+            try:
+                slugs.add(origin_slug().lower())
+            except Stop as e:
+                problems.append(str(e))
+            finally:
+                os.chdir(home)
         if not m["pr"] and not (s.get("title") and s.get("body")):
             problems.append("%s has no PR and no title and body in --spec" % m["branch"])
         if not m["pr"] and len(m["items"]) == 1 and cfg["queue_record"]:
@@ -374,16 +385,34 @@ def publish_wave(args):
                     problems.append("queue line %s of %s does not carry {pr=new}" % (m["items"][0], m["branch"]))
             except Stop as e:
                 problems.append(str(e))
+    pinned = os.environ.get("GH_REPO")
+    if len(slugs) > 1:
+        problems.append("members push to different repositories: %s" % ", ".join(sorted(slugs)))
+    elif slugs and pinned and pinned.lower() not in slugs:
+        problems.append("GH_REPO is %s, but the members push to %s" % (pinned, next(iter(slugs))))
     if problems:
         raise Stop("wave %s not published, nothing pushed:\n  %s" % (args.wave, "\n  ".join(problems)))
-    home = os.getcwd()
+    if slugs:
+        os.environ["GH_REPO"] = next(iter(slugs))
+    try:
+        return publish_members(args, wv, plan, spec, cfg, home)
+    finally:
+        if pinned is None:
+            os.environ.pop("GH_REPO", None)
+        else:
+            os.environ["GH_REPO"] = pinned
+
+
+def publish_members(args, wv, plan, spec, cfg, home):
+    """Publish the checked plan member by member; gh calls go to the repository GH_REPO names."""
     gh = tool("COLLECT_GH")
     for m in plan:
         s = spec.get(m["branch"]) or {}
         sub = argparse.Namespace(repo=args.repo, branch=m["branch"], into_pr=m["pr"], new=not m["pr"], draft=bool(s.get("draft")),
                                  title=s.get("title"), body_file=None, body_text=s.get("body"), base=None if m["pr"] else m["base"],
                                  queue=m["items"][0] if not m["pr"] and len(m["items"]) == 1 and cfg["queue_record"] else None,
-                                 retire=[m["task"]] if m["task"] else [], tests=["auto"], dry_run=args.dry_run, owner_ruling=None, skip_stack_rule=True)
+                                 retire=[m["task"]] if m["task"] else [], tests=["auto"], dry_run=args.dry_run, owner_ruling=None,
+                                 skip_stack_rule=m["base"] != wv.MAIN)
         print("wave %s: %s (%s%s)" % (args.wave, m["branch"], "PR #%s" % m["pr"] if m["pr"] else "new PR", ", on " + m["base"]))
         os.chdir(m["worktree"])
         try:
