@@ -24,8 +24,6 @@ API_PULLS_PATH = re.compile(r"^/?repos/([^/\s]+/[^/\s]+)/pulls(?:\?.*)?$")
 API_METHOD_FLAG = re.compile(r"^(?:-X|--method)(?:=?(\w+))?$", re.I)
 API_WRITE_FLAG = re.compile(r"^(?:-f|-F|--field|--raw-field|--input)(?:=|$)|^-[fF]\S")
 CD_TARGET = re.compile(r"""(?:^|[\s;&|(])cd\s+("[^"]+"|'[^']+'|\S+)""")
-PASS_THROUGH = {"env", "command", "exec", "time", "nohup", "sudo", "export"}
-NOT_EXECUTING = {"echo", "printf", "git", "cat"}
 CONFIG = os.environ.get("PR_OPENING_CONFIG") or os.path.expanduser("~/.claude/hooks/block-gh-body-path.json")
 
 
@@ -63,10 +61,15 @@ def needs_chinese(cmd: str) -> bool:
     return bool(GH_API.search(cmd) and (API_BODY.search(cmd) or GRAPHQL_BODY.search(cmd)))
 
 
+def literal(value: str) -> str:
+    """Return value unless the shell would still expand it, in which case the repository is unknown."""
+    return "" if re.search(r"[$`]", value) else value
+
+
 def segments(cmd: str):
     """Yield the token list of each simple command in cmd, split on ; && || | newlines and subshell marks."""
     try:
-        lex = shlex.shlex(cmd, posix=True, punctuation_chars=SEPARATORS)
+        lex = shlex.shlex(cmd.replace("\\\n", " "), posix=True, punctuation_chars=SEPARATORS)
         lex.whitespace, lex.whitespace_split, lex.commenters = " \t\r", True, ""
         tokens = list(lex)
     except ValueError:
@@ -93,29 +96,24 @@ def pr_creations(cmd: str, env=None, depth=0):
     env = dict(env or {})
     found = []
     for seg in segments(cmd):
-        local = dict(env)
-        i = 0
-        while i < len(seg) and (ASSIGNMENT.match(seg[i]) or seg[i] in PASS_THROUGH):
-            if ASSIGNMENT.match(seg[i]):
-                k, _, v = seg[i].partition("=")
-                local[k] = v
-            i += 1
-        rest = seg[i:]
-        if not rest:
-            env.update(local)
-            continue
-        if os.path.basename(rest[0]) != "gh":
-            if os.path.basename(rest[0]) not in NOT_EXECUTING and depth < 3:
-                for t in rest[1:]:
+        at = next((i for i, t in enumerate(seg) if os.path.basename(t) == "gh"), None)
+        if at is None:
+            if seg[0] == "export":
+                env.update(t.partition("=")[::2] for t in seg[1:] if ASSIGNMENT.match(t))
+            if depth < 3:
+                for t in seg[1:]:
                     if "gh" in t and re.search(r"\s", t):
-                        found += pr_creations(t, local, depth + 1)
+                        found += pr_creations(t, env, depth + 1)
             continue
-        args, gh_repo = rest[1:], slug_of(local.get("GH_REPO", ""))
+        local = dict(env)
+        local.update(t.partition("=")[::2] for t in seg[:at] if ASSIGNMENT.match(t))
+        rest = seg[at:]
+        args, gh_repo = rest[1:], slug_of(literal(local.get("GH_REPO", "")))
         named = ""
         for j, t in enumerate(args):
             m = re.match(r"^(?:--repo=|-R=?)(\S+)$", t) if t not in ("-R", "--repo") else None
             value = m.group(1) if m else (args[j + 1] if t in ("-R", "--repo") and j + 1 < len(args) else "")
-            if value and slug_of(value):
+            if slug_of(literal(value)):
                 named = slug_of(value)
         if args[:1] == ["pr"]:
             sub = []
@@ -143,7 +141,8 @@ def pr_creations(cmd: str, env=None, depth=0):
             writes = any(API_WRITE_FLAG.match(t) for t in args[1:])
             if (methods[-1] == "POST") if methods else writes:
                 path_repo = endpoint.group(1)
-                found.append(("" if "{" in path_repo else slug_of(path_repo), gh_repo, "{" in path_repo))
+                unknown = "{" in path_repo or literal(path_repo) == ""
+                found.append(("" if unknown else slug_of(path_repo), gh_repo, unknown))
     return found
 
 

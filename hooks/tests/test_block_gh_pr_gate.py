@@ -103,6 +103,22 @@ class PrCreateGateTests(unittest.TestCase):
         self.assertTrue(self.refused("bash -c 'gh api repos/your-org/gated-repo/pulls -f title=中文'"))
         self.assertFalse(self.refused("gh api -X POST repos/someone/else/pulls -f title=中文; gh api -X GET repos/your-org/gated-repo/pulls"))
 
+    def test_shell_wrappers_and_continuations_still_gated(self):
+        g = "your-org/gated-repo"
+        for cmd in ("gh pr create \\\n -R %s --title 修复 --body 中文" % g,
+                    "gh api \\\n -X POST repos/%s/pulls -f title=中文" % g,
+                    "if true; then gh pr create -R %s --title 修复 --body 中文; fi" % g,
+                    "for i in 1; do gh pr create -R %s --title 修复 --body 中文; done" % g,
+                    "xargs gh pr create -R %s --title 修复 --body 中文" % g,
+                    "timeout 60 gh pr create -R %s --title 修复 --body 中文" % g,
+                    "eval gh pr create -R %s --title 修复 --body 中文" % g,
+                    "echo \"gh pr create -R %s --title 修复\" | sh" % g):
+            self.assertTrue(self.refused(cmd), cmd)
+
+    def test_unexported_or_unexpanded_target_falls_back_to_clone(self):
+        self.assertTrue(self.refused("GH_REPO=someone/else; gh pr create --title 修复 --body 中文", self.clone))
+        self.assertTrue(self.refused("O=someone; N=else; gh pr create -R $O/$N --title 修复 --body 中文", self.clone))
+
     def test_quoted_text_is_not_a_command(self):
         self.assertFalse(self.refused("gh pr comment 3 -R your-org/gated-repo --body '中文 gh pr create -R your-org/gated-repo'"))
 

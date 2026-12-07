@@ -328,6 +328,7 @@ class CollectTests(Env):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.remote_has("plusb"), git(self.clone, "rev-parse", "main"))
         self.assertEqual(self.remote_has("+plusb"), git(self.clone, "rev-parse", "HEAD"))
+        self.assertEqual(git(self.clone, "rev-parse", "--abbrev-ref", "+plusb@{u}"), "origin/+plusb")
 
     def test_cross_repository_pr_refused(self):
         self.open_pr()
