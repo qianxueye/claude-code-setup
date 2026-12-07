@@ -25,6 +25,7 @@ Every Codex CLI run, any project or host, goes through `codex-stall-watch.py`; t
    - In a wave, add `--wave <id> [--item <queue id>]`: `--base` must resolve to the wave's base (`wave.py status`), and the started run is recorded as a member.
 4. `report <task>`: exit, BLOCKED or launcher failure, status and diffstat, moved refs, claimed vs actual files, check counts, proposed commits, not-done lines, tokens.
 5. Review the diff yourself: `git -C <wt> diff HEAD`, then read every `??` file `report` lists (new tests are untracked, and look-ahead hides there). Codex follows the task literally; check read-then-write races, dedup and identity keys, the symmetric case, and look-ahead that its own test may assert. Do not call the result clean before this review.
+   `auto-collect --repo <key> [--apply]` retires runs whose work is already in a pushed PR or the main branch; a dry run prints one line per run.
 6. `commit <task> -m <subject> [-m <body>] --trailer "<line>"…`: stages only changed files, skips launcher links, signs, never pushes. Use `--only`/`--exclude` to follow Codex's proposed commit split. It refuses when the index holds staged paths outside the pick, and when the worktree is only guessed from its name (pass `--wt`).
 7. Push, PR, labels and review gates stay with the main session.
 
