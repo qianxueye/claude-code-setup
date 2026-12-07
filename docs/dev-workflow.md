@@ -115,7 +115,7 @@ Every brief states:
 - The batch gate runs the full suite on the batch head; a job that failed on a timeout is an environment failure and is rerun once. [merge queue]
 - A merge happens only through the gate, with a review verdict on every member head. [require-remote-review, merge queue]
 - Watch the queue log for the first gate failure and dispatch the fix at once; the failure test list is complete only after every job ends. [manual]
-- Only people set or remove `hold`; the queue never does. Clear a drop marker only with the queue's clear tool. [merge queue]
+- Only people or the coordinating session set or remove `hold`; the queue never does. The coordinator removes a hold whose recorded reason has cleared without asking the Owner again; a hold the Owner set himself or a safety stop waits for the Owner. Clear a drop marker only with the queue's clear tool. [merge queue; owner-ask.py refuses hold-removal questions]
 - Merging inside standing authorization needs no new question once every applicable check and review is on the final head. [require-remote-review]
 
 ## 8. Cleanup
