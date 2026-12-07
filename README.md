@@ -24,12 +24,24 @@
   - 在 `DISPATCH_GUARD_STATE_DIR` 下建 `HOLD-DISPATCH` 文件即可停止拦截；周用量到 99% 也会放行。
   - `--heartbeat` 给定时任务用：输出 `OK`，或 `WAKE` 加要唤醒的会话。
   - 路径可用 `DISPATCH_GUARD_STATE_DIR`、`DISPATCH_GUARD_REPORT`、`DISPATCH_GUARD_RATE_FILE`、`DISPATCH_GUARD_LOG` 覆盖。
+- `main-merge-guard.py`：PreToolUse（Bash）守卫。分支里已经有一次未落地的「合入基线」提交（`BASE..HEAD` 中第二个及之后的父提交可从基线到达）时，拒绝再次 `git merge <base>` 或 `git pull [origin] <base>`，退出码 2。基线只合一次，放在推送前的落地步骤。
+  - 识别 `git [-C dir] merge origin/main|main|origin/master|master` 和 `git pull [origin] main|master`，也识别 `cd dir && git ...`；echo、提交说明里出现这些词不算。当前分支就是基线时放行。
+  - 命令前加 `MAIN_MERGE_GUARD_ALLOW=1`（或环境里设同名变量）可有意放行。`MAIN_MERGE_GUARD_BASES`（逗号分隔）覆盖基线名。git 出错时放行，并在 stderr 写一行。
+  - 测试：`python3 -m unittest discover -s hooks/tests -p 'test_main_merge_guard.py'`。
+- `role-autoregister.py`：UserPromptSubmit 钩子。提示里每一行形如 `atc-role: <名字>`（不分大小写，名字为小写字母、数字和连字符）就为本会话登记该角色，并输出 `additionalContext`：`registered role X -> session Y`。没有标记时什么也不输出，任何错误只写一行 stderr 并退出 0。
+  - 标记用环境变量 `ROLE_MARKER` 改（默认 `atc-role`）。登记函数取自同目录的 `dispatch-stop-guard.py`，或 `STOP_GUARD_PATH` 指定的文件：优先导入并调用其中的 `register_role(name)`，导入失败则运行 `<文件> --role <名字>`。会话号和消息套接字来自 hook 自身环境里的 `CLAUDE_CODE_SESSION_ID`、`CLAUDE_CODE_MESSAGING_SOCKET`。
+  - 本仓库的 `dispatch-stop-guard.py` 没有 `register_role`，需要你自己的守卫提供该函数，并用 `STOP_GUARD_PATH` 指向它；状态目录由该守卫自己的环境变量决定。
+  - 测试：`python3 -m unittest discover -s hooks/tests -p 'test_role_autoregister.py'`。
 - `work-owed-guard.py`：欠账 Stop 守卫，见下文「欠账 Stop 守卫」。
 - `tests/`：hook 的测试，单独能跑。
 
 ### 派工给 Codex `tools/` 和 `skills/`
 - `codex-local.py`：把任务派给本机或 SSH 节点上的 Codex，之后收报告、提交改动。
   - 每次派工在开始和结束时各写一条运行上报到 `INFLIGHT_EVENTS_DIR`（默认 `~/.cache/inflight/events`），供 inflight 看板的采集器读取；写入失败不影响派工。
+- `conflict-matrix.py`：找出一组分支相对基线的真实合并冲突，派工前用。测试：`python3 -m unittest tools/test_conflict_matrix.py`。
+  - 对每个分支取 `git diff --name-only BASE...REF`，对共享文件的分支两两运行 `git merge-tree --write-tree --name-only`，解析冲突文件，再按冲突关系求连通分组。冲突分组共用一棵树和一个 PR；只有文件重叠、没有冲突的组合可以并行。
+  - 来源可叠加：`--ref 名字=REF`（可重复）、`--open-prs`（`gh pr list` 的开放 PR，取 `origin/<headRefName>`）、`--local-ahead [--branch-glob GLOB]`。`--exclude GLOB` 排除合并队列会重新生成的文件；仓库根目录的 `.conflict-matrix.json`（`{"exclude": [...]}`，示例见 `config/conflict-matrix.example.json`）提供默认排除。`--base` 默认 `origin/main`，其次 `origin/master`；`--fetch` 先 `git fetch -q origin`；`--json` 输出结构化结果。
+  - 退出码 0；用法或 git 错误为 2；读不出的分支只报告，不中断。示例：`python3 ~/.claude/tools/conflict-matrix.py --open-prs --exclude 'uv.lock'`。
 - `work-owed-watch.py`、`work_sources/gh_queue.py`：欠账守卫的报告生成器和一个示例工作来源（`gh` 加队列文件）。
 - `codex-stall-watch.py`：Codex 卡住时发现并处理。
 - `node-check.py`：在空闲的构建节点上跑定向测试、预检和前端检查。节点名用 `NODE_CHECK_NODES`（逗号分隔）、本机名用 `NODE_CHECK_LOCAL` 设定。
@@ -38,9 +50,19 @@
 - `skills/codex-local`：告诉 Claude 什么时候、怎么用上面这个工具。
 - `skills/board-coordinator`：协调者循环：每轮填满空闲 worker、并行清理积压，直到看板清空。
 
+### 记录库 `tools/records.py`
+- 只追加的 SQLite 记录库，存裁定、验收、文案、后置项、任务和 Claude 记忆；Markdown 文件由它生成，只读，不要手改。测试：`python3 -m unittest tools/test_records.py tools/test_records_tasks.py`（队列压缩的 3 个测试需要同目录下的看板工具，缺少时跳过）。
+- 记忆的 `MEMORY.md` 每行一条链接，链接后的说明直接取该记忆的 `description`，所以索引不会和记忆内容不一致。
+  - `memory-update` 换正文时必须同时给 `--description`；原说明仍然成立时加 `--keep-description`。`--label` 改链接文字。
+  - `records.py check` 会报告没有 description 的索引条目，以及旧格式里残留的说明文字；用 `memory-index --normalize` 改成新格式。
+  - `memory-index --check` 在 MEMORY.md 超过字节或行数预算的 80% 时多输出一行 `WARNING`，退出码不变；可以放进每日任务，提前提醒清理索引。
+- 路径默认在家目录下，可用环境变量覆盖：`RECORDS_HOME`（默认 `~/records-store`）、`RECORDS_MEMORY_ROOT`（默认 `~/.claude/projects`）、`RECORDS_DEFAULT_SLUG`（默认由当前目录推出）。写入时要设 `RECORDS_ACTOR`。
+- 权限：库目录 0700，数据库和 `-wal`/`-shm` 0600，打开已有的库时也会收紧到这个权限；生成的 Markdown 一律是 0400；从旧版本升级后运行一次 `records.py render`，把内容没变的旧文件也收紧到 0400，`check` 会报告仍能被其他用户读取的生成文件。`backup` 先写临时文件并校验，目标已存在时拒绝，不会覆盖。`--dry-run` 和不带 `--apply` 的命令以只读方式打开库，不建库也不迁移。
+
 ### 配置 `config/`
 - `statusline.py`、`statusline-command.sh`：状态栏。
 - `work-owed.example.json`：欠账守卫的配置示例。
+- `conflict-matrix.example.json`：`conflict-matrix.py` 默认排除文件的示例，复制到仓库根目录并改名为 `.conflict-matrix.json`。
 - `settings.example.json`：主题、状态栏、hooks 和插件启用项的示例，自己合并进 `~/.claude/settings.json`。
 
 ### 脚本 `scripts/`
@@ -59,6 +81,23 @@ cp config/statusline.py ~/.claude/
 ```
 
 然后把 `config/settings.example.json` 里要的部分合并进你的 `settings.json`。hook 命令默认 `/usr/bin/python3` 和 `~/.claude/...`。
+
+### 注册 main-merge-guard 和 role-autoregister
+
+合并进 `settings.json` 的 `hooks`：
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {"matcher": "Bash", "hooks": [{"type": "command", "command": "/usr/bin/python3 $HOME/.claude/hooks/main-merge-guard.py", "timeout": 20}]}
+    ],
+    "UserPromptSubmit": [
+      {"hooks": [{"type": "command", "command": "/usr/bin/python3 $HOME/.claude/hooks/role-autoregister.py", "timeout": 20}]}
+    ]
+  }
+}
+```
 
 ### 按仓库配置结构检查
 
@@ -139,7 +178,19 @@ cp config/statusline.py ~/.claude/
 }
 ```
 
-每个会话在开始时运行一次 `python3 ~/.claude/hooks/work-owed-guard.py --role <角色名>`。报告生成器用 cron 或 launchd 定时运行 `python3 ~/.claude/tools/work-owed-watch.py`。测试：`python3 -m pytest hooks/tests/test_work_owed.py`。
+每个会话在开始时登记一次角色：推荐用 `tools/lane-register.py`（SessionStart hook，见「并行会话」）；也可手工运行 `python3 ~/.claude/hooks/work-owed-guard.py --role <角色名>`，同一项目只选其一。报告生成器用 cron 或 launchd 定时运行 `python3 ~/.claude/tools/work-owed-watch.py`。测试：`python3 -m pytest hooks/tests/test_work_owed.py`。
+
+## 并行会话（lane）
+
+大项目同时开几个会话时，每个会话持有一个角色，启动时自动登记，收尾时按清单停。完整说明见 `docs/lanes.md`。
+
+- `docs/lanes.md`：lane 模型、各角色章程（负责什么、绝不做什么、如何交接）、项目如何选角色、启动与收尾流程。
+- `templates/lanes/<role>.md`：每个角色的简报，作为该会话的第一条消息。
+- `tools/lane-register.py`：SessionStart hook。把当前会话登记为角色（角色取自 `--role`、环境变量 `LANE_ROLE` 或标题 `lane: <role>`），原子写入 `roles.json`，保留其他角色；标题从会话记录读取，刚启动的会话可能还没有标题，可靠做法是设 `LANE_ROLE`。`--check` 列出路由引用了但没有登记的角色。`config/settings.example.json` 里有 `SessionStart` 示例。
+- `tools/lane-wind-down.py`：收尾计划，默认 dry run（`--dry-run` 显式写出也可）。列出协调者要停的定时任务和监控、发给每个 lane 的停止消息、恢复记录骨架，并读欠账报告列出仍欠的项。`--apply --resume-file` 才写恢复记录（文件已存在则拒绝，`--overwrite` 才替换）。
+- `templates/lanes/lane-plan.md`：协调者每个项目或阶段提出的 lane 方案模板（中英双语）。
+- `tools/usage-threshold-warn.py`：读限额 JSON 的 `rate_limits.seven_day.used_percentage`（兼容根上的 `seven_day`），达到阈值（默认 85，`LANE_WARN_AT` 可改）退出码为 3。
+- 测试：`python3 -m pytest tools/test_lanes.py`。
 
 ## 本地敏感信息不提交
 
