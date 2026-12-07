@@ -43,6 +43,7 @@
   - 来源可叠加：`--ref 名字=REF`（可重复）、`--open-prs`（`gh pr list` 的开放 PR，取 `origin/<headRefName>`）、`--local-ahead [--branch-glob GLOB]`。`--exclude GLOB` 排除合并队列会重新生成的文件；仓库根目录的 `.conflict-matrix.json`（`{"exclude": [...]}`，示例见 `config/conflict-matrix.example.json`）提供默认排除。`--base` 默认 `origin/main`，其次 `origin/master`；`--fetch` 先 `git fetch -q origin`；`--json` 输出结构化结果。
   - 退出码 0；用法或 git 错误为 2；读不出的分支只报告，不中断。示例：`python3 ~/.claude/tools/conflict-matrix.py --open-prs --exclude 'uv.lock'`。
 - `work-owed-watch.py`、`work_sources/gh_queue.py`：欠账守卫的报告生成器和一个示例工作来源（`gh` 加队列文件）。
+- `wave.py`：wave 的分拣、集成、验证和状态，见下文「Wave」。`codex-local.py run --wave <id>` 把运行登记为成员。
 - `codex-stall-watch.py`：Codex 卡住时发现并处理。
 - `node-check.py`：在空闲的构建节点上跑定向测试、预检和前端检查。节点名用 `NODE_CHECK_NODES`（逗号分隔）、本机名用 `NODE_CHECK_LOCAL` 设定。
   - 每次运行在同步前清理该节点的工作目录：删除闲置超过 `NODE_CHECK_WT_IDLE_HOURS`（默认 12）小时的目录；剩余空间低于 `NODE_CHECK_WT_MIN_FREE_GB`（默认 100）GB 时，从最久未用的开始删。当前运行和其他运行正在用的目录不删。
@@ -62,6 +63,7 @@
 ### 配置 `config/`
 - `statusline.py`、`statusline-command.sh`：状态栏。
 - `work-owed.example.json`：欠账守卫的配置示例。
+- `wave.example.json`：`wave.py` 的配置示例。
 - `conflict-matrix.example.json`：`conflict-matrix.py` 默认排除文件的示例，复制到仓库根目录并改名为 `.conflict-matrix.json`。
 - `settings.example.json`：主题、状态栏、hooks 和插件启用项的示例，自己合并进 `~/.claude/settings.json`。
 
@@ -77,6 +79,7 @@ cp hooks/*.py ~/.claude/hooks/
 cp tools/*.py tools/codex-sandbox-deny.txt ~/.claude/tools/
 cp -R tools/work_sources ~/.claude/tools/
 mkdir -p ~/.claude/work-owed/runs && cp -n config/work-owed.example.json ~/.claude/work-owed/config.json
+cp -n config/wave.example.json ~/.claude/tools/wave.json
 cp config/statusline.py ~/.claude/
 ```
 
@@ -192,6 +195,52 @@ cp config/statusline.py ~/.claude/
 - `tools/usage-threshold-warn.py`：读限额 JSON 的 `rate_limits.seven_day.used_percentage`（兼容根上的 `seven_day`），达到阈值（默认 85，`LANE_WARN_AT` 可改）退出码为 3。
 - 测试：`python3 -m pytest tools/test_lanes.py`。
 
+## Wave
+
+一次分拣选出所有就绪的队列项，从同一个基础提交并行开发。成员分支在 wave 收尾前不推送；收尾时整批集成一次、验证一次，然后一起发布。
+
+### 流程
+
+1. `wave.py open`：读队列文件，选出就绪项，记录基础提交（先 fetch，默认取 `<remote>/<main>`）和收尾期限。已有开放 PR 的项直接成为成员，其余列为待派。
+2. 派工：`codex-local.py run <task> --repo <repo_key> --base <基础提交> --branch <分支> --wave <id> [--item <队列项>]`。`--base` 解析出的提交必须等于 wave 的基础提交，运行启动后自动登记为成员。没有 Codex 运行的分支用 `wave.py add` 登记，用 `wave.py mark --branch <分支> --ended` 标记结束。
+3. 收尾 `wave.py close <id>`：所有成员运行都已结束，或开启后已满 `close_after_h` 小时，才能收尾。到期仍在运行的成员移出 wave，按普通规则处理。`--dry-run` 用 `git merge-tree` 预演合并顺序和冲突，不写任何引用或工作树。
+   - 带迁移的成员先合，按迁移链排序：先把链上前一个成员合进来，再运行 `migrations.rechain` 重新编号。
+   - 所有成员按顺序合进基础提交上的集成引用 `refs/waves/<id>/integration`。只在 `generated_files` 上冲突时取本方并运行 `regenerate`；其他冲突的成员不进集成。全部合完后再运行一次 `regenerate`。
+4. 验证 `wave.py verify <id>`（`close` 不带 `--no-verify` 时接着运行）：在集成提交的临时工作树里运行 `verify.command`。失败按成员归因；修好成员分支后重新 `close`，再用 `verify --delta` 只重跑上次失败的部分。通过时记录各成员的 head，并在 git 公共目录的 `pass_marker_dir` 下为每个 head 写一个标记。
+5. 发布：按集成顺序把成员发布成 PR，迁移链上的成员叠在链上前一个成员上。`wave.py passed-heads` 列出验证通过覆盖的 PR head，供合并队列整批合并。
+
+### 欠账规则
+
+`hooks/work-owed-guard.py` 对 wave 成员分支放宽欠账：wave 收尾（最晚为收尾期限）后再过 `grace_min` 分钟，成员分支才算欠账。wave 状态或配置读不出时，按原来的 `branch_min_age_min` 规则判断。`work-owed-watch.py` 的报告在 `suppressed` 里写明分支属于哪个 wave、从何时起欠账。
+
+### 配置
+
+`WAVE_CONFIG`（默认 `~/.claude/tools/wave.json`），示例见 `config/wave.example.json`。下面的时长和数量都是普通配置：
+
+- `repo_key`：成员运行用的 codex-local 仓库键。`clone`：集成用的本地克隆（`WAVE_REPO` 可覆盖）。`remote`、`main`：默认 `origin`、`main`。
+- `wave_dir`：状态目录，每个 wave 一个 JSON 文件（`WAVE_DIR` 可覆盖）。
+- `close_after_h`（4）：开启多久后到收尾期限。`grace_min`（240）：收尾后多久成员分支开始算欠账。
+- `queue_file`、`gh_repo`、`ready_marks`（`["next"]`）：分拣来源，见下面「就绪」。不设 `queue_file` 时跳过分拣，成员只经 `run --wave` 或 `wave.py add` 加入。
+- `generated_files`、`regenerate`：生成文件清单和重新生成命令（参数数组，在集成工作树里运行）。
+- `migrations`：`dir`（Alembic 风格，文件里有 `revision` 和 `down_revision`）、`rechain`（参数数组，`{wt}` 和 `{base}` 换成成员工作树和链上父提交）、`heads_check`（集成后检查迁移只有一个 head）。不设即不按迁移排序。
+- `verify`：`command`（参数数组）、`timeout_s`（10800，一次完整验证的时间预算）、`env`（额外的环境变量）。
+- `pass_marker_dir`（`targeted-ok`；设为 `""` 不写标记）、`sign_commits` 和 `git_signed`（成员分支上的合并和重新编号提交是否签名、用哪个 git 包装）、`commit_trailer`。
+- `risks`（`money`、`stop`、`security`）：标了风险的成员只能带一个队列项，单独成 PR。`risk_hint`：分拣时匹配队列行文字，命中的待派项标 `risk?`。
+
+### 就绪
+
+队列文件沿用欠账守卫示例来源的格式（见上文「工作来源接口」），由 `tools/work_sources/gh_queue.py` 读取。下列行会被选中：标记属于 `ready_marks`；被 `open --item` 点名；`[wait]` 行的依赖都已解决（判断与欠账守卫相同）；`[wait]` 行的每个目标都在本次选中的项或它们的 PR 里。带 `{hold=…}` 的行和标记为 `done`、`later`、`ask` 的行不选。行上的 `{pr=#N}` 指向开放 PR 时，该 PR 的分支直接成为成员。
+
+### 验证命令约定
+
+`verify.command` 在集成提交的分离工作树里运行，标准输出和标准错误追加到 `<wave_dir>/<id>.verify.log`。环境变量：`WAVE_ID`、`WAVE_BASE`、`WAVE_HEAD`、`WAVE_MEMBERS`（JSON，成员编号到 head）、`WAVE_LOG`、`WAVE_RESULT`；`--delta` 时另有 `WAVE_DELTA`，指向 JSON 文件 `{"test_ids", "tests", "steps"}`。命令把结果以 JSON 写入 `WAVE_RESULT`：`status`（`pass` 或 `fail`）、`drop`（失败归因的成员编号）、`tests`、`test_ids`、`steps`、`reason`、`degraded`、`seconds`、`runner`。没写结果、超时、`degraded` 为真，或失败却没指出任何测试和步骤时，记为 `undecided`，既不算通过也不算失败。
+
+### 还没有的
+
+一次发布全部成员的 `collect-to-pr.py --wave` 依赖还在 PR 里的 `collect-to-pr.py`，等它合入后再加。在此之前，新开的成员 PR 不会写回 wave 文件，`passed-heads` 只覆盖已登记 PR 号的成员（开 wave 时已有 PR，或用 `wave.py add --pr` 登记）。
+
+测试：`python3 -m pytest tools/test_wave.py`（只用临时 git 仓库，不需要注册表文件）。
+
 ## 本地敏感信息不提交
 
 这个仓库是公开的，只放能分享的东西。下面这些留在本机，不要提交：
@@ -217,7 +266,7 @@ cp config/statusline.py ~/.claude/
 
 - 绑定我私人服务的 hook 和工具（看板派发、协调器对账、记录库）。
 - 体积很大、可以重新生成的 `.claude-plugin/types/claude-code*`。
-- `tools/` 下的测试要读上面没公开的两个注册表文件，没有它们跑不起来。
+- `tools/` 下的测试要读上面没公开的两个注册表文件，没有它们跑不起来（`test_wave.py` 除外）。
 
 ## 许可
 

@@ -580,6 +580,56 @@ def resolve_run_base(repo: str, base: str) -> str:
     return result.stdout.strip()
 
 
+WAVE_TOOL = os.environ.get("WAVE_TOOL") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "wave.py")
+
+
+def wave_module() -> Any:
+    spec = importlib.util.spec_from_file_location("wave_tool", WAVE_TOOL)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    return mod
+
+
+def wave_check(a: argparse.Namespace, cfg: Cfg) -> None:
+    """--wave: the wave is open and belongs to this repo key, the branch is new to it, and the run starts from the wave's base."""
+    if not getattr(a, "wave", None):
+        return
+    if not a.base or not a.branch:
+        die("--wave needs --base and --branch; next: add them, or drop --wave")
+    mod = wave_module()
+    try:
+        w = mod.load(a.wave)
+    except mod.Refuse as e:
+        die("%s; next: wave.py status" % e)
+    if w.get("repo") != a.repo:
+        die("wave %s belongs to repo %s, not %s; next: --repo %s, or run without --wave" % (a.wave, w.get("repo"), a.repo, w.get("repo")))
+    if w.get("state") != "open":
+        die("wave %s is %s; next: run without --wave, or open a new wave" % (a.wave, w.get("state")))
+    if any(m.get("branch") == a.branch for m in w["members"]):
+        die("branch %s is already a member of wave %s; next: run without --wave for a fix round" % (a.branch, a.wave))
+    sha = resolve_run_base(cfg["repo"], a.base)
+    if sha != w["base"]:
+        die("--base %s is %s, not the base %s of wave %s; next: --base %s" % (a.base, sha[:10], w["base"][:10], a.wave, w["base"]))
+    a.wave_base = sha
+
+
+def wave_join(a: argparse.Namespace, tdir: str, meta: Dict[str, Any]) -> None:
+    """Record the started run as a wave member; a failure leaves the run going and names the manual step."""
+    if not getattr(a, "wave", None):
+        return
+    try:
+        wave_module().add_member(a.wave, a.branch, a.task, meta.get("owner") or meta.get("claude_session") or "",
+                                 [a.item] if getattr(a, "item", None) else [], None, "", getattr(a, "wave_base", ""))
+        meta["wave"] = a.wave
+        fresh = load_meta(tdir) or meta
+        fresh["wave"] = a.wave
+        save_meta(tdir, fresh)
+        print("wave %s: %s recorded as a member" % (a.wave, a.branch))
+    except Exception as e:  # noqa: BLE001 - the run already started; say how to record it
+        print("warn: wave %s membership not recorded (%s); next: wave.py add %s --branch %s --task %s"
+              % (a.wave, e, a.wave, shlex.quote(a.branch), a.task))
+
+
 def assemble_run_prompt(cfg: Cfg, base: Optional[str], tdir: str, run_dir: str, preamble: Optional[str] = None,
                         *, dry_run: bool = False) -> Optional[Tuple[str, str]]:
     if not base or "structure" not in cfg:
@@ -705,6 +755,7 @@ def cmd_run(a: argparse.Namespace) -> None:
         die("run needs --base and --branch for a worktree; next: supply both flags")
     if triage and (a.base or a.branch or a.wt):
         die("triage uses no branch or worktree; next: drop --base, --branch and --wt")
+    wave_check(a, cfg)
     rid = task_rid(a.repo, a.task)
     rec_mod, con = records_store()
     rec = rec_mod.get_record(con, rid)
@@ -813,8 +864,9 @@ def cmd_run(a: argparse.Namespace) -> None:
         except OSError as e:
             die("cannot start %s (%s); next: check that the launcher exists and is executable" % (cmd[0], e))
         report_run("start", meta, state="running", pid=proc.pid)
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(sig, lambda s, _f: proc.send_signal(s))
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, lambda s, _f: proc.send_signal(s))
+        wave_join(a, tdir, meta)
     saw_exit = False
     with open(log, "a", encoding="utf-8") as lf:
         assert proc.stdout is not None
@@ -2008,9 +2060,18 @@ def cmd_status(a: argparse.Namespace) -> None:
     snap = status_snapshot(a.active_only, a.session)
     if a.session is not None:
         del snap["threads"]
+    if os.path.isfile(WAVE_TOOL):
+        try:
+            snap["waves"] = [{"id": w["id"], "repo": w.get("repo"), "state": w.get("state"), "base": w["base"], "opened_at": w["opened_at"],
+                              "members": [m["branch"] for m in w["members"]], "pending": [p.get("item") for p in w.get("pending", [])]}
+                             for w in wave_module().all_waves() if w.get("state") in ("open", "closed", "verified")]
+        except Exception as e:  # noqa: BLE001 - status stays readable without wave state
+            snap["waves_error"] = str(e)[:200]
     if a.json:
         print(json.dumps(snap, ensure_ascii=False))
         return
+    for w in snap.get("waves", []):
+        print("wave %s %s/%s base %s members %d pending %d" % (w["id"], w["repo"], w["state"], w["base"][:10], len(w["members"]), len(w["pending"])))
     for r in snap["runs"]:
         print("%-8s %s/%s %s %s %ds%s" % (r["state"], r["repo"], r["task"], r["model"], r["effort"], r["elapsed_s"],
                                          " FILTERED" if r["filtered"] else ""))
@@ -2617,6 +2678,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
         meta["pid"] = int(pid.group(1))
         save_meta(tdir, meta)
         report_run("start", meta, state="running")
+        wave_join(a, tdir, meta)
     log = os.path.join(tdir, "launch.log")
     print("start %s: %s %s on %s, host %s pid %s, remote dir %s, log %s" % (a.task, a.model, a.effort, a.branch, a.host, pid.group(1), rdir, log))
     sys.stdout.flush()
@@ -3230,6 +3292,8 @@ def main() -> None:
     p.add_argument("--sibling", action="append", help="with --host: <dir-name>@<sha> of a repo under %s shipped next to the checkout, repeatable" % SIBLING_ROOT)
     p.add_argument("--wait", action=argparse.BooleanOptionalAction, default=None,
                    help="with --host: block until the node run exits (default); --no-wait returns once it has started")
+    p.add_argument("--wave", help="record the run as a member of this open wave (wave.py); --base must resolve to the wave's base")
+    p.add_argument("--item", help="queue item id the run carries; recorded with --wave")
     p.set_defaults(fn=cmd_run)
 
     p = add("report", "Print a compact (about 40 lines) summary of a run; reads only.")
