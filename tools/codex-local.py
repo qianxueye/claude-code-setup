@@ -902,7 +902,7 @@ def cmd_run(a: argparse.Namespace) -> None:
             with open(snap, "w", encoding="utf-8") as f:
                 f.write("".join("%s %s\n" % (k, v) for k, v in sorted(hs.items())))
         meta = {"task": a.task, "repo": a.repo, "base": a.base or "", "branch": a.branch or "", "wt": wt, "model": a.model,
-                "effort": a.effort, "mode": mode, "stall_sec": a.stall_sec or 1800, "cmd": shown,
+                "engine": getattr(a, "engine", "codex"), "effort": a.effort, "mode": mode, "stall_sec": a.stall_sec or 1800, "cmd": shown,
                 "claude_session": os.environ.get("CLAUDE_CODE_SESSION_ID", ""),
                 "started": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
         if cfg.get("_generic"):
@@ -2739,7 +2739,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
             die("shipping to %s failed (%s); next: ssh %s and check %s" % (a.host, ssh_err(r), h["ssh"], rdir))
         started = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         meta = {"task": a.task, "repo": a.repo, "base": a.base, "base_sha": base_sha, "branch": a.branch, "wt": wt, "model": a.model,
-                "effort": a.effort, "mode": "web" if getattr(a, "web", False) else "", "stall_sec": a.stall_sec or 1800, "host": a.host, "remote_dir": rdir,
+                "engine": getattr(a, "engine", "codex"), "effort": a.effort, "mode": "web" if getattr(a, "web", False) else "", "stall_sec": a.stall_sec or 1800, "host": a.host, "remote_dir": rdir,
                 "repo_dir": repo_dir, "pid": None, "siblings": ["%s@%s" % (n, s) for n, _, s in sibs],
                 "cmd": "run --host %s" % a.host, "claude_session": os.environ.get("CLAUDE_CODE_SESSION_ID", ""), "started": started}
         if requested_sha != base_sha:
@@ -2949,7 +2949,7 @@ def report_run(kind: str, meta: Dict[str, Any], **fields: Any) -> None:
     """Hand a run's start or end to the inflight board's uploader; never fails or delays the dispatch."""
     try:
         at = datetime.datetime.now(datetime.timezone.utc)
-        run = {k: meta.get(k) for k in ("repo", "task", "branch", "wt", "model", "effort", "base", "host", "remote_dir", "pid", "started")}
+        run = {k: meta.get(k) for k in ("repo", "task", "branch", "wt", "model", "engine", "effort", "base", "host", "remote_dir", "pid", "started")}
         if kind == "end" and "elapsed_s" not in fields:
             with contextlib.suppress(ValueError):
                 fields["elapsed_s"] = int(at.timestamp()) - calendar.timegm(time.strptime(meta.get("started") or "", "%Y-%m-%dT%H:%M:%SZ"))
