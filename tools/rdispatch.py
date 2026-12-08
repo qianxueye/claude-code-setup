@@ -76,7 +76,7 @@ LAUNCH_GRACE_SEC = 360  # above codex-local's 300 s ssh cap for the start step
 STEP_RE = r'^\{"type":"item\.completed","item":\{"id":"[^"]*","type":"(command_execution|file_change|mcp_tool_call|web_search)"'
 SPEC_KEYS = {"repo", "task", "pool", "provider", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
              "base", "branch", "context", "rulings", "max_diff_lines", "repair_rounds", "max_rungs", "apply", "kind", "wave",
-             "item", "dest", "package"}
+             "item", "dest", "package", "allow_duplicate"}
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$")
 
 
@@ -177,6 +177,18 @@ class Health:
 
 # ---------------------------------------------------------------- spec
 
+def branch_worktree(path: str, branch: str) -> str:
+    """The worktree that has the branch checked out, else an empty string."""
+    out = subprocess.run(["git", "-C", path, "worktree", "list", "--porcelain"], capture_output=True, text=True, timeout=60).stdout
+    wt = ""
+    for line in out.splitlines():
+        if line.startswith("worktree "):
+            wt = line[len("worktree "):]
+        elif line == "branch refs/heads/" + branch:
+            return wt
+    return ""
+
+
 def wave_tool() -> Any:
     spec = importlib.util.spec_from_file_location("rdispatch_wave", WAVE_TOOL)
     mod = importlib.util.module_from_spec(spec)
@@ -233,6 +245,11 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     for k in ("base", "wave"):
         if k in spec and (not isinstance(spec[k], str) or not spec[k].strip()):
             raise Refuse("spec.%s must be a non-empty string" % k)
+    if "allow_duplicate" in spec:
+        if not isinstance(spec["allow_duplicate"], str) or not spec["allow_duplicate"].strip():
+            raise Refuse("spec.allow_duplicate must be the reason, a non-empty string")
+        if "--allow-duplicate" not in run_flags():
+            raise Refuse("spec.allow_duplicate needs `codex-local.py run --allow-duplicate`, which this codex-local.py does not offer")
     paths = spec.get("allowed_write_paths")
     if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p.strip() for p in paths):
         raise Refuse("spec.allowed_write_paths is required: a non-empty list of repo-relative paths, dir/ prefixes or globs")
@@ -670,9 +687,12 @@ class CodexProvider(Provider):
                "--model", att["model"], "--effort", att["effort"], "--host", node, "--no-wait",
                "--verify-file", vfile, "--verify-timeout", str(self.lim["verify_timeout_sec"]),
                "--verify-gate-sec", str(self.lim["verify_gate_sec"])]
-        for k in ("item", "dest"):
+        for k in ("item", "dest", "allow_duplicate"):
             if att.get(k):
-                cmd += ["--" + k, att[k]]
+                cmd += ["--" + k.replace("_", "-"), att[k]]
+        wt = branch_worktree(cfg_repo["repo"], att["branch"])
+        if wt:
+            cmd += ["--wt", wt]
         if seed:
             sfile = os.path.join(logdir, "seed.patch")
             with open(sfile, "wb") as f:
@@ -932,7 +952,7 @@ class Dispatcher:
                 if os.path.exists(os.path.join(self.run_dir(did), "ABORT")):
                     return self.final(st, "handback", "aborted by request", start)
                 att = {"dispatch": did, "n": n, "task": reuse or "%s-a%d" % (task, n), "reuse": bool(reuse), "repo": spec["repo"], "branch": spec["branch"],
-                       "item": spec.get("item"), "dest": spec.get("dest"),
+                       "item": spec.get("item"), "dest": spec.get("dest"), "allow_duplicate": spec.get("allow_duplicate"),
                        "base_sha": base_sha, "provider": rung["provider"], "model": rung["model"], "effort": rung["effort"],
                        "tier": rung["tier"], "repair": repairs, "error": error, "hint": hint, "started": now_iso(self.clock())}
                 res = self.attempt(spec, att, context, seed, st)
@@ -1221,10 +1241,19 @@ def resolver(cfg: Dict[str, Any]) -> Callable[[Dict[str, Any]], Tuple[str, str, 
             raise Refuse("base %s does not resolve in %s" % (base, path))
         if wave and r.stdout.strip() != wave["base"]:
             raise Refuse("base %s is %s, not the base %s of wave %s" % (base, r.stdout.strip()[:10], wave["base"][:10], spec["wave"]))
-        if spec.get("apply", True) and subprocess.run(["git", "-C", path, "rev-parse", "--verify", "--quiet", "refs/heads/" + spec["branch"]],
-                                                      capture_output=True).returncode == 0:
-            raise Refuse("branch %s already exists locally; pick a new branch, or set apply=false" % spec["branch"])
         sha = r.stdout.strip()
+        head = subprocess.run(["git", "-C", path, "rev-parse", "--verify", "--quiet", "refs/heads/" + spec["branch"] + "^{commit}"],
+                              capture_output=True, text=True, timeout=60)
+        if spec.get("apply", True) and head.returncode == 0:  # a fix round continues the branch from its head
+            if wave:
+                raise Refuse("branch %s already exists; a new wave member starts a new branch" % spec["branch"])
+            tip = head.stdout.strip()
+            if subprocess.run(["git", "-C", path, "merge-base", "--is-ancestor", sha, tip], capture_output=True, timeout=60).returncode:
+                raise Refuse("base %s is not an ancestor of branch %s (%s); pass a base the branch contains" % (base, spec["branch"], tip[:10]))
+            wt = branch_worktree(path, spec["branch"])
+            if wt and subprocess.run(["git", "-C", wt, "status", "--porcelain"], capture_output=True, text=True, timeout=60).stdout.strip():
+                raise Refuse("worktree %s of branch %s is not clean; commit or discard its changes first" % (wt, spec["branch"]))
+            sha = tip
         return sha, path, context_section(spec, path, sha, cfg["limits"]["context_lines"])
     return resolve
 
