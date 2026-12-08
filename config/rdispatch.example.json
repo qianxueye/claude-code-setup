@@ -96,6 +96,56 @@
      "06:00-10:00"
     ]
    }
+  },
+  "local-llm": {
+   "enabled": false,
+   "nodes": [
+    "node-1"
+   ],
+   "host_flag_by_repo": {},
+   "tunnel": {
+    "target": "llm-host:8080",
+    "port": 18080
+   },
+   "limits": {
+    "max_turns": 40,
+    "timeout_sec": 1800,
+    "repair_rounds": 1
+   },
+   "rungs": [
+    {
+     "model": "local-model",
+     "effort": "none"
+    }
+   ],
+   "pi_models": {
+    "api": "openai-completions",
+    "apiKey": "none",
+    "compat": {
+     "thinkingFormat": "qwen-chat-template",
+     "supportsDeveloperRole": false,
+     "supportsReasoningEffort": false,
+     "supportsStore": false,
+     "maxTokensField": "max_tokens"
+    },
+    "models": [
+     {
+      "id": "local-model",
+      "reasoning": true,
+      "input": [
+       "text"
+      ],
+      "contextWindow": 131072,
+      "maxTokens": 32768,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0
+      }
+     }
+    ]
+   }
   }
  },
  "hooks": {

@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Run pi in place of `codex exec` on a build node: same arguments and output files, pi's JSON events rewritten as Codex events.
 
-sandbox-exec confines writes to the Codex writable roots plus /tmp and $TMPDIR, as Codex workspace-write does; the provider key
-comes from ~/.<provider>/api_key, reaches pi only, and is scrubbed from every output. pi exits 0 in JSON mode even when the
-request failed, so the last assistant message decides.
+Writes stay in the Codex writable roots plus /tmp and $TMPDIR, no ~/.<name>/api_key is readable, and the provider key is scrubbed
+from every output; pi exits 0 in JSON mode even when the request failed, so the last assistant message decides. See README "pi 节点".
 """
 import argparse
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -45,12 +45,13 @@ def sbpl(s: str) -> str:
     return '"%s"' % s.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def profile(roots, keydir: str) -> str:
-    """Seatbelt profile: everything allowed except writes outside the roots and any access to the key directory."""
+def profile(roots, keydir: str, home: str) -> str:
+    """Seatbelt profile: everything allowed except writes outside the roots, any access to the key directory and reads of any provider key."""
     allow = ["(subpath %s)" % sbpl(r) for r in roots]
     allow += ['(literal "/dev/null")', '(literal "/dev/zero")', '(literal "/dev/tty")', '(regex #"^/dev/fd/")', '(regex #"^/dev/ttys[0-9]+$")']
+    keys = '(regex #"^%s/\\.[^/]+/api_key$")' % re.sub(r'([.^$|?*+()\[\]{}\\"])', r"\\\1", home)
     return "\n".join(["(version 1)", "(allow default)", "(deny file-write*)", "(allow file-write* %s)" % " ".join(allow),
-                      "(deny file-read* file-write* (subpath %s))" % sbpl(keydir)]) + "\n"
+                      "(deny file-read* file-write* (subpath %s))" % sbpl(keydir), "(deny file-read* %s)" % keys]) + "\n"
 
 
 def text_of(result) -> str:
@@ -73,33 +74,42 @@ def main() -> int:
     pi = os.environ.get("PI_EXEC_BIN") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "node_modules", ".bin", "pi")
     if not os.access(pi, os.X_OK):
         die_env("pi not found at %s" % pi)
+    rdir = os.path.dirname(os.path.abspath(a.last))
+    models = os.path.join(os.path.dirname(rdir), ".rdispatch", os.path.basename(rdir) + ".pi-models.json")
+    has_models = os.path.isfile(models)
     keyfile = os.path.expanduser("~/.%s/api_key" % provider)
+    key = ""
     try:
         with open(keyfile, encoding="utf-8") as f:
             key = f.read().strip()
+    except FileNotFoundError:
+        if not has_models:
+            die_env("no %s key file and no models file for this run" % provider)
     except OSError as e:
         die_env("cannot read the %s key file: %s" % (provider, e.strerror))
-    if len(key) < 8:
-        die_env("the %s key file is empty" % provider)
-    scrub = lambda s: s.replace(key, "[redacted]")  # noqa: E731
+    if (key or not has_models) and len(key) < 8:
+        die_env("the %s key file is empty or too short" % provider)
+    scrub = (lambda s: s.replace(key, "[redacted]")) if key else (lambda s: s)  # noqa: E731
 
     try:
         roots = json.loads(a.cfg.get("sandbox_workspace_write.writable_roots", "[]"))
     except ValueError:
         die_env("writable_roots is not JSON")
     roots = sorted({os.path.realpath(os.path.expanduser(r)) for r in roots + [a.cwd, "/tmp", os.environ.get("TMPDIR") or "/tmp"]})
-    rdir = os.path.dirname(os.path.abspath(a.last))
     agent_dir = os.path.join(rdir, "pi-agent")
     os.makedirs(agent_dir, exist_ok=True)
+    if has_models:
+        shutil.copyfile(models, os.path.join(agent_dir, "models.json"))
     effort = a.cfg.get("model_reasoning_effort", "high").strip("'\"")
-    cmd = ["/usr/bin/sandbox-exec", "-p", profile(roots, os.path.realpath(os.path.dirname(keyfile))), pi,
+    cmd = ["/usr/bin/sandbox-exec", "-p", profile(roots, os.path.realpath(os.path.dirname(keyfile)), os.path.realpath(os.path.expanduser("~"))), pi,
            "--mode", "json", "--no-session", "--provider", provider, "--model", model, "--thinking", THINKING.get(effort, effort)]
     standing = os.path.expanduser("~/.codex/AGENTS.md")  # the Codex hosts' standing run rules apply to pi runs too
     if os.path.isfile(standing):
         cmd += ["--append-system-prompt", standing]
     cmd.append("Carry out the task given above.")
     env = dict(os.environ, PI_CODING_AGENT_DIR=agent_dir, PI_SKIP_VERSION_CHECK="1")
-    env[re.sub(r"[^A-Z0-9]", "_", provider.upper()) + "_API_KEY"] = key
+    if key:
+        env[re.sub(r"[^A-Z0-9]", "_", provider.upper()) + "_API_KEY"] = key
     prompt = sys.stdin.buffer.read()
     head = git(a.cwd, "rev-parse", "HEAD").stdout.decode().strip()
 
@@ -181,7 +191,7 @@ def main() -> int:
         rc, reason = 1, "pi produced no assistant message"
     elif last.get("stopReason") in ("error", "aborted", "length"):
         rc, reason = 1, "pi: %s: %s" % (last["stopReason"], last.get("errorMessage") or "no message")
-    if head:
+    if head and key:
         git(a.cwd, "add", "-N", ".")
         if key.encode() in git(a.cwd, "diff", "--binary", head).stdout:
             git(a.cwd, "reset", "-q", "--hard", head)

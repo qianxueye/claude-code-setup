@@ -112,10 +112,11 @@ ssh <节点> 'mkdir -p ~/.codex && test ! -e ~/.codex/AGENTS.md' && scp config/c
 
 Codex 以外的模型（例如 DeepSeek）在节点上由 pi 运行。`codex-local.py run --host <节点> --engine pi` 在节点上调用 `pi-exec.py`；它接受 `codex exec` 的参数，输出 Codex 格式的事件，所以收取、验收和状态命令都不用改。
 
-- 只在 macOS 节点上运行：pi 本身没有沙箱，`pi-exec.py` 用 `sandbox-exec` 把写入限制在 Codex 的可写目录内。没有 `sandbox-exec` 时以退出码 70 拒绝运行。
+- 只在 macOS 节点上运行：pi 本身没有沙箱，`pi-exec.py` 用 `sandbox-exec` 把写入限制在 Codex 的可写目录、`/tmp` 和 `$TMPDIR` 内（与 Codex 的 workspace-write 相同），并禁止读取任何 `~/.<名称>/api_key`。没有 `sandbox-exec` 时以退出码 70 拒绝运行。
 - 密钥：每个 provider 一个文件 `~/.<provider>/api_key`，权限 0600。`pi-exec.py` 读取后只传给 pi（环境变量 `<PROVIDER>_API_KEY`），沙箱禁止 pi 及其子进程读这个目录。密钥出现在事件、最后消息或 stderr 里时替换为 `[redacted]`；出现在检出的改动里时，重置检出，以退出码 3 结束。
 - pi 在 JSON 模式下请求失败也返回 0，`pi-exec.py` 按最后一条模型消息的 `stopReason` 判定：`error`、`aborted`、`length` 或没有消息都算失败（退出码 1），错误文字写进 stderr，派工器据此区分 API 故障。
 - 节点上的 `~/.codex/AGENTS.md` 也作为追加的系统提示传给 pi。
+- pi 不认识的 provider（例如自建的 OpenAI 兼容服务）由 rdispatch 在每次运行前写入的模型文件定义：`<work_root>/.rdispatch/<任务名>.pi-models.json`，内容是 pi `models.json` 的格式。`pi-exec.py` 把它复制进本次运行的 pi 配置目录；有这个文件时可以没有密钥文件。运行结束时 rdispatch 删除它。
 
 安装（在节点上；版本号写成你核对过的版本）：
 
@@ -298,7 +299,7 @@ EOF
 
 ### 一次派工的过程
 
-1. 按 `pool` 排出模型梯级。不可用的 provider 跳过，并写进回执。`codex` 以外的 provider 都经 pi 运行（见「pi 节点」）；它在 `enabled` 为 false 或处于 `peak_utc` 时段时不可用。
+1. 按 `pool` 排出模型梯级。不可用的 provider 跳过，并写进回执。`codex` 以外的 provider 都经 pi 运行（见「pi 节点」）；它在 `enabled` 为 false 或处于 `peak_utc` 时段时不可用，配了 `tunnel` 的 provider 在服务端没有空闲槽位或答 5xx 时也不可用。spec 用 `provider` 指定一个配了 `rungs` 的 provider 时，梯级是它自己的 `rungs`，之后接 `escalate_to` 池。
 2. 选有空位、未在冷却期的节点，按 `base` 建独立检出。任务正文只含目标、步骤、允许路径、验收命令、限额和指定的接口摘要与文件切片，不带主会话的历史。
 3. 模型退出后，派工器取回补丁，检查改动路径是否都在白名单内、改动行数是否超过上限。两项都通过后才写 go 文件，节点趁环境还在时运行 `verify_cmd`。验收脚本和 `run.sh` 用 sha256 校验，验收前后补丁摘要必须一致。
 4. 处理结果：
@@ -323,6 +324,9 @@ EOF
 
 - 把 `config/rdispatch.example.json` 复制为 `~/.claude/tools/rdispatch.json`，或用 `RDISPATCH_CONFIG` 指定路径。节点名取自 `codex-local.hosts.json`；`providers.codex.host_flag_by_repo` 写成 `{"<仓库键>": "<主机字段>"}` 时，该仓库只用这个字段为真的节点。
 - `providers` 里 `codex` 以外的每一项是一个经 pi 运行的 provider，名字就是 pi 的 provider id，梯级里的 `model` 是 pi 的模型 id。字段：`enabled`、`peak_utc`（该 provider 的高峰价时段，这段时间跳过）、`nodes`、`host_flag_by_repo`（与 `codex` 相同）。只用 `codex-local.hosts.json` 里有 `pi` 字段的节点，与 Codex 共用节点的运行名额。
+- 只有本机能访问的模型服务（例如在本机所在的私有网络里）：给 provider 配 `tunnel: {"target": "<主机>:<端口>", "port": <节点端口>}` 和 `pi_models`（pi `models.json` 里单个 provider 的内容，不写 `baseUrl`）。每次运行时 rdispatch 从本机开一条 `ssh -R 127.0.0.1:<节点端口>:<target>` 反向隧道，经隧道确认服务应答后写入模型文件（`baseUrl` 指向隧道），运行结束时关闭隧道；隧道另有远端 `sleep` 兜底，派工器意外退出也会在限时后断开。可用性检查直接从本机访问 `<target>/slots`，不经代理。
+- provider 的 `limits` 可以给它的梯级压低 `timeout_sec`、`max_turns`、`repair_rounds`（取与 spec 中较小的值）。`rungs` 是只在 spec 指定该 provider 时使用的梯级，适合试用期、不进任何池的模型。
+- 模型服务端故障（provider 经 pi 报 API 错误，或隧道不通）记为 `endpoint`：不让节点进入冷却，也不换节点重试。
 - `limits` 里的值都是普通配置，有默认值，可以逐项覆盖。
 - 不支持 wave：wave 成员继续用 `codex-local.py run --wave`。
 - 测试：`python3 -m pytest -q tools/test_rdispatch.py hooks/tests/test_remote_dispatch_guard.py`。

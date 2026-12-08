@@ -5,6 +5,7 @@ The Codex engine is codex-local.py next to this file; this tool drives it and ne
 """
 import argparse
 import ast
+import atexit
 import contextlib
 import datetime
 import fcntl
@@ -21,6 +22,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 TOOLS = os.path.dirname(os.path.realpath(__file__))
@@ -48,7 +51,9 @@ LIMITS = {
     "busy_cooldown_sec": 120, "launch_wait_sec": 90, "launch_timeout_sec": 1200, "poll_sec": 20, "lost_polls": 8,
     "verify_timeout_sec": 1200, "verify_gate_sec": 900, "receipt_lines": 40, "hunk_lines": 20, "verify_tail_lines": 8,
     "stat_lines": 12, "context_lines": 400, "line_chars": 200, "no_capacity_wait_sec": 1800,
+    "slot_check_sec": 10, "tunnel_wait_sec": 30, "tunnel_margin_sec": 600,
 }
+RUNG_CAPS = ("timeout_sec", "max_turns", "repair_rounds")  # rdispatch.json providers.<name>.limits may lower these for its rungs
 DEFAULT_CONFIG = {
     "state_dir": "~/.claude/tools/remote-dispatch",
     "default_repo": "",
@@ -890,14 +895,19 @@ class Dispatcher:
         atomic_json(os.path.join(self.run_dir(st["id"]), "state.json"), st)
 
     def ladder(self, spec: Dict[str, Any], now: float) -> Tuple[List[Dict[str, Any]], List[str]]:
-        entries = [dict(e, tier="pool") for e in self.cfg["pools"][spec["pool"]]]
         esc = self.cfg.get("escalate_to")
-        if esc and esc != spec["pool"] and self.cfg.get("packages", {}).get(spec.get("package") or "", {}).get("escalate", True):
-            entries += [dict(e, tier="heavy") for e in self.cfg["pools"][esc]]
-        if spec["pool"] == esc:
-            entries = [dict(e, tier="heavy") for e in entries]
-        if spec.get("provider"):
-            entries = [e for e in entries if e["provider"] == spec["provider"]]
+        own = (self.cfg["providers"].get(spec.get("provider") or "") or {}).get("rungs")
+        if spec.get("provider") and own:  # a trial provider sits in no pool: its own rungs, then the usual escalation
+            entries = [dict(e, provider=spec["provider"], tier="pool") for e in own]
+            entries += [dict(e, tier="heavy") for e in self.cfg["pools"][esc]] if esc else []
+        else:
+            entries = [dict(e, tier="pool") for e in self.cfg["pools"][spec["pool"]]]
+            if esc and esc != spec["pool"] and self.cfg.get("packages", {}).get(spec.get("package") or "", {}).get("escalate", True):
+                entries += [dict(e, tier="heavy") for e in self.cfg["pools"][esc]]
+            if spec["pool"] == esc:
+                entries = [dict(e, tier="heavy") for e in entries]
+            if spec.get("provider"):
+                entries = [e for e in entries if e["provider"] == spec["provider"]]
         out, skipped = [], []
         for e in entries:
             prov = self.providers.get(e["provider"])
@@ -965,6 +975,8 @@ class Dispatcher:
         while i < len(ladder) and rungs < spec["max_rungs"]:
             rung = ladder[i]
             rungs += 1
+            caps = (self.cfg["providers"].get(rung["provider"]) or {}).get("limits") or {}
+            rs = dict(spec, **{k: min(spec[k], int(caps[k])) for k in RUNG_CAPS if k in caps})
             seed: Optional[bytes] = None
             error, prev_fp, repairs, infra = "", None, 0, 0
             lateral = False
@@ -975,8 +987,9 @@ class Dispatcher:
                 att = {"dispatch": did, "n": n, "task": reuse or "%s-a%d" % (task, n), "reuse": bool(reuse), "repo": spec["repo"], "branch": spec["branch"],
                        "item": spec.get("item"), "dest": spec.get("dest"), "allow_duplicate": spec.get("allow_duplicate"),
                        "base_sha": base_sha, "provider": rung["provider"], "model": rung["model"], "effort": rung["effort"],
-                       "tier": rung["tier"], "repair": repairs, "error": error, "hint": hint, "started": now_iso(self.clock())}
-                res = self.attempt(spec, att, context, seed, st)
+                       "tier": rung["tier"], "repair": repairs, "error": error, "hint": hint, "started": now_iso(self.clock()),
+                       "timeout_sec": rs["timeout_sec"]}
+                res = self.attempt(rs, att, context, seed, st)
                 if res.get("reason") != "no_capacity":
                     reuse = res.get("reuse_task")
                 st.pop("current", None)
@@ -998,7 +1011,7 @@ class Dispatcher:
                     if str(res.get("applied", "")).startswith("apply failed"):
                         return self.final(st, "handback", "%s; verified patch kept at %s" % (res["applied"], res["patch"]), start, res)
                     return self.final(st, "accepted", "", start, res)
-                if res["reason"] == "verify" and repairs < spec["repair_rounds"]:
+                if res["reason"] == "verify" and repairs < rs["repair_rounds"]:
                     if prev_fp is not None and res["fingerprint"] == prev_fp:
                         res["note"] = st["attempts"][-1]["note"] = "same error fingerprint twice; repairs stopped"
                         self.save(st)
@@ -1123,7 +1136,10 @@ class Dispatcher:
             res["wall"] = int(self.clock() - t0)
             return res
         except InfraError as e:
-            self.health.fail(e.node, e.kind, e.detail)
+            if e.kind == "endpoint":  # the model's server failed, not the node: no cooldown, no retry on another node
+                res["retry_node"] = False
+            else:
+                self.health.fail(e.node, e.kind, e.detail)
             if not h and e.reusable:
                 res["reuse_task"] = att["task"]
             if h:
@@ -1289,12 +1305,18 @@ def resolver(cfg: Dict[str, Any]) -> Callable[[Dict[str, Any]], Tuple[str, str, 
 
 
 class PiProvider(CodexProvider):
-    """A non-Codex model run through pi on nodes whose codex-local hosts entry has a pi wrapper; skipped, never failed, while disabled or in its peak window."""
+    """A non-Codex model run through pi on nodes whose codex-local hosts entry has a pi wrapper; skipped, never failed, while disabled or in its peak window.
+
+    With providers.<name>.tunnel, the model's server is reachable only from this machine: each run gets its own ssh reverse tunnel,
+    closed at finish and bounded by a remote sleep, and a models file that points pi at the tunnel (README "pi 节点").
+    """
     engine = "pi"
 
     def __init__(self, name: str, cfg: Dict[str, Any], health: Health, logdir_of: Callable[[Dict[str, Any]], str]):
         super().__init__(cfg, health, logdir_of)
         self.name, self.pcfg = name, cfg["providers"].get(name) or {}
+        self.tunnels: Dict[str, subprocess.Popen] = {}
+        atexit.register(lambda: [self.close_tunnel(t) for t in list(self.tunnels)])
 
     def available(self, model: str, now: float) -> Tuple[bool, str]:
         if not self.pcfg.get("enabled"):
@@ -1303,10 +1325,83 @@ class PiProvider(CodexProvider):
             return False, "%s peak window (UTC)" % self.name
         if "--engine" not in run_flags():
             return False, "codex-local.py run offers no --engine"
+        if self.pcfg.get("tunnel"):
+            why = self.slot_state()
+            if why:
+                return False, "%s: %s" % (self.name, why)
         return True, ""
+
+    def slot_state(self) -> str:
+        """'' when the tunnel target answers /slots with an idle slot, else why not; asked directly, never through a proxy."""
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open("http://%s/slots" % self.pcfg["tunnel"]["target"], timeout=self.lim["slot_check_sec"]) as r:
+                slots = json.load(r)
+        except urllib.error.HTTPError as e:
+            return "endpoint answered HTTP %d" % e.code
+        except (OSError, ValueError) as e:
+            return "endpoint unreachable: %s" % e
+        if not isinstance(slots, list) or not any(isinstance(x, dict) and x.get("is_processing") is False for x in slots):
+            return "no idle slot"
+        return ""
 
     def worker_model(self, att: Dict[str, Any]) -> str:
         return "%s/%s" % (self.name, att["model"])
+
+    def exit_class(self, h: Dict[str, Any], p: Dict[str, Any]) -> Optional[str]:
+        kind = super().exit_class(h, p)
+        return "endpoint" if kind == "api" else kind
+
+    def launch(self, att: Dict[str, Any], node: str, body: str, verify_cmd: str, seed: Optional[bytes]) -> Dict[str, Any]:
+        t = self.pcfg.get("tunnel")
+        if not t:
+            return super().launch(att, node, body, verify_cmd, seed)
+        cl, task, port = self.cl, att["task"], int(t["port"])
+        host = cl.host_cfg(node)
+        life = self.lim["launch_timeout_sec"] + int(att.get("timeout_sec") or self.lim["timeout_sec"]) + self.lim["tunnel_margin_sec"]
+        log = open(os.path.join(self.logdir_of(att), "tunnel.log"), "wb")
+        self.tunnels[task] = subprocess.Popen(
+            ["ssh"] + cl.SSH_OPTS + ["-o", "ExitOnForwardFailure=yes", "-R", "127.0.0.1:%d:%s" % (port, t["target"]), host["ssh"], "sleep %d" % life],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+        log.close()
+        gfile = cl.dq(cl.remote_path(host["work_root"], "$HOME").rstrip("/") + "/.rdispatch/" + task + ".pi-models.json")
+        try:
+            probe = "curl -s --noproxy '*' -m 5 -o /dev/null -w '%%{http_code}' http://127.0.0.1:%d/slots" % port
+            deadline, code = time.monotonic() + self.lim["tunnel_wait_sec"], ""
+            while time.monotonic() < deadline and self.tunnels[task].poll() is None:
+                code = cl.ssh_text(cl.ssh_run(host, probe, timeout=20)).strip()
+                if code == "200":
+                    break
+                time.sleep(2)
+            if code != "200":
+                raise InfraError("endpoint", node, "no answer through the tunnel (HTTP %s, tunnel %s)" % (
+                    code or "none", "up" if self.tunnels[task].poll() is None else "exited"))
+            models = {"providers": {self.name: dict(self.pcfg["pi_models"], baseUrl="http://127.0.0.1:%d/v1" % port)}}
+            r = cl.ssh_run(host, "mkdir -p \"$(dirname %s)\" && cat > %s" % (gfile, gfile), json.dumps(models).encode(), timeout=30)
+            if r.returncode:
+                raise InfraError("down", node, "cannot write the models file: %s" % cl.ssh_err(r))
+            return super().launch(att, node, body, verify_cmd, seed)
+        except BaseException:
+            self.close_tunnel(task)
+            cl.ssh_run(host, "rm -f %s" % gfile, timeout=30)
+            raise
+
+    def finish(self, h: Dict[str, Any], accepted: bool, apply: bool, reason: str) -> str:
+        try:
+            return super().finish(h, accepted, apply, reason)
+        finally:
+            if self.pcfg.get("tunnel"):
+                self.close_tunnel(h["task"])
+                self._ssh(h, "rm -f %s.pi-models.json\n" % shlex.quote(h["gate"]))
+
+    def close_tunnel(self, task: str) -> None:
+        p = self.tunnels.pop(task, None)
+        if p and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(5)
+            except subprocess.TimeoutExpired:
+                p.kill()
 
 
 def make_dispatcher(cfg: Dict[str, Any]) -> Dispatcher:
