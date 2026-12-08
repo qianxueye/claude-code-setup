@@ -81,7 +81,7 @@ LAUNCH_GRACE_SEC = 360  # above codex-local's 300 s ssh cap for the start step
 STEP_RE = r'^\{"type":"item\.completed","item":\{"id":"[^"]*","type":"(command_execution|file_change|mcp_tool_call|web_search)"'
 SPEC_KEYS = {"repo", "task", "pool", "provider", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
              "base", "branch", "context", "rulings", "max_diff_lines", "repair_rounds", "max_rungs", "apply", "kind", "wave", "seed_dispatch",
-             "item", "dest", "package", "allow_duplicate"}
+             "item", "dest", "package", "allow_duplicate", "run_checks"}
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$")
 
 
@@ -322,6 +322,9 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     out.setdefault("apply", True)
     if not isinstance(out["apply"], bool):
         raise Refuse("spec.apply must be true or false")
+    out.setdefault("run_checks", True)
+    if not isinstance(out["run_checks"], bool):
+        raise Refuse("spec.run_checks must be true or false")
     out.setdefault("steps", [])
     out.setdefault("rulings", [])
     out.setdefault("context", {})
@@ -546,7 +549,9 @@ def task_body(spec: Dict[str, Any], att: Dict[str, Any], context: List[str]) -> 
           "## Acceptance",
           "After you exit, the dispatcher runs this command in your checkout, outside your sandbox, and accepts the change only on exit code 0:",
           "`%s`" % spec["verify_cmd"],
-          "Run it yourself before you finish. Do not weaken tests or checks to make it pass unless a step says so.", "",
+          *(["Run it yourself before you finish. Do not weaken tests or checks to make it pass unless a step says so."] if spec.get("run_checks", True) else
+            ["Run no tests and no checks: no test suites, linters or structure checks, even where the repository's own instructions ask for them. "
+             "The dispatcher runs the acceptance command after you exit."]), "",
           "## Limits",
           "Finish within %d minutes%s; the run is stopped past %s. The diff may have at most %d changed lines. "
           "Leave the changes uncommitted in the working tree." % (spec["timeout_sec"] // 60, "" if spec["max_turns"] is None else " and %d tool steps" % spec["max_turns"],
