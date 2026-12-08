@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 TOOLS = os.path.dirname(os.path.realpath(__file__))
 CONFIG_PATH = os.environ.get("RDISPATCH_CONFIG") or os.path.join(TOOLS, "rdispatch.json")
 CODEX_LOCAL = os.environ.get("RDISPATCH_CODEX_LOCAL") or os.path.join(TOOLS, "codex-local.py")
+WAVE_TOOL = os.environ.get("RDISPATCH_WAVE_TOOL") or os.path.join(TOOLS, "wave.py")
 PY = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
 _RUN_FLAGS: List[frozenset] = []
 
@@ -60,9 +61,11 @@ DEFAULT_CONFIG = {
         "astra": [{"provider": "codex", "model": "gpt-6.2-astra", "effort": "xhigh"}],
         "slim": [{"provider": "codex", "model": "gpt-6.2-sol", "effort": "xhigh"},
                  {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}],
+        "refactor": [{"provider": "codex", "model": "gpt-6.2-sol", "effort": "xhigh"},
+                     {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}],
     },
     "escalate_to": "astra",
-    "packages": {"refactor": {"pool": "astra"}, "slim": {"pool": "slim", "escalate": False, "require_steps": True}},
+    "packages": {"refactor": {"pool": "refactor", "escalate": False, "require_steps": True}, "slim": {"pool": "slim", "escalate": False, "require_steps": True}},
     "providers": {"codex": {"nodes": []}, "deepseek": {"enabled": False, "peak_utc": {"weekdays": [0, 1, 2, 3, 4],
                                                                                         "ranges": ["01:00-04:00", "06:00-10:00"]}}},
     "api_error_patterns": [r"\b429\b", r"rate.?limit", r"\b5\d\d\b.*(error|status)", r"stream (error|disconnected)",
@@ -174,15 +177,62 @@ class Health:
 
 # ---------------------------------------------------------------- spec
 
+def wave_tool() -> Any:
+    spec = importlib.util.spec_from_file_location("rdispatch_wave", WAVE_TOOL)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    return mod
+
+
+def open_wave(spec: Dict[str, Any]) -> Tuple[Any, Dict[str, Any]]:
+    """spec.wave as an open wave of spec.repo that spec.branch has not joined; a member branch's fix round stays with codex-local."""
+    mod = wave_tool()
+    try:
+        w = mod.load(spec["wave"])
+    except mod.Refuse as e:
+        raise Refuse("wave %s: %s" % (spec["wave"], e))
+    if w.get("repo") != spec["repo"]:
+        raise Refuse("wave %s belongs to repo %s, not %s" % (spec["wave"], w.get("repo"), spec["repo"]))
+    if w.get("state") != "open":
+        raise Refuse("wave %s is %s; members join only while it is open" % (spec["wave"], w.get("state")))
+    if any(m.get("branch") == spec["branch"] for m in w["members"]):
+        raise Refuse("branch %s is already a member of wave %s; its fix round runs as codex-local.py run --wave"
+                     % (spec["branch"], spec["wave"]))
+    return mod, w
+
+
+def wave_join(spec: Dict[str, Any], did: str, owner: str) -> None:
+    """Record spec.branch as a member with no task, so the wave counts it as running until final() marks it ended."""
+    mod, w = open_wave(spec)
+    try:
+        mod.add_member(spec["wave"], spec["branch"], "", owner or "rdispatch " + did, [spec.get("item") or ""], None, "", w["base"])
+    except mod.Refuse as e:
+        raise Refuse("wave %s: %s" % (spec["wave"], e))
+
+
+def wave_end(spec: Dict[str, Any]) -> str:
+    """Mark the dispatch's wave member ended; on failure returns a note naming the manual step."""
+    try:
+        r = subprocess.run([PY, WAVE_TOOL, "mark", spec["wave"], "--branch", spec["branch"], "--ended"],
+                           capture_output=True, text=True, timeout=120)
+        err = (r.stderr or r.stdout).strip()[-200:] if r.returncode else ""
+    except (OSError, subprocess.TimeoutExpired) as e:
+        err = str(e)
+    return "wave mark failed (%s); next: wave.py mark %s --branch %s --ended" % (err, spec["wave"], shlex.quote(spec["branch"])) if err else ""
+
+
 def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(spec, dict):
         raise Refuse("spec must be one JSON object on stdin")
     unknown = sorted(set(spec) - SPEC_KEYS)
     if unknown:
         raise Refuse("unknown spec fields: %s" % ", ".join(unknown))
-    for k in ("goal", "verify_cmd", "base", "branch"):
+    for k in ("goal", "verify_cmd", "branch") + (() if spec.get("wave") else ("base",)):
         if not isinstance(spec.get(k), str) or not spec[k].strip():
             raise Refuse("spec.%s is required (non-empty string)" % k)
+    for k in ("base", "wave"):
+        if k in spec and (not isinstance(spec[k], str) or not spec[k].strip()):
+            raise Refuse("spec.%s must be a non-empty string" % k)
     paths = spec.get("allowed_write_paths")
     if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p.strip() for p in paths):
         raise Refuse("spec.allowed_write_paths is required: a non-empty list of repo-relative paths, dir/ prefixes or globs")
@@ -194,8 +244,6 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
             raise Refuse("spec.%s must be a non-empty string (codex-local --%s)" % (k, k))
         if k in spec and "--" + k not in run_flags():
             raise Refuse("spec.%s needs `codex-local.py run --%s`, which this codex-local.py does not offer" % (k, k))
-    if spec.get("wave"):
-        raise Refuse("waves are not supported by rdispatch v1; wave members keep using codex-local.py run --wave")
     pool = spec.get("pool", "standard")
     if spec.get("package") is not None:
         rule = cfg.get("packages", {}).get(spec["package"])
@@ -854,6 +902,13 @@ class Dispatcher:
         self.save(st)
         if not ladder:
             return self.final(st, "handback", "no available model in pool %s (%s)" % (spec["pool"], "; ".join(skipped)), start)
+        if spec.get("wave"):
+            try:
+                wave_join(spec, did, st["owner"])
+            except Refuse as e:
+                return self.final(st, "refused", str(e), start)
+            st["wave_member"] = True
+            self.save(st)
         try:
             return self._ladder(spec, st, ladder, task, base_sha, context, start)
         except Refuse as e:
@@ -1045,6 +1100,10 @@ class Dispatcher:
         return res
 
     def final(self, st: Dict[str, Any], status: str, reason: str, start: float, res: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        if st.get("wave_member") and not st.get("wave_ended"):
+            note = wave_end(st["spec"])
+            st["wave_ended"] = not note
+            reason = "%s; %s" % (reason, note) if note else reason
         st["status"], st["reason"] = status, reason
         st["wall"] = int(self.clock() - start)
         st["receipt"] = receipt(st, res, self.lim)
@@ -1132,7 +1191,7 @@ def receipt(st: Dict[str, Any], res: Optional[Dict[str, Any]], lim: Dict[str, An
             L.append("next: review the hunks, then codex-local.py commit %s --repo %s -m ... (or discard)" % (res["task"], st["spec"]["repo"]))
         else:
             L.append(cut("next: the run is retired; to use the change, git apply %s on a branch at %s (or discard)"
-                         % (res.get("patch"), str(st.get("base_sha") or st["spec"]["base"])[:12])))
+                         % (res.get("patch"), str(st.get("base_sha") or st["spec"].get("base"))[:12])))
     elif st["status"] == "handback":
         lp = next((a.get("patch") for a in reversed(atts) if a.get("patch")), None)
         L.append(cut("handback: Claude takes it over; last failed patch %s" % (lp or "-")))
@@ -1152,10 +1211,16 @@ def resolver(cfg: Dict[str, Any]) -> Callable[[Dict[str, Any]], Tuple[str, str, 
         if not isinstance(repo, dict) or not repo.get("repo"):
             raise Refuse("repo %s is not a codex-local repository with a path" % spec["repo"])
         path = repo["repo"]
-        r = subprocess.run(["git", "-C", path, "rev-parse", "--verify", "--quiet", "--end-of-options", spec["base"] + "^{commit}"],
+        base, wave = spec.get("base"), None
+        if spec.get("wave"):
+            wave = open_wave(spec)[1]
+            base = base or wave["base"]
+        r = subprocess.run(["git", "-C", path, "rev-parse", "--verify", "--quiet", "--end-of-options", base + "^{commit}"],
                            capture_output=True, text=True, timeout=60)
         if r.returncode:
-            raise Refuse("base %s does not resolve in %s" % (spec["base"], path))
+            raise Refuse("base %s does not resolve in %s" % (base, path))
+        if wave and r.stdout.strip() != wave["base"]:
+            raise Refuse("base %s is %s, not the base %s of wave %s" % (base, r.stdout.strip()[:10], wave["base"][:10], spec["wave"]))
         if spec.get("apply", True) and subprocess.run(["git", "-C", path, "rev-parse", "--verify", "--quiet", "refs/heads/" + spec["branch"]],
                                                       capture_output=True).returncode == 0:
             raise Refuse("branch %s already exists locally; pick a new branch, or set apply=false" % spec["branch"])
@@ -1294,6 +1359,10 @@ def cmd_reap(a: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         if failed:
             print("reap %s incomplete, retry later: %s" % (st["id"], "; ".join(notes)))
             continue
+        if st.get("wave_member") and not st.get("wave_ended"):
+            note = wave_end(st["spec"])
+            st["wave_ended"] = not note
+            notes += [note] if note else []
         st.update(status="orphaned", reason="dispatcher process gone; reaped: %s" % ("; ".join(notes) or "nothing live"), acked=True)
         st["receipt"] = receipt(st, None, cfg["limits"])
         atomic_json(os.path.join(d.run_dir(st["id"]), "state.json"), st)

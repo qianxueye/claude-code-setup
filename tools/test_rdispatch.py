@@ -240,7 +240,7 @@ def test_same_fingerprint_twice_stops_repairs_and_moves_up(tmp_path):
     assert st["status"] == "accepted"
 
 
-def test_slim_package_stays_on_sol_and_refactor_runs_on_astra(tmp_path):
+def test_slim_package_stays_on_sol(tmp_path):
     d, prov, cfg = make(tmp_path, [{"patch": OUTSIDE}] * 3,
                         pools={"standard": [{"provider": "fake", "model": "sol", "effort": "high"}],
                                "slim": [{"provider": "fake", "model": "sol", "effort": "xhigh"},
@@ -250,7 +250,6 @@ def test_slim_package_stays_on_sol_and_refactor_runs_on_astra(tmp_path):
     st = d.run(rd.validate_spec(dict(s, package="slim", steps=["drop the duplicate case"]), cfg), resolve)
     assert [m for m, _ in prov.launches] == ["sol", "sol"] and st["status"] == "handback"
     assert [a["effort"] for a in st["attempts"]] == ["xhigh", "high"]
-    assert [e["model"] for e in d.ladder(rd.validate_spec(dict(s, package="refactor"), cfg), 0.0)[0]] == ["astra"]
     for bad in (dict(s, package="slim", steps=["x"], pool="astra"), dict(s, package="slim")):
         with pytest.raises(rd.Refuse):
             rd.validate_spec(bad, cfg)

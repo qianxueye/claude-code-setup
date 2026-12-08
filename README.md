@@ -44,7 +44,7 @@
   - 来源可叠加：`--ref 名字=REF`（可重复）、`--open-prs`（`gh pr list` 的开放 PR，取 `origin/<headRefName>`）、`--local-ahead [--branch-glob GLOB]`。`--exclude GLOB` 排除合并队列会重新生成的文件；仓库根目录的 `.conflict-matrix.json`（`{"exclude": [...]}`，示例见 `config/conflict-matrix.example.json`）提供默认排除。`--base` 默认 `origin/main`，其次 `origin/master`；`--fetch` 先 `git fetch -q origin`；`--json` 输出结构化结果。
   - 退出码 0；用法或 git 错误为 2；读不出的分支只报告，不中断。示例：`python3 ~/.claude/tools/conflict-matrix.py --open-prs --exclude 'uv.lock'`。
 - `work-owed-watch.py`、`work_sources/gh_queue.py`：欠账守卫的报告生成器和一个示例工作来源（`gh` 加队列文件）。
-- `wave.py`：wave 的分拣、集成、验证和状态，见下文「Wave」。`codex-local.py run --wave <id>` 把运行登记为成员。
+- `wave.py`：wave 的分拣、集成、验证和状态，见下文「Wave」。`rdispatch.py run` 的规格带 `wave` 时，把分支登记为成员。
 - `codex-stall-watch.py`：Codex 卡住时发现并处理。
 - `rdispatch.py`：远程派工的统一入口，包在 `codex-local.py run --host` 外面，自己做验收，只交回一张简短回执，见下文「远程派工 rdispatch」。
 - `node-check.py`：在空闲的构建节点上跑定向测试、预检和前端检查。节点名用 `NODE_CHECK_NODES`（逗号分隔）、本机名用 `NODE_CHECK_LOCAL` 设定。
@@ -224,12 +224,12 @@ ssh <节点> 'mkdir -p ~/.codex && test ! -e ~/.codex/AGENTS.md' && scp config/c
 ### 流程
 
 1. `wave.py open`：读队列文件，选出就绪项，记录基础提交（先 fetch，默认取 `<remote>/<main>`）和收尾期限。已有开放 PR 的项直接成为成员，其余列为待派。
-2. 派工：`codex-local.py run <task> --repo <repo_key> --base <基础提交> --branch <分支> --wave <id> [--item <队列项>]`。`--base` 解析出的提交必须等于 wave 的基础提交，运行启动后自动登记为成员。没有 Codex 运行的分支用 `wave.py add` 登记，用 `wave.py mark --branch <分支> --ended` 标记结束。
+2. 派工：`rdispatch.py run` 的规格写 `"wave": "<id>"`，可省略 `base`，默认取 wave 的基础提交；写了 `base` 时，它解析出的提交必须等于 wave 的基础提交。派工开始时分支登记为成员，派工结束（通过、交回、拒绝或被 `reap` 收尾）时标记为已结束。已是成员的分支再修一轮，仍用 `codex-local.py run <task> --repo <repo_key> --base <基础提交> --branch <分支> --wave <id>`。没有 Codex 运行的分支用 `wave.py add` 登记，用 `wave.py mark --branch <分支> --ended` 标记结束。
 3. 收尾 `wave.py close <id>`：所有成员运行都已结束，或开启后已满 `close_after_h` 小时，才能收尾。到期仍在运行的成员移出 wave，按普通规则处理。`--dry-run` 用 `git merge-tree` 预演合并顺序和冲突，不写任何引用或工作树。
    - 带迁移的成员先合，按迁移链排序：先把链上前一个成员合进来，再运行 `migrations.rechain` 重新编号。
    - 所有成员按顺序合进基础提交上的集成引用 `refs/waves/<id>/integration`。只在 `generated_files` 上冲突时取本方并运行 `regenerate`；其他冲突的成员不进集成。全部合完后再运行一次 `regenerate`。
-4. 验证 `wave.py verify <id>`（`close` 不带 `--no-verify` 时接着运行）：在集成提交的临时工作树里运行 `verify.command`。失败按成员归因；修好成员分支后重新 `close`，再用 `verify --delta` 只重跑上次失败的部分。通过时记录各成员的 head，并在 git 公共目录的 `pass_marker_dir` 下为每个 head 写一个标记。
-5. 发布 `collect-to-pr.py --repo <repo_key> --wave <id> [--spec <json>]`：先检查全部成员，有一个不能发布就拒绝，什么都不推送；全部可以发布时按集成顺序逐个发布，迁移链上的成员叠在链上前一个成员上。已有 PR 的成员推到原 PR；没有 PR 的成员用 `--spec`（`{分支: {title, body, draft}}`，`-` 表示从标准输入读）里的标题和正文新开 PR。每发布一个成员就把 PR 号写回 wave 文件；中途失败可以重跑，已发布的成员不会重复推送。`wave.py passed-heads` 列出验证通过覆盖的 PR head，供合并队列整批合并。
+4. 验证 `wave.py verify <id>`（`close` 不带 `--no-verify` 时接着运行）：在集成提交的临时工作树里运行 `verify.command`。失败按成员归因；修好成员分支后重新 `close`，再用 `verify --delta` 只重跑上次失败的部分。通过时记录各成员的 head 和集成 head，并在 git 公共目录的 `pass_marker_dir` 下为每个 head 写一个标记。
+5. 发布 `collect-to-pr.py --repo <repo_key> --wave <id> [--spec <json>]`：整个 wave 只发布一个 PR。从验证通过的集成提交建分支 `wave/<id>` 并推送；wave 没有验证通过，或集成引用已不是验证过的提交时，拒绝发布。首次发布用 `--spec`（`{title, body, draft}`，`-` 表示从标准输入读）里的标题和正文开 PR，PR 号写回 wave 文件；之后重跑会推到同一个 PR。成员分支不各自开 PR。`wave.py passed-heads` 列出这个 PR 和它的集成 head，供合并队列整批合并。
 
 ### 欠账规则
 
@@ -273,8 +273,8 @@ ssh <节点> 'mkdir -p ~/.codex && test ! -e ~/.codex/AGENTS.md' && scp config/c
 EOF
 ```
 
-- 必填：`goal`、`allowed_write_paths`、`verify_cmd`、`base`、`branch`。`allowed_write_paths` 的每一项是仓库内的相对路径或 glob；不含通配符的路径同时覆盖它下面的所有文件。不能是绝对路径，不能含 `..`，也不能是 `*` 或 `**`。不填 `repo` 时取配置里的 `default_repo`。
-- 可选：`pool`（`fast`、`standard`、`astra`）、`steps`、`context`（`{"interfaces": [路径], "slices": [{"path": 路径, "lines": "A-B"}]}`）、`timeout_sec`、`max_turns`、`max_diff_lines`、`repair_rounds`、`max_rungs`、`apply`（默认 true，验收通过后把补丁应用到本地 worktree）。
+- 必填：`goal`、`allowed_write_paths`、`verify_cmd`、`base`（带 `wave` 时可省略）、`branch`。`allowed_write_paths` 的每一项是仓库内的相对路径或 glob；不含通配符的路径同时覆盖它下面的所有文件。不能是绝对路径，不能含 `..`，也不能是 `*` 或 `**`。不填 `repo` 时取配置里的 `default_repo`。
+- 可选：`pool`（`fast`、`standard`、`astra`、`slim`、`refactor`）、`package`（`slim` 或 `refactor`：各自固定在同名池，不升级，且必须写 `steps`）、`wave`（见上文「Wave」）、`steps`、`context`（`{"interfaces": [路径], "slices": [{"path": 路径, "lines": "A-B"}]}`）、`timeout_sec`、`max_turns`、`max_diff_lines`、`repair_rounds`、`max_rungs`、`apply`（默认 true，验收通过后把补丁应用到本地 worktree）。
 - 退出码：0 表示通过；3 表示交回主会话；2 表示规格不合格或环境不允许，没有派工。`run --dry-run` 只打印任务正文和模型梯级。
 - 其他子命令：`status [--all]`、`receipt <id>`、`ack <id>`（接手交回的任务后确认）、`abort <id>`、`reap [<id>]`（派工进程已经不在时收尾）。
 
@@ -292,7 +292,7 @@ EOF
 
 ### Hooks（`hooks/remote-dispatch-guard.py`）
 
-- PreToolUse（Bash）`pre`：拒绝 force-push（`--force`、`-f`、`--force-with-lease`、`+refspec`，只认命令位置上的 `git ... push`）；拒绝递归删除 `/`、家目录、`~/.claude`、`codex-local.repos.json` 里的仓库根目录和 worktree 父目录，以及 `hooks.protected_paths` 里的路径。在构建节点上用裸 ssh 启动编码 agent、派工规格缺 `verify_cmd` 或 `allowed_write_paths` 这两种情况默认只记日志，`<state_dir>/ENFORCE` 存在时才拦截。
+- PreToolUse（Bash）`pre`：拒绝直接启动 Codex 的命令 `codex-local.py run`、`codex-queue.py submit` 和 `codex-queue.py drain`，派工一律走 `rdispatch.py run`；`--help`、`--dry-run` 和只读、收尾命令（`status`、`report`、`retire`、`cancel`、`list`）不受影响。`hooks.direct_codex_wave_open` 为 true（默认）时放行 `codex-local.py run --wave`，留给成员分支的修复轮。这项拦截不看 `ENFORCE`，单独的关闭开关是 `<state_dir>/hooks-off/direct-launch`。拒绝 force-push（`--force`、`-f`、`--force-with-lease`、`+refspec`，只认命令位置上的 `git ... push`）；拒绝递归删除 `/`、家目录、`~/.claude`、`codex-local.repos.json` 里的仓库根目录和 worktree 父目录，以及 `hooks.protected_paths` 里的路径。在构建节点上用裸 ssh 启动编码 agent、派工规格缺 `verify_cmd` 或 `allowed_write_paths` 这两种情况默认只记日志，`<state_dir>/ENFORCE` 存在时才拦截。
 - PostToolUseFailure（Bash）`post-failure`：派工命令异常结束时，提示用 `status` 查看、用 `reap` 收尾。
 - PostToolUse（Edit|Write|MultiEdit）`post-edit`：改完 .py 做编译检查，改完 .json 做解析检查；失败时退出码 2。hook 自身的解释器编译 .py 报错时，用本机更新的 python3 复核；没有更新的解释器就放行。
 - PostToolBatch `batch`：同一批有两个以上派工时，汇总各自的回执首行，并指出允许路径重叠的组合。

@@ -54,6 +54,18 @@
     "model": "gpt-6.2-sol",
     "effort": "high"
    }
+  ],
+  "refactor": [
+   {
+    "provider": "codex",
+    "model": "gpt-6.2-sol",
+    "effort": "xhigh"
+   },
+   {
+    "provider": "codex",
+    "model": "gpt-6.2-sol",
+    "effort": "high"
+   }
   ]
  },
  "escalate_to": "astra",
@@ -85,11 +97,14 @@
  "hooks": {
   "protected_paths": [
    "~/records-store"
-  ]
+  ],
+  "direct_codex_wave_open": true
  },
  "packages": {
   "refactor": {
-   "pool": "astra"
+   "pool": "refactor",
+   "escalate": false,
+   "require_steps": true
   },
   "slim": {
    "pool": "slim",
@@ -128,6 +143,7 @@
   "fingerprint repeat = 2": "plain configuration; rdispatch.py Dispatcher._ladder stops repairs when two consecutive attempts share an error fingerprint",
   "dead polls = 2": "plain configuration; rdispatch.py CodexProvider.poll ends a run after two polls with no live process and no exit-status file",
   "LAUNCH_GRACE_SEC = 360": "plain configuration; constant in rdispatch.py, kept above codex-local's 300 s ssh cap for the start step",
-  "packages": "plain configuration (an owner routing rule): refactor runs on pool astra; slim (test-cut) runs on pool slim, never escalates, and needs spec.steps; edit packages and pools.slim in this file"
+  "packages": "plain configuration (an owner routing rule): refactor runs on pool refactor and slim (test-cut) on pool slim; neither escalates, and both need explicit requirements in spec.steps; edit packages and pools in this file",
+  "hooks.direct_codex_wave_open": "plain configuration; while true the pre hook lets a direct codex-local.py run --wave through, for wave fix rounds rdispatch does not take yet; edit hooks.direct_codex_wave_open in this file"
  }
 }
