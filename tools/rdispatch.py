@@ -919,6 +919,8 @@ class Dispatcher:
                 out.append(e)
             else:
                 skipped.append("%s %s: %s" % (e["provider"], e["model"], why))
+        if spec.get("provider") and own and not any(e["provider"] == spec["provider"] for e in out):
+            out = []  # work named for a trial provider never goes straight to the escalation pool
         return out, skipped
 
     def overlap(self, spec: Dict[str, Any], did: str) -> List[str]:
