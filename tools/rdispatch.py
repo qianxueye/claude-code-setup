@@ -80,7 +80,7 @@ FINAL = {"accepted", "handback", "refused", "orphaned"}
 LAUNCH_GRACE_SEC = 360  # above codex-local's 300 s ssh cap for the start step
 STEP_RE = r'^\{"type":"item\.completed","item":\{"id":"[^"]*","type":"(command_execution|file_change|mcp_tool_call|web_search)"'
 SPEC_KEYS = {"repo", "task", "pool", "provider", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
-             "base", "branch", "context", "rulings", "max_diff_lines", "repair_rounds", "max_rungs", "apply", "kind", "wave",
+             "base", "branch", "context", "rulings", "max_diff_lines", "repair_rounds", "max_rungs", "apply", "kind", "wave", "seed_dispatch",
              "item", "dest", "package", "allow_duplicate"}
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$")
 
@@ -258,6 +258,8 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     for k in ("base", "wave"):
         if k in spec and (not isinstance(spec[k], str) or not spec[k].strip()):
             raise Refuse("spec.%s must be a non-empty string" % k)
+    if "seed_dispatch" in spec and not re.fullmatch(r"d\d{8}-[0-9a-f]{6}", str(spec["seed_dispatch"])):
+        raise Refuse("spec.seed_dispatch must be a dispatch id such as d12081200-abc123")
     if "allow_duplicate" in spec:
         if not isinstance(spec["allow_duplicate"], str) or not spec["allow_duplicate"].strip():
             raise Refuse("spec.allow_duplicate must be the reason, a non-empty string")
@@ -505,6 +507,23 @@ def context_section(spec: Dict[str, Any], repo_path: str, base: str, limit: int)
     return (["## Context (at the base commit)", *out, ""]) if out else []
 
 
+def seed_patch(cfg: Dict[str, Any], spec: Dict[str, Any], base_sha: str) -> Tuple[Optional[bytes], str]:
+    """The last patch spec.seed_dispatch kept, which must have been made at the same base; (None, "") without that key."""
+    did = spec.get("seed_dispatch")
+    if not did:
+        return None, ""
+    _, st = find_state(cfg, did)
+    if st.get("status") not in FINAL:
+        raise Refuse("seed_dispatch %s is still %s" % (did, st.get("status")))
+    if st.get("base_sha") != base_sha:
+        raise Refuse("seed_dispatch %s ran at base %s, not at this spec's base %s" % (did, str(st.get("base_sha"))[:12], base_sha[:12]))
+    path = next((a["patch"] for a in reversed(st.get("attempts") or []) if a.get("patch")), "")
+    data = open(path, "rb").read() if path and os.path.isfile(path) else b""
+    if not data.strip():
+        raise Refuse("seed_dispatch %s kept no non-empty patch" % did)
+    return data, path
+
+
 def task_body(spec: Dict[str, Any], att: Dict[str, Any], context: List[str]) -> str:
     goal = spec["goal"].strip()
     L = ["# Task: %s" % goal.splitlines()[0][:120], "",
@@ -523,6 +542,9 @@ def task_body(spec: Dict[str, Any], att: Dict[str, Any], context: List[str]) -> 
           "Finish within %d minutes and %d tool steps; the run is stopped past either. The diff may have at most %d changed lines. "
           "Leave the changes uncommitted in the working tree." % (spec["timeout_sec"] // 60, spec["max_turns"], spec["max_diff_lines"]), ""]
     L += context
+    if spec.get("seed_dispatch") and not att.get("error"):
+        L += ["## Starting point", "This checkout already holds the change that dispatch %s made for this goal. Run the acceptance command first; "
+              "change files only where it fails." % spec["seed_dispatch"], ""]
     if att.get("error"):
         L += ["## Repair round %d" % att["repair"],
               "Your previous attempt's changes are already applied in this checkout. The acceptance command failed with:",
@@ -956,6 +978,7 @@ class Dispatcher:
         """resolve(spec) -> (base sha, repo path, context lines); raises Refuse."""
         start = self.clock()
         base_sha, _repo_path, context = resolve(spec)
+        seed, seed_path = seed_patch(self.cfg, spec, base_sha)
         for _ in range(20):
             did = "d%s-%s" % (datetime.datetime.fromtimestamp(start, datetime.timezone.utc).strftime("%m%d%H%M"), secrets.token_hex(3))
             try:
@@ -970,6 +993,8 @@ class Dispatcher:
         st = {"id": did, "task": task, "spec": spec, "status": "running", "pid": os.getpid(),
               "owner": os.environ.get("CLAUDE_CODE_SESSION_ID", ""), "started": now_iso(start), "base_sha": base_sha,
               "skipped": skipped, "overlap": self.overlap(spec, did), "attempts": [], "acked": False}
+        if seed_path:
+            st["seed"] = seed_path
         self.save(st)
         if not ladder:
             return self.final(st, "handback", "no available model in pool %s (%s)" % (spec["pool"], "; ".join(skipped)), start)
@@ -981,12 +1006,12 @@ class Dispatcher:
             st["wave_member"] = True
             self.save(st)
         try:
-            return self._ladder(spec, st, ladder, task, base_sha, context, start)
+            return self._ladder(spec, st, ladder, task, base_sha, context, start, seed)
         except Refuse as e:
             return self.final(st, "refused", str(e), start)
 
     def _ladder(self, spec: Dict[str, Any], st: Dict[str, Any], ladder: List[Dict[str, Any]], task: str, base_sha: str,
-                context: List[str], start: float) -> Dict[str, Any]:
+                context: List[str], start: float, seed0: Optional[bytes] = None) -> Dict[str, Any]:
         did = st["id"]
         hint, n, rungs = "", 0, 0
         reuse: Optional[str] = None  # task name whose launch started no run; its record is reused, not left open
@@ -997,7 +1022,7 @@ class Dispatcher:
             rungs += 1
             caps = (self.cfg["providers"].get(rung["provider"]) or {}).get("limits") or {}
             rs = dict(spec, **{k: min(spec[k], int(caps[k])) for k in RUNG_CAPS if k in caps})
-            seed: Optional[bytes] = None
+            seed = seed0  # each rung starts from the seed dispatch's patch, if any
             error, prev_fp, repairs, infra = "", None, 0, 0
             lateral = False
             while True:
@@ -1286,9 +1311,12 @@ def receipt(st: Dict[str, Any], res: Optional[Dict[str, Any]], lim: Dict[str, An
             L.append("verify tail:")
             L += [cut("  " + x) for x in res["verify_tail"]]
         L.append(cut("result: %s; patch %s" % (res.get("applied"), res.get("patch"))))
-        if st["status"] == "handback":
-            L.append(cut("next: apply the verified patch %s in a clean worktree at %s, then `rdispatch.py ack %s`"
-                         % (res.get("patch"), str(st.get("base_sha") or "-")[:12], st["id"])))
+        if st["status"] == "handback" and res.get("outcome") == "accepted":
+            L.append(cut("next: `codex-local.py report %s --repo %s --wt <clean worktree at %s>` applies the verified patch, then `rdispatch.py ack %s`"
+                         % (res["task"], st["spec"]["repo"], str(st.get("base_sha") or "-")[:12], st["id"])))
+        elif st["status"] == "handback":
+            L.append(cut("next: re-dispatch with a corrected spec and \"seed_dispatch\": \"%s\" to start from %s, or take it over; then `rdispatch.py ack %s`"
+                         % (st["id"], res.get("patch"), st["id"])))
         elif st["spec"].get("apply", True):
             L.append("next: review the hunks, then codex-local.py commit %s --repo %s -m ... (or discard)" % (res["task"], st["spec"]["repo"]))
         else:
@@ -1297,7 +1325,8 @@ def receipt(st: Dict[str, Any], res: Optional[Dict[str, Any]], lim: Dict[str, An
     elif st["status"] == "handback":
         lp = next((a.get("patch") for a in reversed(atts) if a.get("patch")), None)
         L.append(cut("handback: Claude takes it over; last failed patch %s" % (lp or "-")))
-        L.append("next: read the attempt logs if needed, then `rdispatch.py ack %s`" % st["id"])
+        L.append(cut("next: re-dispatch with \"seed_dispatch\": \"%s\" to start from that patch, or read the attempt logs; then `rdispatch.py ack %s`"
+                     % (st["id"], st["id"])) if lp else "next: read the attempt logs if needed, then `rdispatch.py ack %s`" % st["id"])
     L.append("logs: %s" % os.path.dirname(atts[-1]["logdir"]) if atts else "logs: -")
     if len(L) > lim["receipt_lines"]:
         keep = max(1, min(3, lim["receipt_lines"] - 1))  # result, next and logs outrank hunks and stats
@@ -1458,11 +1487,12 @@ def cmd_run(a: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     d = make_dispatcher(cfg)
     if a.dry_run:
         base, _path, ctx = resolver(cfg)(spec)
+        _seed, seed_path = seed_patch(cfg, spec, base)
         ladder, skipped = d.ladder(spec, time.time())
         att = {"dispatch": "dry", "n": 1, "model": ladder[0]["model"] if ladder else "-", "effort": ladder[0]["effort"] if ladder else "-"}
         body = task_body(spec, att, ctx)
-        print("dry-run: base %s; ladder %s; skipped %s; task body %d lines, %d chars; overlap %s"
-              % (base[:12], " -> ".join("%s/%s" % (e["model"], e["effort"]) for e in ladder) or "-", "; ".join(skipped) or "-",
+        print("dry-run: base %s; seed %s; ladder %s; skipped %s; task body %d lines, %d chars; overlap %s"
+              % (base[:12], seed_path or "-", " -> ".join("%s/%s" % (e["model"], e["effort"]) for e in ladder) or "-", "; ".join(skipped) or "-",
                  body.count("\n"), len(body), "; ".join(d.overlap(spec, "dry")) or "-"))
         print(body)
         return 0
