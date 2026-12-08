@@ -79,7 +79,7 @@ DEFAULT_CONFIG = {
 FINAL = {"accepted", "handback", "refused", "orphaned"}
 LAUNCH_GRACE_SEC = 360  # above codex-local's 300 s ssh cap for the start step
 STEP_RE = r'^\{"type":"item\.completed","item":\{"id":"[^"]*","type":"(command_execution|file_change|mcp_tool_call|web_search)"'
-SPEC_KEYS = {"repo", "task", "pool", "provider", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
+SPEC_KEYS = {"repo", "task", "pool", "provider", "fallback_provider", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
              "base", "branch", "context", "rulings", "max_diff_lines", "repair_rounds", "max_rungs", "apply", "kind", "wave", "seed_dispatch",
              "item", "dest", "package", "allow_duplicate", "run_checks"}
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$")
@@ -316,9 +316,12 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     if not out["repo"]:
         raise Refuse("spec.repo is required (rdispatch.json sets no default_repo)")
     out["pool"] = pool
-    fb = ((cfg["providers"].get(spec.get("provider") or "") or {}).get("fallback_by_repo") or {}).get(out["repo"])
-    if fb is not None and (fb == spec["provider"] or not (cfg["providers"].get(fb) or {}).get("rungs")):
-        raise Refuse("providers.%s.fallback_by_repo.%s must name another provider that has rungs in rdispatch.json" % (spec["provider"], out["repo"]))
+    if "fallback_provider" in spec:
+        fb = spec["fallback_provider"]
+        if not (cfg["providers"].get(spec.get("provider") or "") or {}).get("rungs"):
+            raise Refuse("spec.fallback_provider needs spec.provider to name a provider that has rungs")
+        if not isinstance(fb, str) or fb == spec["provider"] or not (cfg["providers"].get(fb) or {}).get("rungs"):
+            raise Refuse("spec.fallback_provider must name another provider that has rungs in rdispatch.json")
     lim = cfg["limits"]
     for k in ("timeout_sec", "max_turns", "max_diff_lines", "repair_rounds", "max_rungs"):
         out.setdefault(k, lim[k])
@@ -962,8 +965,8 @@ class Dispatcher:
         esc = self.cfg.get("escalate_to")
         named = self.cfg["providers"].get(spec.get("provider") or "") or {}
         own = named.get("rungs")
-        # providers.<name>.fallback_by_repo: per repo, a trial provider whose rungs follow the named one's, so its outage moves the work there
-        fb = (named.get("fallback_by_repo") or {}).get(spec["repo"]) if own else None
+        # spec.fallback_provider: a trial provider whose rungs follow the named one's, so its outage moves the work there
+        fb = spec.get("fallback_provider") if own else None
         fb_rungs = (self.cfg["providers"].get(fb or "") or {}).get("rungs")
         trial = {spec.get("provider"), fb} if fb_rungs else {spec.get("provider")}
         entries = [dict(e, tier="pool") for e in self.cfg["pools"][spec["pool"]]]
@@ -985,7 +988,7 @@ class Dispatcher:
             prov = self.providers.get(e["provider"])
             ok, why = (prov.available(e["model"], now) if prov else (False, "provider %s not configured" % e["provider"]))
             if ok:
-                out.append(e)
+                out.append(dict(e, warmup=prov.warmup) if getattr(prov, "warmup", "") else e)
             else:
                 skipped.append("%s %s: %s" % (e["provider"], e["model"], why))
         if spec.get("provider") and own and not any(e["provider"] in trial for e in out):
@@ -1062,7 +1065,7 @@ class Dispatcher:
                     return self.final(st, "handback", "aborted by request", start)
                 att = {"dispatch": did, "n": n, "task": reuse or "%s-a%d" % (task, n), "reuse": bool(reuse), "repo": spec["repo"], "branch": spec["branch"],
                        "item": spec.get("item"), "dest": spec.get("dest"), "allow_duplicate": spec.get("allow_duplicate"),
-                       "base_sha": base_sha, "provider": rung["provider"], "model": rung["model"], "effort": rung["effort"],
+                       "base_sha": base_sha, "provider": rung["provider"], "model": rung["model"], "effort": rung["effort"], "warmup": rung.pop("warmup", None),
                        "tier": rung["tier"], "repair": repairs, "error": error, "hint": hint, "started": now_iso(self.clock()),
                        "timeout_sec": rs["timeout_sec"]}
                 res = self.attempt(rs, att, context, seed, st)
@@ -1110,6 +1113,8 @@ class Dispatcher:
         t0 = self.clock()
         res = {"n": att["n"], "task": att["task"], "provider": att["provider"], "model": att["model"], "effort": att["effort"],
                "tier": att["tier"], "repair": att["repair"], "node": "", "outcome": "", "reason": "", "detail": "", "logdir": logdir}
+        if att.get("warmup"):
+            res["warmup"] = att["warmup"]
         body = task_body(spec, att, context)
         with open(os.path.join(logdir, "task-body.log"), "w", encoding="utf-8") as f:
             f.write(body)
@@ -1307,16 +1312,19 @@ def receipt(st: Dict[str, Any], res: Optional[Dict[str, Any]], lim: Dict[str, An
     atts = st["attempts"]
     last = res or (atts[-1] if atts else {})
     tok = tokens_of(st)
-    L = ["rdispatch %s %s task=%s pool=%s model=%s/%s node=%s attempts=%d (repairs %d, infra %d) wall=%ss tokens in=%s cached=%s out=%s"
-         % (st["id"], st["status"].upper(), st["task"], st["spec"]["pool"], last.get("model", "-"), last.get("effort", "-"),
+    L = ["rdispatch %s %s task=%s pool=%s provider=%s model=%s/%s node=%s attempts=%d (repairs %d, infra %d) wall=%ss tokens in=%s cached=%s out=%s"
+         % (st["id"], st["status"].upper(), st["task"], st["spec"]["pool"], last.get("provider", "-"), last.get("model", "-"), last.get("effort", "-"),
             last.get("node") or "-", len(atts), sum(1 for a in atts if a.get("repair")), sum(1 for a in atts if a.get("outcome") == "infra"),
             st.get("wall", "?"), human(tok["input_tokens"]), human(tok["cached_input_tokens"]), human(tok["output_tokens"]))]
     if st.get("reason"):
         L.append(cut("reason: " + st["reason"]))
     for a in atts:
         if not res or a.get("n") != res.get("n"):
-            L.append(cut("  a%d %s/%s %s: %s %s%s" % (a["n"], a["model"], a["effort"], a.get("node") or "-", a.get("outcome"), a.get("reason"),
-                                                  (" — " + a["detail"]) if a.get("detail") else "")))
+            L.append(cut("  a%d %s %s/%s %s: %s %s%s" % (a["n"], a.get("provider", "-"), a["model"], a["effort"], a.get("node") or "-", a.get("outcome"),
+                                                     a.get("reason"), (" — " + a["detail"]) if a.get("detail") else "")))
+    for a in atts:
+        if a.get("warmup"):
+            L.append(cut("  a%d %s" % (a["n"], a["warmup"])))
     for s in st.get("skipped") or []:
         L.append(cut("  skipped " + s))
     for w in st.get("overlap") or []:
@@ -1429,6 +1437,22 @@ class PiProvider(CodexProvider):
         return True, ""
 
     def slot_state(self) -> str:
+        """'' when the tunnel target has an idle slot, else why not; an endpoint failure gets tunnel.warmup_cmd and one more check, noted in self.warmup."""
+        self.warmup = ""
+        first = self.slots()
+        warm = self.pcfg["tunnel"].get("warmup_cmd")
+        if not first.startswith("endpoint") or not warm:
+            return first
+        t0 = time.monotonic()
+        try:
+            rc: Any = subprocess.run(warm, capture_output=True, timeout=self.lim["slot_check_sec"]).returncode
+        except (OSError, subprocess.SubprocessError) as e:
+            rc = type(e).__name__
+        why = self.slots()
+        self.warmup = "warm-up rc=%s in %.1fs, then %s" % (rc, time.monotonic() - t0, why or "an idle slot")
+        return "%s; %s" % (first, self.warmup) if why else ""
+
+    def slots(self) -> str:
         """'' when the tunnel target answers /slots with an idle slot, else why not; asked directly, never through a proxy."""
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
