@@ -112,8 +112,16 @@ def test_young_worktree_on_main_and_open_files_are_kept(env):
         p.kill()
     assert v[busy] == ("keep", "files open in it")
     assert v[young] == ("remove", "head is on origin/main")
+    merged, head = env.wt("merged", push=True)
+    git(env.origin, "update-ref", "refs/pull/1/head", head)
+    retired, _ = env.wt("retired", push=True)
+    os.makedirs(env.home + "/t2")
+    json.dump({"wt": retired, "branch": "retired"}, open(env.home + "/t2/run-meta.json", "w"))
+    open(env.home + "/t2/RETIRED", "w").write("done\n")
     env.env["REAPER_MIN_AGE_H"] = "24"
-    assert env.verdicts()[young][0] == "keep"
+    v = env.verdicts()
+    assert v[young][0] == v[merged][0] == "keep"
+    assert v[retired] == ("remove", "branch of a retired run")
 
 
 def test_apply_removes_worktree_and_branch_and_logs_without_sha(env):

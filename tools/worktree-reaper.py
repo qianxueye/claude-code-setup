@@ -175,18 +175,20 @@ class Repo:
             return False, "commits on no remote and in no PR"
         if self.dirty(path):
             return False, "uncommitted changes"
-        if head in self.closed_heads:
-            reason = "head is a merged or closed PR head"
-        elif keys & self.runs["retired"]:
+        if keys & self.runs["retired"]:
             reason = "branch of a retired run"
-        elif git(self.path, "merge-base", "--is-ancestor", head, self.default, ok=(0, 1))[0] == 0:
-            if self.age_h(path) < MIN_AGE_H:
-                return False, "on %s but younger than %g h" % (self.default, MIN_AGE_H)
-            reason = "head is on %s" % self.default
-        elif branch and self.branch_pr_closed(branch):
-            reason = "branch of a merged or closed PR"
         else:
-            return False, "work not finished"
+            if head in self.closed_heads:
+                reason = "head is a merged or closed PR head"
+            elif git(self.path, "merge-base", "--is-ancestor", head, self.default, ok=(0, 1))[0] == 0:
+                reason = "head is on %s" % self.default
+            elif branch and self.branch_pr_closed(branch):
+                reason = "branch of a merged or closed PR"
+            else:
+                return False, "work not finished"
+            # A worktree just cut from main or from a PR head looks finished; only a retired run proves it is.
+            if self.age_h(path) < MIN_AGE_H:
+                return False, "finished but younger than %g h" % MIN_AGE_H
         if check_open:
             rc, out = run(["lsof", "+D", path], ok=(0, 1), timeout=300)
             if out.strip():

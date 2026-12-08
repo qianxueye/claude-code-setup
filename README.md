@@ -50,7 +50,7 @@
 - `codex-sandbox-deny.py`、`codex-sandbox-deny.txt`：Codex 沙箱不许读的路径清单。
 - `worktree-reaper.py`：清理已经完成的 worktree 及其本地分支。按 `codex-local.repos.json` 里的 `repo`、`wt_parent`、`gh`、`home` 判断，`--repo <键>` 可重复；不加 `--apply` 时只列出结果，不改任何东西。
   - 同时满足以下条件才删除：分支不是未关闭 PR 的头；没有未收尾的 codex-local 运行或 rdispatch 派工在用它；没有未推送也不在任何 PR 里的提交；除注册表 `artifacts` 外没有未提交的改动；`lsof +D` 显示没有进程打开其中的文件；工作已完成（头在默认分支上、等于已合并或已关闭 PR 的头、属于已 retire 的运行、或分支的 PR 已合并或关闭）。
-  - 只因头在默认分支上而可删的 worktree，创建未满 `REAPER_MIN_AGE_H`（默认 24）小时的保留，免得删掉刚建好的。
+  - 除「属于已 retire 的运行」外，其余几种完成依据都要求 worktree 创建已满 `REAPER_MIN_AGE_H`（默认 24）小时，免得删掉刚从默认分支或某个 PR 头建好的 worktree。
   - 删除用 `git worktree remove --force` 和 `git branch -D`，最后 `git worktree prune`；不直接删目录。每次删除在 `worktree-reaper.log` 记一行：时间、路径、原因，不记提交号。
   - `gh`、git 或 `lsof` 任一读取失败时，整个仓库一个也不删，退出码 3。`--path <worktree>` 只判断这一个；`--apply` 持锁运行，另一实例在跑时直接跳过。
   - 定时运行可用 launchd，每 6 小时一次：`ProgramArguments` 为 `python3 ~/.claude/tools/worktree-reaper.py --apply --quiet --repo <键>`，`StartInterval` 为 `21600`，`EnvironmentVariables.PATH` 须包含 `gh` 所在目录。
