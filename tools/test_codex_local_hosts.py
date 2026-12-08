@@ -382,6 +382,10 @@ def test_status_rerun_under_a_reused_task_name_is_running_not_the_old_exit(env):
     assert (r["state"], r["exit"]) == ("running", None)
     write_cache(env, runs={})
     assert next(r for r in snap(env)["runs"] if r["task"] == "t1")["state"] == "running"
+    with open(os.path.join(tdir, "launch.log"), "a") as f:
+        f.write("local codex t1 exit=0 wt=/n dirty=1 end=%d\n" % int(time.time()))
+    write_cache(env, runs={rdir: {"alive": True, "pid": "4242", "exit": "", "size": 1, "changed": None, "missing": False, "seen_at": time.time()}})
+    assert next(r for r in snap(env)["runs"] if r["task"] == "t1")["state"] == "done"
 
 
 def test_cmd_status_triggers_one_detached_refresh_and_never_calls_ssh(env, monkeypatch, capsys):

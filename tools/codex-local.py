@@ -3084,9 +3084,12 @@ def host_status_entry(repo: str, task: str, cfg: Cfg, tdir: str, meta: Dict[str,
     ent = (cache["hosts"].get(host) or {})
     rs = (ent.get("runs") or {}).get(rdir) or {}
     summ = summaries.get(host) or {"state": "unknown"}
-    # A live node process wins over any exit line: a reused task name leaves the earlier run's line in the logs.
+    # A dated exit line from this run wins (the cache may lag); a live process wins over an undated line,
+    # which may be an earlier run's under a reused task name.
     live = summ["state"] == "ok" and rs.get("alive") is True and (not meta.get("pid") or str(rs.get("pid")) == str(meta.get("pid")))
-    line = "" if live else exit_line(cfg, task, tdir, memo, since=started_ts)
+    line = exit_line(cfg, task, tdir, memo, since=started_ts)
+    if live and not re.search(r"\bend=\d+", line):
+        line = ""
     code: Optional[int] = None
     end: Optional[int] = None
     dirty: Optional[int] = None
