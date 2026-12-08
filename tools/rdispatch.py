@@ -909,6 +909,9 @@ class Dispatcher:
             if spec.get("provider"):
                 entries = [e for e in entries if e["provider"] == spec["provider"]]
         out, skipped = [], []
+        for e in [e for e in entries if e["provider"] != spec.get("provider") and (self.cfg["providers"].get(e["provider"]) or {}).get("rungs")]:
+            entries.remove(e)
+            skipped.append("%s %s: trial provider, used only when spec.provider names it" % (e["provider"], e["model"]))
         for e in entries:
             prov = self.providers.get(e["provider"])
             ok, why = (prov.available(e["model"], now) if prov else (False, "provider %s not configured" % e["provider"]))
