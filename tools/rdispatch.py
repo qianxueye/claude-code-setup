@@ -52,6 +52,7 @@ LIMITS = {
     "verify_timeout_sec": 1200, "verify_gate_sec": 900, "receipt_lines": 40, "hunk_lines": 20, "verify_tail_lines": 8,
     "stat_lines": 12, "context_lines": 400, "line_chars": 200, "no_capacity_wait_sec": 1800,
     "slot_check_sec": 10, "tunnel_wait_sec": 30, "tunnel_margin_sec": 600,
+    "check_repairs": 1, "goal_sentences": 2,
 }
 RUNG_CAPS = ("timeout_sec", "max_turns", "repair_rounds")  # rdispatch.json providers.<name>.limits may lower these for its rungs
 DEFAULT_CONFIG = {
@@ -70,6 +71,7 @@ DEFAULT_CONFIG = {
                      {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}],
     },
     "escalate_to": "astra",
+    "pytest": ["python3", "-m", "pytest", "-p", "no:cacheprovider", "-q"],
     "packages": {"refactor": {"pool": "refactor", "escalate": False, "require_steps": True}, "slim": {"pool": "slim", "escalate": False, "require_steps": True}},
     "providers": {"codex": {"nodes": []}, "deepseek": {"enabled": False, "peak_utc": {"weekdays": [0, 1, 2, 3, 4],
                                                                                         "ranges": ["01:00-04:00", "06:00-10:00"]}}},
@@ -79,10 +81,19 @@ DEFAULT_CONFIG = {
 FINAL = {"accepted", "handback", "refused", "orphaned"}
 LAUNCH_GRACE_SEC = 360  # above codex-local's 300 s ssh cap for the start step
 STEP_RE = r'^\{"type":"item\.completed","item":\{"id":"[^"]*","type":"(command_execution|file_change|mcp_tool_call|web_search)"'
-SPEC_KEYS = {"repo", "task", "pool", "provider", "fallback_provider", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
+SPEC_KEYS = {"repo", "task", "pool", "provider", "fallback_provider", "red_test", "must_not_change", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
              "base", "branch", "context", "rulings", "max_diff_lines", "repair_rounds", "max_rungs", "apply", "kind", "wave", "seed_dispatch",
              "item", "dest", "package", "allow_duplicate", "run_checks"}
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$")
+# The red-test check's files on the node, below the run directory; $TMPDIR is the run's tmp directory there.
+RED_DIR = "tmp/rdispatch-red"
+RED_FILES = ("verify.rc", "green.xml", "red.xml", "green.log", "red.log", "base.log")
+# Pathspecs of the test files whose hunks the base copy gets, besides the files of the red_test node ids.
+TEST_PATHSPECS = (":(glob)**/test_*.py", ":(glob)**/*_test.py", ":(glob)**/conftest.py", ":(glob)**/tests/**", ":(glob)**/test/**")
+CHECK_REASONS = ("green", "red", "report")
+REPORT_KEYS = ("changed", "red", "green", "pins_to_rerecord", "not_done")
+REPORT_SHAPE = ('{"changed": [{"file": str, "line": int, "reason": str}], "red": [{"test": str, "base_outcome": str, "evidence_line": str}], '
+                '"green": {"cmd": str, "passed": int, "failed": int}, "pins_to_rerecord": [str], "not_done": [str]}')
 
 
 class Refuse(Exception):
@@ -267,6 +278,19 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     for k in ("base", "wave"):
         if k in spec and (not isinstance(spec[k], str) or not spec[k].strip()):
             raise Refuse("spec.%s must be a non-empty string" % k)
+    n = goal_sentences(spec["goal"])
+    if n > cfg["limits"]["goal_sentences"]:
+        raise Refuse("spec.goal has %d sentences, more than %d; state the goal in one sentence and put the rest in spec.steps"
+                     % (n, cfg["limits"]["goal_sentences"]))
+    for k in ("red_test", "must_not_change"):
+        v = spec.get(k, [])
+        if not isinstance(v, list) or not all(isinstance(x, str) and x.strip() and not re.search(r"\s", x) for x in v):
+            raise Refuse("spec.%s must be a list of non-blank strings without spaces" % k)
+        for x in v:
+            p = x.split("::")[0]
+            if p.startswith("/") or ".." in p.split("/") or (k == "red_test" and ("::" not in x or not p.endswith(".py"))):
+                raise Refuse("spec.%s entry %r must be %s" % (k, x, "a pytest node id such as tests/test_x.py::test_y" if k == "red_test" else
+                                                               "a repo-relative path, directory prefix or path::function without .."))
     if "seed_dispatch" in spec and not re.fullmatch(r"d\d{8}-[0-9a-f]{6}", str(spec["seed_dispatch"])):
         raise Refuse("spec.seed_dispatch must be a dispatch id such as d12081200-abc123")
     if "allow_duplicate" in spec:
@@ -306,9 +330,9 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
             raise Refuse("spec.%s must be a non-negative integer" % k)
     if spec.get("kind", "fix") != "fix":
         raise Refuse("rdispatch v1 runs kind=fix only")
-    text = json.dumps(spec, ensure_ascii=False)
-    if "「" in text or "」" in text:
-        raise Refuse("spec quotes text in 「」; cite record ids instead (codex-local refuses quoted rulings)")
+    own = json.dumps([spec.get(k) for k in ("goal", "steps", "allow_duplicate", "rulings")], ensure_ascii=False)
+    if "「" in own or "」" in own:
+        raise Refuse("spec.goal, steps, allow_duplicate or rulings quote text in 「」; cite record ids instead")
     if spec.get("task") is not None and not TASK_RE.fullmatch(str(spec["task"])):
         raise Refuse("spec.task must match %s" % TASK_RE.pattern)
     out = dict(spec)
@@ -332,9 +356,157 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(out["run_checks"], bool):
         raise Refuse("spec.run_checks must be true or false")
     out.setdefault("steps", [])
+    out.setdefault("red_test", [])
+    out.setdefault("must_not_change", [])
     out.setdefault("rulings", [])
     out.setdefault("context", {})
     return out
+
+
+def goal_sentences(goal: str) -> int:
+    """Sentences in a goal: code spans count as one word; a sentence ends at . ! ? before a space, at 。！？, or at a line break."""
+    text = re.sub(r"`[^`]*`", "x", goal.strip())
+    return len([s for s in re.split(r"(?<=[.!?])\s+|(?<=[。！？])|\n+", text) if s and s.strip()])
+
+
+def guard_ranges(spec: Dict[str, Any], repo_path: str, base: str) -> List[Dict[str, Any]]:
+    """spec.must_not_change resolved at the base commit; a path::function entry gets the function's lines, decorators included."""
+    out: List[Dict[str, Any]] = []
+    for entry in spec.get("must_not_change") or []:
+        path, _, func = entry.partition("::")
+        if not func:
+            out.append({"entry": entry, "path": path, "func": None, "lines": None})
+            continue
+        try:
+            tree = ast.parse(git_show(repo_path, base, path))
+        except SyntaxError as e:
+            raise Refuse("must_not_change %s: %s does not parse at the base commit (%s)" % (entry, path, e))
+        found = None
+        stack: List[Tuple[Any, str]] = [(tree, "")]
+        while stack and not found:
+            node, prefix = stack.pop()
+            for ch in ast.iter_child_nodes(node):
+                if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    name = prefix + ch.name
+                    if name == func and not isinstance(ch, ast.ClassDef):
+                        found = ch
+                        break
+                    stack.append((ch, name + "."))
+        if not found:
+            raise Refuse("must_not_change %s: the base commit has no function %s in %s" % (entry, func, path))
+        first = min([found.lineno] + [d.lineno for d in found.decorator_list])
+        out.append({"entry": entry, "path": path, "func": func, "lines": [first, found.end_lineno]})
+    return out
+
+
+def touched_old_lines(lines: List[str]) -> List[Tuple[str, int]]:
+    """Old-file positions a file's hunks change: ("del", line) per removed line, ("ins", line) for text inserted before that line."""
+    out: List[Tuple[str, int]] = []
+    old = 0
+    for ln in lines:
+        m = re.match(r"^@@ -(\d+)(?:,(\d+))? \+", ln)
+        if m:
+            old = int(m.group(1)) + (1 if m.group(2) == "0" else 0)  # a zero-length old range names the line before the insertion
+        elif ln.startswith("-"):
+            out.append(("del", old))
+            old += 1
+        elif ln.startswith("+"):
+            out.append(("ins", old))
+        elif ln.startswith(" "):
+            old += 1
+    return out
+
+
+def guard_hits(files: List[Dict[str, Any]], guard: List[Dict[str, Any]]) -> List[str]:
+    """must_not_change entries a patch touches: any change to a listed path, or a changed line inside a listed function."""
+    hits: List[str] = []
+    for g in guard:
+        for f in files:
+            if not any(path_allowed(p, [g["path"]]) for p in f["paths"]):
+                continue
+            if not g["func"] or len(f["paths"]) > 1 or f["binary"]:  # a rename or binary change moves the whole file
+                hits.append(g["entry"])
+                break
+            a, b = g["lines"]
+            if any((a <= n <= b) if kind == "del" else (a < n <= b) for kind, n in touched_old_lines(f["lines"])):
+                hits.append(g["entry"])
+                break
+    return hits
+
+
+def verify_script(spec: Dict[str, Any], cfg: Dict[str, Any], base_sha: str) -> str:
+    """The verify file's body: verify_cmd, then with red_test the green run on the checkout and the red run on a base copy that has only the test-file hunks."""
+    if not spec.get("red_test"):
+        return spec["verify_cmd"]
+    q = shlex.quote
+    ids = " ".join(q(i) for i in spec["red_test"])
+    py = " ".join(q(x) for x in cfg["pytest"])
+    specs = " ".join(q(s) for s in TEST_PATHSPECS + tuple(sorted({i.split("::")[0] for i in spec["red_test"]})))
+    return "\n".join([
+        'R="$TMPDIR/rdispatch-red"; rm -rf "$R"; mkdir -p "$R"',
+        "(",
+        spec["verify_cmd"],
+        ")",
+        'rc=$?; echo "$rc" > "$R/verify.rc"; [ "$rc" = 0 ] || exit "$rc"',
+        "git add -N . >/dev/null 2>&1",
+        '%s --junitxml="$R/green.xml" -- %s > "$R/green.log" 2>&1' % (py, ids),
+        "{ export GIT_INDEX_FILE=\"$R/base.index\"; git read-tree %s && git checkout-index -a --prefix=\"$R/base/\"; unset GIT_INDEX_FILE;"
+        " git diff --binary %s -- %s > \"$R/tests.patch\" && { [ ! -s \"$R/tests.patch\" ] ||"
+        " (cd \"$R/base\" && GIT_CEILING_DIRECTORIES=\"$R\" git apply --whitespace=nowarn \"$R/tests.patch\"); }; } > \"$R/base.log\" 2>&1"
+        % (q(base_sha), q(base_sha), specs),
+        'PP="$R/base"; [ -d "$R/base/src" ] && PP="$PP:$R/base/src"',
+        '(cd "$R/base" && PYTHONPATH="$PP${PYTHONPATH:+:$PYTHONPATH}" %s --junitxml="$R/red.xml" -- %s) > "$R/red.log" 2>&1' % (py, ids),
+        'rm -rf "$R/base" "$R/base.index"',
+        "exit 0",
+    ])
+
+
+def junit_outcomes(xml: Optional[str], ids: List[str]) -> Dict[str, str]:
+    """Per node id from pytest's junit XML: passed, failed, error, skipped or uncollected; an id without [params] covers every case."""
+    import xml.etree.ElementTree as ET
+    try:
+        cases = [(c.get("classname", ""), c.get("name", ""), c) for c in ET.fromstring(xml or "").iter("testcase")]
+    except ET.ParseError:
+        return {i: "no junit report" for i in ids}
+    out: Dict[str, str] = {}
+    for i in ids:
+        path, br, params = i.partition("[")
+        names = path.split("::")
+        names[0] = re.sub(r"\.py$", "", names[0].replace("/", "."))  # pytest's own mangling of a node id into classname and name
+        cls, name = ".".join(names[:-1]), names[-1] + br + params
+        hit = [c for k, n, c in cases if k == cls and (n == name or (not br and n.startswith(name + "[")))]
+        kinds = {"error" if c.find("error") is not None else "failed" if c.find("failure") is not None else
+                 "skipped" if c.find("skipped") is not None else "passed" for c in hit}
+        out[i] = "uncollected" if not hit else kinds.pop() if len(kinds) == 1 else "mixed (%s)" % ", ".join(sorted(kinds))
+    return out
+
+
+def check_report(text: Optional[str]) -> Tuple[Optional[Dict[str, Any]], str]:
+    """(report, problem): report.json parsed and checked for shape and types only; problem is "" when it passes."""
+    if text is None:
+        return None, "report.json is missing from the directory that holds task.md"
+    try:
+        rep = json.loads(text)
+    except ValueError as e:
+        return None, "report.json is not valid JSON (%s)" % e
+    if not isinstance(rep, dict):
+        return None, "report.json must be one JSON object"
+    missing = [k for k in REPORT_KEYS if k not in rep]
+    if missing:
+        return None, "report.json lacks %s" % ", ".join(missing)
+    num = lambda x: isinstance(x, int) and not isinstance(x, bool)  # noqa: E731
+    rows = {"changed": {"file": str, "line": int, "reason": str}, "red": {"test": str, "base_outcome": str, "evidence_line": str}}
+    for k, fields in rows.items():
+        if not isinstance(rep[k], list) or not all(isinstance(e, dict) and all(num(e.get(f)) if t is int else isinstance(e.get(f), t)
+                                                                               for f, t in fields.items()) for e in rep[k]):
+            return None, "report.json %s must be a list of {%s}" % (k, ", ".join("%s: %s" % (f, t.__name__) for f, t in fields.items()))
+    g = rep["green"]
+    if not (isinstance(g, dict) and isinstance(g.get("cmd"), str) and num(g.get("passed")) and num(g.get("failed"))):
+        return None, "report.json green must be {cmd: str, passed: int, failed: int}"
+    for k in ("pins_to_rerecord", "not_done"):
+        if not isinstance(rep[k], list) or not all(isinstance(x, str) for x in rep[k]):
+            return None, "report.json %s must be a list of strings" % k
+    return rep, ""
 
 
 # ---------------------------------------------------------------- patch checks
@@ -387,18 +559,20 @@ def path_allowed(path: str, patterns: List[str]) -> bool:
     return False
 
 
-def check_patch(patch: str, allowed: List[str], max_lines: int) -> Dict[str, Any]:
+def check_patch(patch: str, allowed: List[str], max_lines: int, guard: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     files = patch_files(patch)
     changed = sorted({p for f in files for p in f["paths"]})
     quoted = {p for f in files if f["quoted"] for p in f["paths"]}  # git C-quoted the name: its exact bytes are unknown here
     outside = [p for p in changed if p in quoted or not path_allowed(p, allowed)]
     size = sum(f["add"] + f["del"] for f in files)
     res = {"files": changed, "outside": outside, "size": size, "add": sum(f["add"] for f in files),
-           "del": sum(f["del"] for f in files), "ok": True, "reason": ""}
+           "del": sum(f["del"] for f in files), "ok": True, "reason": "", "guarded": guard_hits(files, guard or [])}
     if not files:
         res.update(ok=False, reason="empty")
     elif outside:
         res.update(ok=False, reason="path_violation")
+    elif res["guarded"]:
+        res.update(ok=False, reason="must_not_change")
     elif size > max_lines:
         res.update(ok=False, reason="diff_cap")
     return res
@@ -551,8 +725,19 @@ def task_body(spec: Dict[str, Any], att: Dict[str, Any], context: List[str]) -> 
         L += ["## Steps", *["%d. %s" % (i + 1, s) for i, s in enumerate(spec["steps"])], ""]
     L += ["## Files you may change",
           "Only these paths (a file or directory with everything below it, or a glob). A change to any other path is refused and the attempt is discarded:",
-          *["- `%s`" % p for p in spec["allowed_write_paths"]], "",
-          "## Acceptance",
+          *["- `%s`" % p for p in spec["allowed_write_paths"]], ""]
+    if spec.get("must_not_change"):
+        L += ["## Must not change",
+              "A change that touches any of these (a path, a directory, or `path::function` for one function's lines) is refused:",
+              *["- `%s`" % p for p in spec["must_not_change"]], ""]
+    if spec.get("red_test"):
+        L += ["## Red tests",
+              "These pytest node ids must pass on your change and fail on the code before it:", *["- `%s`" % t for t in spec["red_test"]],
+              "After you exit, the dispatcher runs them on your checkout, where each must pass, and on a copy of the base commit that has only "
+              "your test-file changes (test_*.py, *_test.py, conftest.py, files under tests/ or test/, and the files of these ids), where each "
+              "must end failed through a failing assertion. An import or collection error, a skip, or a test that is not collected does not "
+              "count as failed.", ""]
+    L += ["## Acceptance",
           "After you exit, the dispatcher runs this command in your checkout, outside your sandbox, and accepts the change only on exit code 0:",
           "`%s`" % spec["verify_cmd"],
           *(["Run it yourself before you finish. Do not weaken tests or checks to make it pass unless a step says so."] if spec.get("run_checks", True) else
@@ -567,12 +752,21 @@ def task_body(spec: Dict[str, Any], att: Dict[str, Any], context: List[str]) -> 
         L += ["## Starting point", "This checkout already holds the change that dispatch %s made for this goal. Run the acceptance command first; "
               "change files only where it fails." % spec["seed_dispatch"], ""]
     if att.get("error"):
+        why = {"green": "A red test did not pass on your change:", "red": "A red test did not fail on the base commit with only your test-file changes:",
+               "report": "Your report.json was missing or invalid:"}.get(att.get("repair_kind") or "", "The acceptance command failed with:")
         L += ["## Repair round %d" % att["repair"],
-              "Your previous attempt's changes are already applied in this checkout. The acceptance command failed with:",
+              "Your previous attempt's changes are already applied in this checkout. " + why,
               "```", att["error"], "```", "Fix the cause and keep the rest of the change.", ""]
     if att.get("hint"):
         L += ["## Note from an earlier attempt", att["hint"], ""]
-    L += ["## Final message", "At most 10 lines: what changed and the acceptance command's result."]
+    L += ["## Report",
+          "Before you finish, write `report.json` in the directory that holds this task file (task.md), one JSON object of this shape:",
+          "`%s`" % REPORT_SHAPE,
+          "changed: one entry per changed place, with its file, the line and why. red: per red test, its outcome on the base code "
+          "(failed, with the assertion line as evidence_line); an empty list without red tests. green: the last test command you ran and its "
+          "pass and fail counts; cmd \"\" and zeros if you ran none. pins_to_rerecord: hash pins your change makes stale. not_done: what you left "
+          "undone. A missing or invalid report.json fails the attempt.", "",
+          "## Final message", "At most 10 lines: what changed and the acceptance command's result."]
     return "\n".join(L) + "\n"
 
 
@@ -600,6 +794,9 @@ class Provider:
         raise NotImplementedError
 
     def fetch_patch(self, h: Dict[str, Any]) -> bytes:
+        raise NotImplementedError
+
+    def run_files(self, h: Dict[str, Any], names: List[str]) -> Dict[str, Optional[str]]:
         raise NotImplementedError
 
     def gate(self, h: Dict[str, Any], go: str) -> None:
@@ -754,6 +951,8 @@ class CodexProvider(Provider):
                 f.write(seed)
             cmd += ["--seed-patch", sfile]
         env = dict(os.environ, CODEX_HOST_LOAD_WAIT_S=str(self.lim["launch_wait_sec"]), RDISPATCH_ID=att["dispatch"])
+        if "--quotes-checked" in run_flags():  # rdispatch checked its own text for 「」; context slices and logs may quote UI text
+            cmd += ["--quotes-checked"]
         if "--gate-only" in run_flags():  # the launch gates refuse before the task record is written, so a refusal leaves none behind
             try:
                 g = subprocess.run(cmd + ["--gate-only"], capture_output=True, text=True, env=env, timeout=self.lim["launch_timeout_sec"])
@@ -854,6 +1053,18 @@ class CodexProvider(Provider):
         if r.returncode:
             raise InfraError("down", h["node"], "cannot read the node checkout: %s" % self.cl.ssh_err(r))
         return r.stdout if isinstance(r.stdout, bytes) else str(r.stdout).encode()
+
+    def run_files(self, h: Dict[str, Any], names: List[str]) -> Dict[str, Optional[str]]:
+        """Text of files below the run directory on the node (the last 200 kB of each); None for a missing file."""
+        py = ("import json,os,sys\nd=sys.argv[1]\nout={}\nfor n in sys.argv[2:]:\n p=os.path.join(d,n)\n"
+              " out[n]=open(p,'rb').read()[-200000:].decode('utf-8','replace') if os.path.isfile(p) else None\nprint(json.dumps(out))")
+        r = self._ssh(h, "python3 -c %s %s %s\n" % (shlex.quote(py), shlex.quote(h["rdir"]), " ".join(shlex.quote(n) for n in names)), timeout=120)
+        if r.returncode:
+            raise InfraError("down", h["node"], "cannot read the run directory: %s" % self.cl.ssh_err(r))
+        try:
+            return json.loads(self.cl.ssh_text(r).strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            raise InfraError("down", h["node"], "unreadable run-directory listing")
 
     def gate(self, h: Dict[str, Any], go: str) -> None:
         g = shlex.quote(h["gate"])
@@ -1012,7 +1223,8 @@ class Dispatcher:
     def run(self, spec: Dict[str, Any], resolve: Callable[[Dict[str, Any]], Tuple[str, str, List[str]]]) -> Dict[str, Any]:
         """resolve(spec) -> (base sha, repo path, context lines); raises Refuse."""
         start = self.clock()
-        base_sha, _repo_path, context = resolve(spec)
+        base_sha, repo_path, context = resolve(spec)
+        spec = dict(spec, guard=guard_ranges(spec, repo_path, base_sha))
         seed, seed_path = seed_patch(self.cfg, spec, base_sha)
         for _ in range(20):
             did = "d%s-%s" % (datetime.datetime.fromtimestamp(start, datetime.timezone.utc).strftime("%m%d%H%M"), secrets.token_hex(3))
@@ -1048,7 +1260,7 @@ class Dispatcher:
     def _ladder(self, spec: Dict[str, Any], st: Dict[str, Any], ladder: List[Dict[str, Any]], task: str, base_sha: str,
                 context: List[str], start: float, seed0: Optional[bytes] = None) -> Dict[str, Any]:
         did = st["id"]
-        hint, n, rungs = "", 0, 0
+        hint, n, rungs, checks = "", 0, 0, 0
         reuse: Optional[str] = None  # task name whose launch started no run; its record is reused, not left open
         i = 0
         last: Dict[str, Any] = {}
@@ -1057,7 +1269,7 @@ class Dispatcher:
             rungs += 1
             rs = rung_spec(self.cfg, rung["provider"], spec)
             seed = seed0  # each rung starts from the seed dispatch's patch, if any
-            error, prev_fp, repairs, infra = "", None, 0, 0
+            error, kind, prev_fp, repairs, infra = "", "", None, 0, 0
             lateral = False
             while True:
                 n += 1
@@ -1066,7 +1278,7 @@ class Dispatcher:
                 att = {"dispatch": did, "n": n, "task": reuse or "%s-a%d" % (task, n), "reuse": bool(reuse), "repo": spec["repo"], "branch": spec["branch"],
                        "item": spec.get("item"), "dest": spec.get("dest"), "allow_duplicate": spec.get("allow_duplicate"),
                        "base_sha": base_sha, "provider": rung["provider"], "model": rung["model"], "effort": rung["effort"], "warmup": rung.pop("warmup", None),
-                       "tier": rung["tier"], "repair": repairs, "error": error, "hint": hint, "started": now_iso(self.clock()),
+                       "tier": rung["tier"], "repair": repairs + checks, "repair_kind": kind, "error": error, "hint": hint, "started": now_iso(self.clock()),
                        "timeout_sec": rs["timeout_sec"]}
                 res = self.attempt(rs, att, context, seed, st)
                 if res.get("reason") != "no_capacity":
@@ -1090,6 +1302,12 @@ class Dispatcher:
                     if str(res.get("applied", "")).startswith("apply failed"):
                         return self.final(st, "handback", "%s; verified patch kept at %s" % (res["applied"], res["patch"]), start, res)
                     return self.final(st, "accepted", "", start, res)
+                if res["reason"] in CHECK_REASONS:  # a red, green or report miss gets its own repair rounds, then goes back to Claude
+                    if checks < self.lim["check_repairs"]:
+                        checks += 1
+                        seed, error, kind = res["patch_bytes"], res["error"], res["reason"]
+                        continue
+                    return self.final(st, "handback", "%s: %s" % (res["reason"], res["detail"]), start, res)
                 if res["reason"] == "verify" and repairs < rs["repair_rounds"]:
                     if prev_fp is not None and res["fingerprint"] == prev_fp:
                         res["note"] = st["attempts"][-1]["note"] = "same error fingerprint twice; repairs stopped"
@@ -1097,7 +1315,7 @@ class Dispatcher:
                     else:
                         prev_fp = res["fingerprint"]
                         repairs += 1
-                        seed, error = res["patch_bytes"], res["error"]
+                        seed, error, kind = res["patch_bytes"], res["error"], "verify"
                         continue
                 hint = negative_hint(rung["model"], res["reason"], res.get("detail", ""), self.lim["hint_chars"])
                 break
@@ -1132,7 +1350,7 @@ class Dispatcher:
         res["node"] = node
         h: Dict[str, Any] = {}
         try:
-            h = prov.launch(dict(att), node, body, spec["verify_cmd"], seed)
+            h = prov.launch(dict(att), node, body, verify_script(spec, self.cfg, att["base_sha"]), seed)
         except InfraError as e:
             return self.infra(prov, h, res, e, t0)
         h["dispatch"] = att["dispatch"]
@@ -1169,7 +1387,7 @@ class Dispatcher:
                         prov.abort(h, aborted)
                         continue
                     digest = hashlib.sha256(patch).hexdigest()
-                    check = check_patch(patch.decode("utf-8", "replace"), spec["allowed_write_paths"], spec["max_diff_lines"])
+                    check = self.check(spec, patch)
                     if st and st.get("current"):  # collect compares the post-verify tree with this digest
                         st["current"]["digest"] = digest
                         self.save(st)
@@ -1194,11 +1412,12 @@ class Dispatcher:
                 if res.get("collected") and not digest:
                     res["note"] = "collected after its gate; no pre-verify digest on record, so tree_changed covers only the time after collect"
                 digest = digest or hashlib.sha256(patch).hexdigest()
-                check = check_patch(patch.decode("utf-8", "replace"), spec["allowed_write_paths"], spec["max_diff_lines"])
+                check = self.check(spec, patch)
             res["check"] = {k: check[k] for k in ("files", "outside", "size", "add", "del")}
             if not check["ok"]:
                 detail = {"empty": "made no change",
                           "path_violation": "changed %s outside the allowed paths" % ", ".join(check["outside"][:3]),
+                          "must_not_change": "touched must_not_change %s" % ", ".join(check["guarded"][:3]),
                           "diff_cap": "diff of %d lines exceeds the cap of %d" % (check["size"], spec["max_diff_lines"])}[check["reason"]]
                 res.update(outcome="fail", reason=check["reason"], detail=detail)
                 return self.close_fail(prov, h, res, patch, logdir, t0)
@@ -1216,12 +1435,17 @@ class Dispatcher:
                 with open(os.path.join(logdir, "unverified.patch"), "wb") as f:
                     f.write(patch)
                 raise InfraError("gate", res["node"], "verify did not run (gate missed or verify-rc unreadable); patch kept in unverified.patch")
-            if rc != 0:
+            red = self.red_check(prov, h, spec, res) if spec.get("red_test") else None
+            if rc != 0 and not (red and red["verify_rc"] == "0"):
                 err = compress_error(vlog, self.lim["error_chars"])
                 if rc == 124:
                     err = "verify timed out after %d s" % self.lim["verify_timeout_sec"]
                 res.update(outcome="fail", reason="verify", detail=(err.splitlines() or [""])[0], error=err,
                            fingerprint="timeout" if rc == 124 else fingerprint(err))
+                return self.close_fail(prov, h, res, patch, logdir, t0)
+            miss = self.spec_miss(prov, h, spec, res, red, rc)
+            if miss:
+                res.update(outcome="fail", reason=miss[0], detail=miss[1], error=miss[2])
                 return self.close_fail(prov, h, res, patch, logdir, t0)
             with open(os.path.join(logdir, "accepted.patch"), "wb") as f:
                 f.write(patch)
@@ -1232,6 +1456,48 @@ class Dispatcher:
             return res
         except InfraError as e:
             return self.infra(prov, h, res, e, t0)
+
+    def check(self, spec: Dict[str, Any], patch: bytes) -> Dict[str, Any]:
+        return check_patch(patch.decode("utf-8", "replace"), spec["allowed_write_paths"], spec["max_diff_lines"], spec.get("guard"))
+
+    def red_check(self, prov: Provider, h: Dict[str, Any], spec: Dict[str, Any], res: Dict[str, Any]) -> Dict[str, Any]:
+        """The red_test outcomes the verify script left: per id on the change (green) and on the base copy (red)."""
+        files = prov.run_files(h, ["%s/%s" % (RED_DIR, n) for n in RED_FILES])
+        with open(os.path.join(res["logdir"], "red-check.json"), "w", encoding="utf-8") as f:
+            json.dump(files, f, ensure_ascii=False, indent=1)
+        get = lambda n: files.get("%s/%s" % (RED_DIR, n))  # noqa: E731
+        ids = spec["red_test"]
+        green, red = junit_outcomes(get("green.xml"), ids), junit_outcomes(get("red.xml"), ids)
+        vrc = (get("verify.rc") or "").strip()
+        if vrc == "0":  # the red tests ran only after verify_cmd passed
+            res["red_test"] = [{"test": i, "change": green[i], "base": red[i]} for i in ids]
+        return {"verify_rc": vrc, "green": green, "red": red,
+                "logs": {n: get(n) or "" for n in ("green.log", "red.log", "base.log")}}
+
+    def spec_miss(self, prov: Provider, h: Dict[str, Any], spec: Dict[str, Any], res: Dict[str, Any], red: Optional[Dict[str, Any]],
+                  rc: int) -> Optional[Tuple[str, str, str]]:
+        """(reason, detail, repair text) when a red test or report.json misses after verify passed; None when all hold."""
+        cut = self.lim["error_chars"]
+        if red is not None:
+            if rc != 0:
+                return "red", "the red test runs did not finish after verify passed (rc=%s)" % rc, "The red test runs stopped with rc=%s." % rc
+            bad = ["%s (%s)" % (i, o) for i, o in red["green"].items() if o != "passed"]
+            if bad:
+                return "green", "red_test does not pass on the change: %s" % ", ".join(bad), \
+                    "Not passing: %s\n%s" % (", ".join(bad), compress_error(red["logs"]["green.log"], cut))
+            bad = ["%s (%s)" % (i, o) for i, o in red["red"].items() if o != "failed"]
+            if bad:
+                return "red", "red_test does not fail on the base commit: %s" % ", ".join(bad), \
+                    "Not failing through an assertion: %s\n%s" % (", ".join(bad), compress_error(red["logs"]["red.log"] + "\n" + red["logs"]["base.log"], cut))
+        text = prov.run_files(h, ["report.json"]).get("report.json")
+        if text is not None:
+            with open(os.path.join(res["logdir"], "report.json"), "w", encoding="utf-8") as f:
+                f.write(text)
+        rep, problem = check_report(text)
+        if problem:
+            return "report", problem, "%s. Write it in the shape %s." % (problem, REPORT_SHAPE)
+        res["report"] = rep
+        return None
 
     def infra(self, prov: Provider, h: Dict[str, Any], res: Dict[str, Any], e: InfraError, t0: float) -> Dict[str, Any]:
         if e.kind == "endpoint" or res.get("collected"):  # the model's server failed, or the dispatcher did: no cooldown, no other node
@@ -1318,6 +1584,18 @@ def receipt(st: Dict[str, Any], res: Optional[Dict[str, Any]], lim: Dict[str, An
             st.get("wall", "?"), human(tok["input_tokens"]), human(tok["cached_input_tokens"]), human(tok["output_tokens"]))]
     if st.get("reason"):
         L.append(cut("reason: " + st["reason"]))
+    red = next((a["red_test"] for a in reversed(atts) if a.get("red_test")), [])
+    for r in red:
+        L.append(cut("  red_test %s: change=%s base=%s" % (r["test"], r["change"], r["base"])))
+    rep = (res or {}).get("report")
+    if rep:
+        g, ch = rep["green"], rep["changed"]
+        L.append(cut("report: changed %s | green %s %d passed %d failed | pins %s | not done %s"
+                     % (", ".join("%s:%d" % (c["file"], c["line"]) for c in ch[:4]) + (" (+%d)" % (len(ch) - 4) if len(ch) > 4 else "") or "-",
+                        ("`%s`" % g["cmd"]) if g["cmd"] else "-", g["passed"], g["failed"], ", ".join(rep["pins_to_rerecord"]) or "-",
+                        "; ".join(rep["not_done"]) or "-")))
+        for r in rep["red"]:
+            L.append(cut("  red %s base=%s: %s" % (r["test"], r["base_outcome"], r["evidence_line"])))
     for a in atts:
         if not res or a.get("n") != res.get("n"):
             L.append(cut("  a%d %s %s/%s %s: %s %s%s" % (a["n"], a.get("provider", "-"), a["model"], a["effort"], a.get("node") or "-", a.get("outcome"),
@@ -1541,7 +1819,8 @@ def cmd_run(a: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         raise Refuse("spec is not valid JSON: %s" % e)
     d = make_dispatcher(cfg)
     if a.dry_run:
-        base, _path, ctx = resolver(cfg)(spec)
+        base, path, ctx = resolver(cfg)(spec)
+        guard_ranges(spec, path, base)
         _seed, seed_path = seed_patch(cfg, spec, base)
         ladder, skipped = d.ladder(spec, time.time())
         att = {"dispatch": "dry", "n": 1, "model": ladder[0]["model"] if ladder else "-", "effort": ladder[0]["effort"] if ladder else "-"}

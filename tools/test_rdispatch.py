@@ -89,6 +89,10 @@ class FakeProvider(rd.Provider):
     def gate(self, h, go):
         h["gated"] = go
 
+    def run_files(self, h, names):
+        report = '{"changed": [], "red": [], "green": {"cmd": "", "passed": 0, "failed": 0}, "pins_to_rerecord": [], "not_done": []}'
+        return {n: h["o"].get("report", report) if n == "report.json" else None for n in names}
+
     def verify_result(self, h):
         h["verified"] = True
         if h["gated"] != "verify":

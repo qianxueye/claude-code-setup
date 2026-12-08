@@ -816,7 +816,7 @@ def cmd_run(a: argparse.Namespace) -> None:
     if FILL in text:
         die("%s still has %d %s…>> placeholders; next: records.py task-update %s --replace OLD NEW"
             % (rid, text.count(FILL), FILL, rid))
-    if "「" in text or "」" in text:
+    if not getattr(a, "quotes_checked", False) and ("「" in text or "」" in text):  # rdispatch checks only its own text: context slices may quote UI labels
         die("%s quotes text in 「」: rulings, copy and acceptance belong in the records store; "
             "cite their record ids instead (records.py add|update), then run again" % rid)
     try:
@@ -3478,6 +3478,8 @@ def main() -> None:
     p.add_argument("--verify-timeout", type=int, default=1200, help="seconds the verify script may run (default 1200)")
     p.add_argument("--verify-gate-sec", type=int, default=900, help="seconds run.sh waits for the go file before skipping verify (default 900)")
     p.add_argument("--seed-patch", help="with --host: patch applied to the checkout before Codex starts (repair rounds)")
+    p.add_argument("--quotes-checked", action="store_true",
+                   help="the dispatcher already checked the text it wrote for 「」; skip the whole-body check (repository context may quote UI text)")
     p.add_argument("--item", help="queue item id the run carries; recorded with --wave")
     p.set_defaults(fn=cmd_run)
 
