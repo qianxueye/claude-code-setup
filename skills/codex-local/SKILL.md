@@ -14,7 +14,7 @@ Every Codex CLI run, any project or host, goes through `codex-stall-watch.py`; t
 - The work has a written contract: defects with file:line and a named test value, a read-only inventory, or a console/app segment against a written API contract.
 
 ## Model routing
-- project-a: `gpt-6.2-astra xhigh` for safety-critical state, `gpt-6.2-sol high` for bounded features and review fixes, `gpt-6.2-sol medium` for docs and mechanical edits (memory `owner-directive-2026-10-15-codex-models-effort.md`; ids moved to 6.2 by).
+- project-a, by complexity and never by the area a task touches: `gpt-6.2-sol medium` for docs and mechanical edits, `gpt-6.2-sol high` for specified work with explicit steps, `gpt-6.2-astra high` only when the executor must design or judge (ambiguous requirements, cross-module invariants, concurrency), xhigh only when needed.
 - mobile session: `gpt-6.2-sol high` for console/app segments against a written API contract; authorization and state-machine segments go to Fable, not Codex.
 - Only `gpt-6.2-sol` and `gpt-6.2-astra` are used; `gpt-6.1-terra`, `gpt-6-luna` and older ids are not. Pass `--model` on every `run`.
 

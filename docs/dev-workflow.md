@@ -25,7 +25,7 @@ Terms
 - Waiting or looping work gets an owner in parallel; it never holds back new dispatch. [stale-work-watch.py: report]
 - A dispatching session arms a recurring board tick at its start (default every 20 min, plain configuration) and runs until the board is empty. [manual]
 - Group small items of one area (default 3 to 5, plain configuration) into one run and one PR; money, order, stop, security and persisted-data items keep their own. [manual]
-- Route by what the task changes: routine and mechanical work to the cheap tier; money, stops, security boundaries, persisted data and backtest correctness to the strong tier. The overlay names agents and models. [manual]
+- Route by complexity, never by the area a task touches: mechanical work (a verified tool or an explicit edit list) to the cheap tier, specified work with explicit steps to the standard tier, work the executor must design or judge (ambiguous requirements, cross-module invariants, concurrency) to the strong tier (rul-directive-2026-12-08-model-by-complexity). The overlay names agents and models. [manual]
 - A coding run on a build node may go through `rdispatch.py run` with a spec on stdin (goal, allowed_write_paths, verify_cmd, base, branch): it checks the write-path whitelist, the diff cap and the verify command itself, repairs, moves across nodes and models, and returns a short receipt. Wave members keep `codex-local.py run --wave`. [rdispatch.py, remote-dispatch-guard]
 - Consult the advisor only before irreversible decisions (deploy, money or stop logic, security boundary, live trading), not to review briefs. [manual]
 - Every Agent, SendMessage and Workflow call carries the dispatch-hygiene block (waiting and looping branches, these rules). [pre-dispatch hook]
