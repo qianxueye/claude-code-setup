@@ -3211,9 +3211,14 @@ RUN_MARKERS = ("RETIRED", "STOPPED")
 
 
 def cmd_retire(a: argparse.Namespace) -> None:
-    _cfg, tdir, _ = task_paths(a.repo, a.task)
+    _cfg, tdir, tfile = task_paths(a.repo, a.task)
     if not os.path.isdir(tdir):
-        die("%s does not exist; next: check the task name" % tdir)
+        rec_mod, con = records_store()
+        written = os.path.isfile(tfile) or rec_mod.get_record(con, task_rid(a.repo, a.task)) is not None
+        con.close()
+        if not written:
+            die("%s does not exist; next: check the task name" % tdir)
+        os.makedirs(tdir)  # a written task that never ran: the marker in its own dir closes it for status and the watchers
     if runs_for(a.repo, a.task):
         die("task %s is still running; next: stop it first, then retire it" % a.task)
     write_retired(tdir, a.reason)

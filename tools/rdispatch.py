@@ -726,22 +726,9 @@ class CodexProvider(Provider):
         rid = cl.task_rid(repo, task)
         rec_mod, con = cl.records_store()
         rec = rec_mod.get_record(con, rid)
+        con.close()
         if os.path.exists(tdir) or (rec and not att.get("reuse")):
             raise Refuse("record %s or %s already exists; pick a new spec.task" % (rid, tdir))
-        if rec:  # an earlier attempt of this dispatch wrote it, then its launch started no run
-            con.close()
-            try:
-                r = subprocess.run([PY, cl.RECORDS_PY, "task-update", rid, "--body-file", "-", "--reason", "rdispatch %s retry" % att["dispatch"]],
-                                   input=body, encoding="utf-8", capture_output=True, timeout=120,
-                                   env=dict(os.environ, RECORDS_ACTOR=os.environ.get("RECORDS_ACTOR") or "rdispatch"))
-            except subprocess.TimeoutExpired:
-                raise Refuse("records.py task-update %s timed out; the update may have committed, check the record before retrying" % rid)
-            if r.returncode:
-                raise Refuse("records.py task-update %s failed: %s" % (rid, (r.stderr or r.stdout).strip()[-200:]))
-        else:
-            rec_mod.task_put(con, rid, body, os.environ.get("RECORDS_ACTOR") or "rdispatch", "rdispatch %s" % att["dispatch"],
-                             path=tfile, repo=repo, task=task)
-            con.close()
         logdir = self.logdir_of(att)
         vfile = os.path.join(logdir, "verify.sh")
         with open(vfile, "w", encoding="utf-8") as f:
@@ -764,6 +751,27 @@ class CodexProvider(Provider):
                 f.write(seed)
             cmd += ["--seed-patch", sfile]
         env = dict(os.environ, CODEX_HOST_LOAD_WAIT_S=str(self.lim["launch_wait_sec"]), RDISPATCH_ID=att["dispatch"])
+        if "--gate-only" in run_flags():  # the launch gates refuse before the task record is written, so a refusal leaves none behind
+            try:
+                g = subprocess.run(cmd + ["--gate-only"], capture_output=True, text=True, env=env, timeout=self.lim["launch_timeout_sec"])
+            except subprocess.TimeoutExpired:
+                raise InfraError("busy", node, "codex-local run --gate-only timed out after %ss" % self.lim["launch_timeout_sec"], reusable=True)
+            if g.returncode:
+                raise Refuse("codex-local refused the launch: %s" % ((g.stderr + g.stdout).strip().splitlines() or ["rc=%d" % g.returncode])[-1][:300])
+        if rec:  # an earlier attempt of this dispatch wrote it, then its launch started no run
+            try:
+                r = subprocess.run([PY, cl.RECORDS_PY, "task-update", rid, "--body-file", "-", "--reason", "rdispatch %s retry" % att["dispatch"]],
+                                   input=body, encoding="utf-8", capture_output=True, timeout=120,
+                                   env=dict(os.environ, RECORDS_ACTOR=os.environ.get("RECORDS_ACTOR") or "rdispatch"))
+            except subprocess.TimeoutExpired:
+                raise Refuse("records.py task-update %s timed out; the update may have committed, check the record before retrying" % rid)
+            if r.returncode:
+                raise Refuse("records.py task-update %s failed: %s" % (rid, (r.stderr or r.stdout).strip()[-200:]))
+        else:
+            rec_mod, con = cl.records_store()
+            rec_mod.task_put(con, rid, body, os.environ.get("RECORDS_ACTOR") or "rdispatch", "rdispatch %s" % att["dispatch"],
+                             path=tfile, repo=repo, task=task)
+            con.close()
         log = os.path.join(logdir, "launch.log")
         with open(log, "wb") as lf:
             p = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, env=env)
