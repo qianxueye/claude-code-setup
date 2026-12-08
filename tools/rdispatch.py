@@ -897,17 +897,15 @@ class Dispatcher:
     def ladder(self, spec: Dict[str, Any], now: float) -> Tuple[List[Dict[str, Any]], List[str]]:
         esc = self.cfg.get("escalate_to")
         own = (self.cfg["providers"].get(spec.get("provider") or "") or {}).get("rungs")
-        if spec.get("provider") and own:  # a trial provider sits in no pool: its own rungs, then the usual escalation
-            entries = [dict(e, provider=spec["provider"], tier="pool") for e in own]
-            entries += [dict(e, tier="heavy") for e in self.cfg["pools"][esc]] if esc else []
-        else:
-            entries = [dict(e, tier="pool") for e in self.cfg["pools"][spec["pool"]]]
-            if esc and esc != spec["pool"] and self.cfg.get("packages", {}).get(spec.get("package") or "", {}).get("escalate", True):
-                entries += [dict(e, tier="heavy") for e in self.cfg["pools"][esc]]
-            if spec["pool"] == esc:
-                entries = [dict(e, tier="heavy") for e in entries]
-            if spec.get("provider"):
-                entries = [e for e in entries if e["provider"] == spec["provider"]]
+        entries = [dict(e, tier="pool") for e in self.cfg["pools"][spec["pool"]]]
+        if esc and esc != spec["pool"] and self.cfg.get("packages", {}).get(spec.get("package") or "", {}).get("escalate", True):
+            entries += [dict(e, tier="heavy") for e in self.cfg["pools"][esc]]
+        if spec["pool"] == esc:
+            entries = [dict(e, tier="heavy") for e in entries]
+        if spec.get("provider") and own:  # a trial provider sits in no pool: its own rungs, then spec.pool's ladder as usual
+            entries = [dict(e, provider=spec["provider"], tier="pool") for e in own] + [e for e in entries if e["provider"] != spec["provider"]]
+        elif spec.get("provider"):
+            entries = [e for e in entries if e["provider"] == spec["provider"]]
         out, skipped = [], []
         for e in [e for e in entries if e["provider"] != spec.get("provider") and (self.cfg["providers"].get(e["provider"]) or {}).get("rungs")]:
             entries.remove(e)
@@ -920,7 +918,7 @@ class Dispatcher:
             else:
                 skipped.append("%s %s: %s" % (e["provider"], e["model"], why))
         if spec.get("provider") and own and not any(e["provider"] == spec["provider"] for e in out):
-            out = []  # work named for a trial provider never goes straight to the escalation pool
+            out = []  # work named for a trial provider never skips it: while it is unavailable the work is handed back
         return out, skipped
 
     def overlap(self, spec: Dict[str, Any], did: str) -> List[str]:
