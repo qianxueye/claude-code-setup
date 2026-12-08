@@ -1,17 +1,20 @@
 #!/usr/bin/python3
 """Publish a collected local branch into a PR: tests, push, PR, retire runs, optional queue line; --wave publishes every member of a verified wave.
 
---new opens a PR only where open PRs and git ancestry allow it (decide_new); --owner-ruling lifts the stacked-follow-up refusals.
+--new opens a PR only where open PRs and git ancestry allow it (decide_new); --owner-ruling lifts the stacked-follow-up refusals
+only with the Owner's signature by a security key with a touch (--owner-signature, check_owner_signature).
 
 Exit codes: 2 usage or config, 3 precondition, 4 tests failed, 5 publish failed, 6 after-publish step failed.
 """
 import argparse
+import base64
 import json
 import os
 import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 
 TOOLS = os.path.expanduser("~/.claude/tools")
@@ -25,6 +28,10 @@ WAVE_TOOL = os.environ.get("WAVE_TOOL") or os.path.join(TOOLS, "wave.py")
 TEST_FILE = re.compile(r"(test_.*|.*_test)\.py$")
 CJK = re.compile("[一-鿿]")
 DRY = False
+# Fixed root-owned paths: every session runs as the same user, so anything that user can write could vouch for itself.
+OWNER_SIGNERS = "/etc/collect-to-pr/allowed_signers"
+OWNER_NAMESPACE = "collect-to-pr-owner-ruling"
+SSH_KEYGEN = "/usr/bin/ssh-keygen"
 
 
 class Stop(Exception):
@@ -103,6 +110,70 @@ def check_ruling(rid, pr_num):
         raise Stop("owner ruling %s does not mention %s#%d" % (rid, slug, pr_num))
 
 
+def root_only(path):
+    """True when path and every directory above it belong to root and nobody else can write them."""
+    p = os.path.realpath(path)
+    while True:
+        try:
+            st = os.lstat(p)
+        except OSError:
+            return False
+        if st.st_uid != 0 or st.st_mode & 0o022:
+            return False
+        if p == "/":
+            return True
+        p = os.path.dirname(p)
+
+
+def sk_flags(sig_text):
+    """Authenticator flags byte of an armored SSHSIG made by a FIDO (sk-*) key, else None; bit 0x01 is user presence."""
+    def take(buf, i):
+        n = int.from_bytes(buf[i:i + 4], "big")
+        if i + 4 + n > len(buf):
+            raise ValueError("short field")
+        return buf[i + 4:i + 4 + n], i + 4 + n
+    try:
+        blob = base64.b64decode("".join(x.strip() for x in sig_text.splitlines() if x.strip() and not x.strip().startswith("-----")))
+        if blob[:6] != b"SSHSIG":
+            return None
+        i = 10
+        for _ in range(4):  # public key, namespace, reserved, hash algorithm
+            _, i = take(blob, i)
+        sig, _ = take(blob, i)
+        kind, j = take(sig, 0)
+        _, j = take(sig, j)
+        return sig[j] if kind.startswith(b"sk-") and j < len(sig) else None
+    except (ValueError, TypeError, IndexError):
+        return None
+
+
+def check_owner_signature(path, slug, pr_num, rid, head):
+    """Raise Stop unless path holds a signature over 批准叠加 slug#N rid head by the registered Owner key, made with a touch."""
+    msg = "批准叠加 %s#%d %s %s" % (slug, pr_num, rid, head)
+    how = "printf '%%s' %s | ssh-keygen -Y sign -f <Owner key> -n %s > <file>" % (shlex.quote(msg), OWNER_NAMESPACE)
+    if not (root_only(OWNER_SIGNERS) and root_only(SSH_KEYGEN)):
+        raise Stop("owner approval is refused: %s must exist, belong to root and hold the Owner's key (principal owner), "
+                   "and %s must belong to root" % (OWNER_SIGNERS, SSH_KEYGEN))
+    if not path:
+        raise Stop("owner ruling %s needs --owner-signature FILE; the Owner signs it with: %s" % (rid, how))
+    try:
+        with open(path, encoding="utf-8") as f:
+            sig = f.read()
+    except (OSError, ValueError) as e:
+        raise Stop("owner signature %s cannot be read (%s)" % (path, e))
+    with tempfile.TemporaryDirectory() as tmp:  # verify the exact bytes the flags come from
+        with open(os.path.join(tmp, "sig"), "w", encoding="utf-8") as f:
+            f.write(sig)
+        p = subprocess.run([SSH_KEYGEN, "-Y", "verify", "-f", OWNER_SIGNERS, "-I", "owner", "-n", OWNER_NAMESPACE,
+                            "-s", os.path.join(tmp, "sig")], input=msg.encode("utf-8"), capture_output=True)
+    if p.returncode:
+        raise Stop("owner signature %s does not verify for %r (%s); the Owner signs it with: %s"
+                   % (path, msg, (p.stderr or p.stdout).decode(errors="replace").strip()[:160], how))
+    flags = sk_flags(sig)
+    if flags is None or not flags & 0x01:
+        raise Stop("owner signature %s carries no touch: sign with a security-key (sk-*) key that requires user presence" % path)
+
+
 def fold_cmd(args, n):
     return shlex.join(["collect-to-pr.py", "--repo", args.repo, "--branch", args.branch, "--into-pr", str(n)])
 
@@ -146,6 +217,7 @@ def decide_new(args, cfg, gh, head):
             return ref, "single follow-up of #%d, opens against %s" % (n, ref), None
     if args.owner_ruling:
         check_ruling(args.owner_ruling, n)
+        check_owner_signature(args.owner_signature, origin_slug(), n, args.owner_ruling, head)
         return ref, "stacked on #%d under %s" % (n, args.owner_ruling), args.owner_ruling
     raise Stop(problem)
 
@@ -224,6 +296,8 @@ def main():
     ap.add_argument("--body-file")
     ap.add_argument("--base")
     ap.add_argument("--owner-ruling", help="record id of an Owner decision naming the PR this branch may stack on")
+    ap.add_argument("--owner-signature", help="file with the Owner's ssh-keygen -Y sign signature over "
+                    "'批准叠加 owner/name#N <ruling id> <branch head>' (namespace %s)" % OWNER_NAMESPACE)
     ap.add_argument("--queue")
     ap.add_argument("--retire", action="append", default=[])
     ap.add_argument("--tests", nargs="+", default=["auto"])
