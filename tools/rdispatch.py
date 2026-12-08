@@ -124,6 +124,10 @@ def now_iso(ts: Optional[float] = None) -> str:
     return datetime.datetime.fromtimestamp(ts if ts is not None else time.time(), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def iso_ts(s: str) -> float:
+    return datetime.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()
+
+
 def atomic_json(path: str, obj: Any) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".tmp.", dir=os.path.dirname(path))
@@ -621,6 +625,17 @@ class CodexProvider(Provider):
             self._cl = load_codex_local()
         return self._cl
 
+    def fresh(self, fn: str, *args: Any) -> Any:
+        """Call a codex-local helper that re-reads its config files, reloading codex-local once if it refuses them.
+
+        An install can give those files a field that only the new codex-local.py accepts, while this process still holds the old module.
+        """
+        try:
+            return getattr(self.cl, fn)(*args)
+        except SystemExit:
+            self._cl = None
+            return getattr(self.cl, fn)(*args)
+
     def available(self, model: str, now: float) -> Tuple[bool, str]:
         try:
             models = self.cl.load_models()
@@ -631,10 +646,10 @@ class CodexProvider(Provider):
         return True, ""
 
     def nodes(self, repo: str) -> List[Tuple[str, int]]:
-        cl = self.cl
         pc = self.cfg["providers"].get(self.name, {})
         allow, flag = pc.get("nodes") or [], (pc.get("host_flag_by_repo") or {}).get(repo)
-        registry = cl.enabled_hosts() if hasattr(cl, "enabled_hosts") else cl.load_hosts()
+        registry = self.fresh("enabled_hosts" if hasattr(self.cl, "enabled_hosts") else "load_hosts")
+        cl = self.cl
         hosts = {n: h for n, h in registry.items()
                  if (not allow or n in allow) and h.get("enabled", True) and not h.get("reverted") and not h.get("cloud")
                  and (not flag or h.get(flag)) and (self.engine == "codex" or h.get(self.engine))}
@@ -660,13 +675,14 @@ class CodexProvider(Provider):
         return sorted(((n, f) for n, f in out.items() if f > 0), key=lambda kv: (-kv[1], kv[0]))
 
     def _ssh(self, h: Dict[str, Any], script: str, timeout: int = 60, stdin_extra: bytes = b"") -> Any:
-        host = self.cl.host_cfg(h["node"])
+        host = h.get("host") or self.fresh("host_cfg", h["node"])
         return self.cl.ssh_run(host, "bash -s", script.encode() + stdin_extra, timeout=timeout)
 
     def launch(self, att: Dict[str, Any], node: str, body: str, verify_cmd: str, seed: Optional[bytes]) -> Dict[str, Any]:
-        cl = self.cl
         repo, task = att["repo"], att["task"]
-        cfg_repo, tdir, tfile = cl.task_paths(repo, task)
+        cfg_repo, tdir, tfile = self.fresh("task_paths", repo, task)
+        host = self.fresh("host_cfg", node)  # kept in the handle: polls must not re-read a hosts file a later install may change
+        cl = self.cl
         rid = cl.task_rid(repo, task)
         rec_mod, con = cl.records_store()
         rec = rec_mod.get_record(con, rid)
@@ -735,7 +751,7 @@ class CodexProvider(Provider):
                 raise InfraError(kind, node, last if rc != 124 else "launch timed out after %ss: %s" % (self.lim["launch_timeout_sec"], last),
                                  reusable=not meta.get("remote_dir") and not os.path.exists(tdir))
             raise Refuse("codex-local refused the launch: %s" % last[:300])
-        return {"node": node, "task": task, "repo": repo, "tdir": tdir, "rdir": meta["remote_dir"], "pid": meta["pid"],
+        return {"node": node, "host": host, "task": task, "repo": repo, "tdir": tdir, "rdir": meta["remote_dir"], "pid": meta["pid"],
                 "base_sha": meta.get("base_sha") or att["base_sha"], "gate": meta["gate_dir"] + "/" + task,
                 "repo_dir": meta.get("repo_dir"), "run_sh_sha256": meta.get("run_sh_sha256"),
                 "verify_sha256": hashlib.sha256(open(vfile, "rb").read()).hexdigest(), "logdir": logdir, "lost": 0, "dead": 0}
@@ -832,7 +848,7 @@ class CodexProvider(Provider):
     def usage(self, h: Dict[str, Any]) -> Dict[str, int]:
         cl = self.cl
         dest = os.path.join(h["tdir"], "events.jsonl")
-        host = cl.host_cfg(h["node"])
+        host = h.get("host") or self.fresh("host_cfg", h["node"])
         for name in ("events.jsonl", "last-message.md", "stderr.log"):
             cl.fetch_remote(host, "%s/%s" % (h["rdir"], name), os.path.join(h["tdir"], name), required=False)
         tot = {k: 0 for k in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")}
@@ -1055,21 +1071,28 @@ class Dispatcher:
         h: Dict[str, Any] = {}
         try:
             h = prov.launch(dict(att), node, body, spec["verify_cmd"], seed)
-            h["dispatch"] = att["dispatch"]
-            res["remote"] = {k: h.get(k) for k in ("rdir", "pid", "gate")}
-            if st is not None:
-                st["current"] = {"n": att["n"], "task": att["task"], "model": att["model"], "node": node, "since": now_iso(self.clock()),
-                                 "remote": res["remote"]}
-                self.save(st)
+        except InfraError as e:
+            return self.infra(prov, h, res, e, t0)
+        h["dispatch"] = att["dispatch"]
+        res["remote"] = {k: h.get(k) for k in ("rdir", "pid", "gate")}
+        if st is not None:
+            st["current"] = {"n": att["n"], "task": att["task"], "provider": att["provider"], "model": att["model"], "effort": att["effort"],
+                             "tier": att["tier"], "repair": att["repair"], "node": node, "since": now_iso(self.clock()), "remote": res["remote"]}
+            self.save(st)
+        return self.follow(prov, spec, h, res, t0, self.clock() + spec["timeout_sec"], st)
+
+    def follow(self, prov: Provider, spec: Dict[str, Any], h: Dict[str, Any], res: Dict[str, Any], t0: float, deadline: float,
+               st: Optional[Dict[str, Any]] = None, digest: str = "") -> Dict[str, Any]:
+        """Watch a launched run through gate, verify and integrity to its result; `collect` resumes here for a gone dispatcher."""
+        logdir = res["logdir"]
+        try:
             aborted = ""
-            deadline = self.clock() + spec["timeout_sec"]
             check: Optional[Dict[str, Any]] = None
-            digest = ""
             patch = b""
             while True:
                 p = prov.poll(h)
                 if p["phase"] == "lost":
-                    raise InfraError("lost", node, "lost contact for %d polls" % self.lim["lost_polls"])
+                    raise InfraError("lost", h["node"], "lost contact for %d polls" % self.lim["lost_polls"])
                 if not aborted:
                     if p.get("steps", 0) > spec["max_turns"]:
                         aborted = "max_turns"
@@ -1085,6 +1108,9 @@ class Dispatcher:
                         continue
                     digest = hashlib.sha256(patch).hexdigest()
                     check = check_patch(patch.decode("utf-8", "replace"), spec["allowed_write_paths"], spec["max_diff_lines"])
+                    if st and st.get("current"):  # collect compares the post-verify tree with this digest
+                        st["current"]["digest"] = digest
+                        self.save(st)
                     prov.gate(h, "verify" if check["ok"] else "skip")
                     continue
                 if p["phase"] == "exited":
@@ -1099,11 +1125,11 @@ class Dispatcher:
                 return self.close_fail(prov, h, res, patch, logdir, t0)
             kind = prov.exit_class(h, p)
             if kind:
-                raise InfraError(kind, node, p.get("exit_line") or "")
-            self.health.ok(node)
+                raise InfraError(kind, h["node"], p.get("exit_line") or "")
+            self.health.ok(h["node"])
             if check is None:
                 patch = prov.fetch_patch(h)
-                digest = hashlib.sha256(patch).hexdigest()
+                digest = digest or hashlib.sha256(patch).hexdigest()
                 check = check_patch(patch.decode("utf-8", "replace"), spec["allowed_write_paths"], spec["max_diff_lines"])
             res["check"] = {k: check[k] for k in ("files", "outside", "size", "add", "del")}
             if not check["ok"]:
@@ -1123,7 +1149,9 @@ class Dispatcher:
                 res.update(outcome="fail", reason="tree_changed", detail="the checkout changed while verify ran")
                 return self.close_fail(prov, h, res, patch, logdir, t0)
             if rc is None:
-                raise InfraError("gate", node, "verify did not run (gate missed or verify-rc unreadable)")
+                with open(os.path.join(logdir, "unverified.patch"), "wb") as f:
+                    f.write(patch)
+                raise InfraError("gate", h["node"], "verify did not run (gate missed or verify-rc unreadable); patch kept in unverified.patch")
             if rc != 0:
                 err = compress_error(vlog, self.lim["error_chars"])
                 if rc == 124:
@@ -1139,20 +1167,23 @@ class Dispatcher:
             res["wall"] = int(self.clock() - t0)
             return res
         except InfraError as e:
-            if e.kind == "endpoint":  # the model's server failed, not the node: no cooldown, no retry on another node
-                res["retry_node"] = False
-            else:
-                self.health.fail(e.node, e.kind, e.detail)
-            if not h and e.reusable:
-                res["reuse_task"] = att["task"]
-            if h:
-                with contextlib.suppress(Exception):
-                    if e.kind in ("lost",):
-                        prov.abort(h, "lost")
-                    res["usage"] = res.get("usage") or prov.usage(h)
-                    prov.finish(h, False, False, "infra %s" % e.kind)
-            res.update(outcome="infra", reason=e.kind, detail=e.detail[:300], wall=int(self.clock() - t0))
-            return res
+            return self.infra(prov, h, res, e, t0)
+
+    def infra(self, prov: Provider, h: Dict[str, Any], res: Dict[str, Any], e: InfraError, t0: float) -> Dict[str, Any]:
+        if e.kind == "endpoint" or res.get("collected"):  # the model's server failed, or the dispatcher did: no cooldown, no other node
+            res["retry_node"] = False
+        else:
+            self.health.fail(e.node, e.kind, e.detail)
+        if not h and e.reusable:
+            res["reuse_task"] = res["task"]
+        if h:
+            with contextlib.suppress(Exception):
+                if e.kind in ("lost",):
+                    prov.abort(h, "lost")
+                res["usage"] = res.get("usage") or prov.usage(h)
+                prov.finish(h, False, False, "infra %s" % e.kind)
+        res.update(outcome="infra", reason=e.kind, detail=e.detail[:300], wall=int(self.clock() - t0))
+        return res
 
     def close_fail(self, prov: Provider, h: Dict[str, Any], res: Dict[str, Any], patch: bytes, logdir: str, t0: float) -> Dict[str, Any]:
         pfile = os.path.join(logdir, "failed.patch")
@@ -1359,8 +1390,8 @@ class PiProvider(CodexProvider):
         t = self.pcfg.get("tunnel")
         if not t:
             return super().launch(att, node, body, verify_cmd, seed)
+        host = self.fresh("host_cfg", node)
         cl, task, port = self.cl, att["task"], int(t["port"])
-        host = cl.host_cfg(node)
         life = self.lim["launch_timeout_sec"] + int(att.get("timeout_sec") or self.lim["timeout_sec"]) + self.lim["tunnel_margin_sec"]
         log = open(os.path.join(self.logdir_of(att), "tunnel.log"), "wb")
         self.tunnels[task] = subprocess.Popen(
@@ -1453,9 +1484,9 @@ def cmd_status(a: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         live = pid_alive(st.get("pid"))
         status = st.get("status")
         if status not in FINAL and not live:
-            status += " (dispatcher gone: rdispatch.py reap %s)" % st["id"]
-        recent = datetime.datetime.strptime(st.get("updated", st["started"]), "%Y-%m-%dT%H:%M:%SZ").replace(
-            tzinfo=datetime.timezone.utc).timestamp() > cutoff
+            status += " (dispatcher gone: %s)" % ("rdispatch.py collect %s finishes its live run, reap stops it" % st["id"]
+                                                  if (st.get("current") or {}).get("remote") else "rdispatch.py reap %s" % st["id"])
+        recent = iso_ts(st.get("updated", st["started"])) > cutoff
         if a.all or st.get("status") not in FINAL or (recent and not st.get("acked")):
             last = st.get("current") or (st.get("attempts") or [{}])[-1]
             print("%s %s task=%s pool=%s attempts=%d last=%s/%s on %s%s" % (st["id"], status, st["task"], st["spec"]["pool"],
@@ -1557,6 +1588,64 @@ def cmd_reap(a: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     return 0
 
 
+def cmd_collect(a: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    """Finish the live attempt of a dispatch whose dispatcher process is gone: gate, verify, integrity and receipt; no repair, no next rung."""
+    d = make_dispatcher(cfg)
+    path, st = find_state(cfg, a.id)
+    with locked(path):
+        st = read_json(path, {})
+        cur = st.get("current") or {}
+        if st.get("status") in FINAL:
+            raise Refuse("%s is already %s" % (a.id, st["status"]))
+        if pid_alive(st.get("pid")):
+            raise Refuse("the dispatcher of %s (pid %s) is still running" % (a.id, st.get("pid")))
+        if not cur.get("remote"):
+            raise Refuse("%s has no launched attempt on record; close it with `rdispatch.py reap %s`" % (a.id, a.id))
+        st["pid"], st["owner"] = os.getpid(), os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+        d.save(st)
+    codex = d.providers["codex"]
+    spec, task = st["spec"], cur["task"]
+    _c, tdir, _ = codex.fresh("task_paths", spec["repo"], task)  # type: ignore[attr-defined]
+    meta = codex.cl.load_meta(tdir)  # type: ignore[attr-defined]
+    if (meta.get("remote_dir"), str(meta.get("pid"))) != (cur["remote"]["rdir"], str(cur["remote"]["pid"])):
+        raise Refuse("run %s is not the one %s launched; close it with `rdispatch.py reap %s`" % (task, a.id, a.id))
+    if os.path.exists(os.path.join(tdir, "RETIRED")) or meta.get("patch_applied"):
+        raise Refuse("run %s is already retired or applied; close the dispatch with `rdispatch.py reap %s`" % (task, a.id))
+    model = str(meta.get("model") or cur["model"])
+    name = cur.get("provider") or (model.split("/", 1)[0] if "/" in model else "codex")
+    prov = d.providers.get(name)
+    if prov is None:
+        raise Refuse("provider %s of run %s is not in rdispatch.json" % (name, task))
+    caps = (cfg["providers"].get(name) or {}).get("limits") or {}
+    rs = dict(spec, **{k: min(spec[k], int(caps[k])) for k in RUNG_CAPS if k in caps})
+    logdir = os.path.join(d.run_dir(a.id), "a%d" % cur["n"])
+    with open(os.path.join(logdir, "verify.sh"), "rb") as f:
+        vsha = hashlib.sha256(f.read()).hexdigest()
+    h = {"node": meta["host"], "host": prov.fresh("host_cfg", meta["host"]), "task": task, "repo": spec["repo"], "tdir": tdir,  # type: ignore[attr-defined]
+         "rdir": meta["remote_dir"], "pid": meta["pid"], "base_sha": meta.get("base_sha") or st["base_sha"], "gate": meta["gate_dir"] + "/" + task,
+         "repo_dir": meta.get("repo_dir"), "run_sh_sha256": meta.get("run_sh_sha256"), "verify_sha256": vsha, "logdir": logdir,
+         "lost": 0, "dead": 0, "dispatch": a.id}
+    res = {"n": cur["n"], "task": task, "provider": name, "model": cur["model"], "effort": cur.get("effort") or meta.get("effort") or "-",
+           "tier": cur.get("tier") or "-", "repair": cur.get("repair") or 0, "node": meta["host"], "outcome": "", "reason": "", "detail": "",
+           "logdir": logdir, "remote": cur["remote"], "collected": True}
+    if not cur.get("digest"):
+        res["note"] = "collected; no pre-verify digest on record, so tree_changed covers only the time after collect"
+    since = iso_ts(cur["since"])
+    res = d.follow(prov, rs, h, res, since, since + rs["timeout_sec"], st, cur.get("digest") or "")
+    st.pop("current", None)
+    st["attempts"].append({k: v for k, v in res.items() if k not in ("patch_bytes", "patch_text")})
+    d.save(st)
+    start, applied = iso_ts(st["started"]), str(res.get("applied", ""))
+    if res["outcome"] == "accepted" and not applied.startswith("apply failed"):
+        st = d.final(st, "accepted", res.get("note", ""), start, res)
+    elif res["outcome"] == "accepted":
+        st = d.final(st, "handback", "%s; verified patch kept at %s" % (applied, res["patch"]), start, res)
+    else:
+        st = d.final(st, "handback", "collected after the dispatcher exited: %s %s" % (res["reason"], res.get("detail", "")), start, res)
+    print(st["receipt"])
+    return 0 if st["status"] == "accepted" else 3
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="rdispatch.py", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1571,7 +1660,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         p = sub.add_parser(name, help=hlp)
         p.add_argument("id")
         p.set_defaults(fn=fn)
-    p = sub.add_parser("reap", help="close dispatches whose dispatcher process is gone")
+    p = sub.add_parser("collect", help="finish the live run of a dispatch whose dispatcher process is gone, through verify to its receipt")
+    p.add_argument("id")
+    p.set_defaults(fn=cmd_collect)
+    p = sub.add_parser("reap", help="close dispatches whose dispatcher process is gone (aborts their live run)")
     p.add_argument("id", nargs="?")
     p.set_defaults(fn=cmd_reap)
     a = ap.parse_args(argv)
