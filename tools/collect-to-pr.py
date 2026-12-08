@@ -63,7 +63,7 @@ def git(*args, check=True, net=False):
 def load_config(key):
     path = os.environ.get("COLLECT_CONFIG") or os.path.join(TOOLS, "collect-to-pr.json")
     cfg = {"pr_text_chinese": False, "tests_dir": "tests", "default_base": "main",
-           "marker_dirs": ["targeted-ok", "preflight-ok"], "queue_record": None, "followup_mode": "single_stack"}
+           "marker_dirs": ["targeted-ok", "preflight-ok"], "queue_record": None, "followup_mode": "single_stack", "test_cmd": None}
     if os.path.exists(path):
         data = json.load(open(path, encoding="utf-8"))
         cfg.update(data.get("*", {}))
@@ -190,7 +190,9 @@ def ensure_tests(args, cfg, base, head):
             raise Stop("no test file maps to the changed files; pass --tests <files...> explicitly")
     else:
         files = args.tests
-    cmd = tool("COLLECT_NODE_CHECK") + ["test", "--clean", "pytest"] + files
+    # test_cmd: a repository whose tests run here with its own command instead of on a build node through node-check
+    local = cfg.get("test_cmd")
+    cmd = (shlex.split(local) if isinstance(local, str) else list(local)) + files if local else tool("COLLECT_NODE_CHECK") + ["test", "--clean", "pytest"] + files
     if DRY:
         print("[dry-run] " + " ".join(shlex.quote(c) for c in cmd))
         return "dry run, %d file(s)" % len(files)

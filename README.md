@@ -48,6 +48,8 @@
 - `node-check.py`：在空闲的构建节点上跑定向测试、预检和前端检查。节点名用 `NODE_CHECK_NODES`（逗号分隔）、本机名用 `NODE_CHECK_LOCAL` 设定。
   - 每次运行在同步前清理该节点的工作目录：删除闲置超过 `NODE_CHECK_WT_IDLE_HOURS`（默认 12）小时的目录；剩余空间低于 `NODE_CHECK_WT_MIN_FREE_GB`（默认 100）GB 时，从最久未用的开始删。当前运行和其他运行正在用的目录不删。
 - `codex-sandbox-deny.py`、`codex-sandbox-deny.txt`：Codex 沙箱不许读的路径清单。
+- `collect-to-pr.py`：把收取好的分支推进 PR。发布前的定向测试默认经 `node-check.py` 在构建节点上跑；`collect-to-pr.json` 里某个仓库键设了 `test_cmd`（字符串或参数列表）时，改为在当前 worktree 里用这条命令跑，测试文件附在命令末尾。
+- `codex-local.py` 节点运行的 `--wt`：新 worktree 的父目录必须已存在（配置的 `wt_parent` 本身除外），否则拒绝，避免把重复了根目录的路径建成一串空目录。
 - `worktree-reaper.py`：清理已经完成的 worktree 及其本地分支。按 `codex-local.repos.json` 里的 `repo`、`wt_parent`、`gh`、`home` 判断，`--repo <键>` 可重复；不加 `--apply` 时只列出结果，不改任何东西。
   - 同时满足以下条件才删除：分支不是未关闭 PR 的头；没有未收尾的 codex-local 运行或 rdispatch 派工在用它；没有未推送也不在任何 PR 里的提交；除注册表 `artifacts` 外没有未提交的改动；`lsof +D` 显示没有进程打开其中的文件；工作已完成（头在默认分支上、等于已合并或已关闭 PR 的头、属于已 retire 的运行、或分支的 PR 已合并或关闭）。
   - 除「属于已 retire 的运行」外，其余几种完成依据都要求 worktree 创建已满 `REAPER_MIN_AGE_H`（默认 24）小时，免得删掉刚从默认分支或某个 PR 头建好的 worktree。

@@ -381,6 +381,16 @@ class CollectTests(Env):
         self.assertNotIn("node ", self.calls())
         self.assertIn("skipped", r.stdout)
 
+    def test_repo_test_cmd_runs_here_instead_of_node_check(self):
+        self.stub("local-test", 'echo "local $*" >> "$LOG"')
+        open(self.cfg, "w").write(json.dumps({"*": {"pr_text_chinese": True}, "plain": {"test_cmd": self.bin + "/local-test -q"}}))
+        self.open_pr()
+        self.feature()
+        r = self.run_tool("--branch", "feat", "--into-pr", "9", "--tests", "tests/test_a.py", repo="plain")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("local -q tests/test_a.py\n", self.calls())
+        self.assertNotIn("node ", self.calls())
+
     def test_auto_maps_importing_test(self):
         self.open_pr()
         self.feature()
