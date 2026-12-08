@@ -593,6 +593,19 @@ def resolve_run_base(repo: str, base: str) -> str:
     return result.stdout.strip()
 
 
+def resolve_start_sha(repo: str, base: str, branch: str) -> Tuple[str, str]:
+    """The commit a run starts from and the requested base: an existing local branch starts at its head, which must descend from the base."""
+    requested = resolve_run_base(repo, base)
+    head = git(repo, "rev-parse", "--verify", "--quiet", "refs/heads/" + branch + "^{commit}")
+    if head.returncode:
+        return requested, requested
+    tip = head.stdout.strip()
+    if git(repo, "merge-base", "--is-ancestor", requested, tip).returncode:
+        die("--base %s is not an ancestor of branch %s (%s); next: pass a base the branch contains, or a new --branch"
+            % (base, branch, tip[:10]))
+    return tip, requested
+
+
 WAVE_TOOL = os.environ.get("WAVE_TOOL") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "wave.py")
 
 
@@ -603,9 +616,24 @@ def wave_module() -> Any:
     return mod
 
 
+def open_wave_of(mod: Any, repo_key: str, branch: str) -> str:
+    """The id of an open wave of this repo that already lists the branch, else an empty string; unreadable wave state counts as none."""
+    try:
+        return next((w["id"] for w in mod.all_waves() if w.get("state") == "open" and w.get("repo") == repo_key
+                     and any(m.get("branch") == branch for m in w["members"])), "")
+    except (OSError, ValueError):
+        return ""
+
+
 def wave_check(a: argparse.Namespace, cfg: Cfg) -> None:
-    """--wave: the wave is open and belongs to this repo key, the branch is new to it, and the run starts from the wave's base."""
+    """--wave: the wave is open and belongs to this repo key; a new branch starts from its base, a member branch is a fix round."""
+    a.fix_round = ""
     if not getattr(a, "wave", None):
+        if a.base and a.branch:
+            try:
+                a.fix_round = open_wave_of(wave_module(), a.repo, a.branch)
+            except Exception:  # noqa: BLE001 - no readable wave state: the run is not a fix round
+                pass
         return
     if not a.base or not a.branch:
         die("--wave needs --base and --branch; next: add them, or drop --wave")
@@ -619,7 +647,8 @@ def wave_check(a: argparse.Namespace, cfg: Cfg) -> None:
     if w.get("state") != "open":
         die("wave %s is %s; next: run without --wave, or open a new wave" % (a.wave, w.get("state")))
     if any(m.get("branch") == a.branch for m in w["members"]):
-        die("branch %s is already a member of wave %s; next: run without --wave for a fix round" % (a.branch, a.wave))
+        a.fix_round = a.wave
+        return
     sha = resolve_run_base(cfg["repo"], a.base)
     if sha != w["base"]:
         die("--base %s is %s, not the base %s of wave %s; next: --base %s" % (a.base, sha[:10], w["base"][:10], a.wave, w["base"]))
@@ -627,7 +656,11 @@ def wave_check(a: argparse.Namespace, cfg: Cfg) -> None:
 
 
 def wave_join(a: argparse.Namespace, tdir: str, meta: Dict[str, Any]) -> None:
-    """Record the started run as a wave member; a failure leaves the run going and names the manual step."""
+    """Record the started run as a wave member, or as a fix round of its wave; a failure leaves the run going and names the manual step."""
+    if getattr(a, "fix_round", ""):
+        meta["fix_round_of"] = a.fix_round
+        save_meta(tdir, meta)
+        return
     if not getattr(a, "wave", None):
         return
     try:
@@ -1901,6 +1934,7 @@ def status_runs(now: float, running: List[Dict[str, str]], active_only: bool,
             if session is not None and meta.get("claude_session") != session:
                 continue
             state, code = run_state(cfg, task, tdir, act, memo)
+            state = run_status_state(state, meta)
             sc = scan_events(ev) if mt is not None else _blank_scan()
             started = meta.get("started") or ""
             try:
@@ -2608,7 +2642,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
     repo_dir = os.path.basename(cfg["repo"])
     if os.path.exists(os.path.join(tdir, "events.jsonl")) or load_meta(tdir).get("host"):
         die("%s already holds a run; next: use a new task name such as %s-fix1" % (tdir, a.task))
-    base_sha = resolve_run_base(cfg["repo"], a.base)
+    base_sha, requested_sha = resolve_start_sha(cfg["repo"], a.base, a.branch)
     sibs = [parse_sibling(s, repo_dir) for s in getattr(a, "sibling", None) or []]
     wt = os.path.abspath(a.wt) if a.wt else wt_for(cfg, a.branch)
     wait = True if getattr(a, "wait", None) is None else a.wait
@@ -2702,6 +2736,8 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
                 "effort": a.effort, "mode": "web" if getattr(a, "web", False) else "", "stall_sec": a.stall_sec or 1800, "host": a.host, "remote_dir": rdir,
                 "repo_dir": repo_dir, "pid": None, "siblings": ["%s@%s" % (n, s) for n, _, s in sibs],
                 "cmd": "run --host %s" % a.host, "claude_session": os.environ.get("CLAUDE_CODE_SESSION_ID", ""), "started": started}
+        if requested_sha != base_sha:
+            meta["requested_base_sha"] = requested_sha
         if gated:
             meta.update(gate_dir=gate_dir(h, home), run_sh_sha256=hashlib.sha256(script.encode("utf-8")).hexdigest(),
                         verify=bool(gated.get("verify.sh")), seeded=bool(gated.get("seed.patch")))
@@ -2869,20 +2905,25 @@ def apply_node_patch(h: Cfg, a: argparse.Namespace, cfg: Cfg, tdir: str, meta: D
         if r2.returncode:
             die("cannot create worktree %s: %s; next: create it at %s and rerun report --wt" % (wt, trunc(r2.stderr), base))
     head = git(wt, "rev-parse", "HEAD").stdout.strip()
-    if head != base:
-        die("worktree %s is at %s, not the run's base %s; the node patch was saved to %s; next: check out the base there "
-            "(or use a new worktree with --wt), then rerun report" % (wt, head[:12], base[:12], pfile))
+    if head != base and git(wt, "merge-base", "--is-ancestor", base, head).returncode:
+        die("worktree %s is at %s, which does not descend from the run's base %s; the node patch was saved to %s; next: check out "
+            "the base or a descendant there (or use a new worktree with --wt), then rerun report" % (wt, head[:12], base[:12], pfile))
     ents = status_entries(wt)
     dirty = split_artifacts(cfg, ents)[0] if ents else []
     if ents is None or dirty:
         die("worktree %s is not clean (%d changed paths, e.g. %s); the node patch was saved to %s and is not applied; next: "
             "commit or discard those changes, then rerun report" % (wt, len(dirty), trunc(", ".join(p for _, p, _ in dirty[:3]), 80), pfile))
-    chk = git(wt, "apply", "--check", "--binary", pfile)
+    way = ["--binary"] if head == base else ["--binary", "--3way"]
+    chk = git(wt, "apply", "--check", *way, pfile)
     if chk.returncode:
-        die("the node patch does not apply to %s: %s; patch kept at %s" % (wt, trunc(chk.stderr), pfile))
-    ap = git(wt, "apply", "--binary", pfile)
+        die("the node patch does not apply to %s (HEAD %s): %s; the worktree is unchanged and the patch kept at %s"
+            % (wt, head[:12], trunc(chk.stderr), pfile))
+    ap = git(wt, "apply", *way, pfile)
     if ap.returncode:
-        die("git apply failed in %s: %s; patch kept at %s" % (wt, trunc(ap.stderr), pfile))
+        git(wt, "reset", "-q", "--hard", head)
+        die("git apply failed in %s: %s; the worktree was reset and the patch kept at %s" % (wt, trunc(ap.stderr), pfile))
+    if "--3way" in way:
+        git(wt, "reset", "-q")
     meta["patch_applied"] = digest
     save_meta(tdir, meta)
     print("applied node patch %s to %s" % (pfile, wt))
@@ -3082,6 +3123,17 @@ def host_summaries(now: float) -> List[Dict[str, Any]]:
     return out
 
 
+def run_status_state(state: str, meta: Cfg) -> str:
+    """Status word of a run: cancelled wins, and a done run whose result was taken reads collected."""
+    if meta.get("cancelled"):
+        return "cancelled"
+    if state == "done":
+        digest = meta.get("patch_applied")
+        taken = bool(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)) if meta.get("host") else meta.get("reported") is True
+        return "collected" if taken else state
+    return state
+
+
 def host_status_entry(repo: str, task: str, cfg: Cfg, tdir: str, meta: Dict[str, Any], now: float, active_only: bool,
                       session: Optional[str], summaries: Dict[str, Dict[str, Any]], cache: Dict[str, Any],
                       memo: Dict[str, Tuple[float, str]]) -> Optional[Dict[str, Any]]:
@@ -3121,6 +3173,7 @@ def host_status_entry(repo: str, task: str, cfg: Cfg, tdir: str, meta: Dict[str,
         state, code = "failed", 1
     else:
         state = "running"
+    state = run_status_state(state, meta)
     active = state == "running"
     if active_only and not active:
         return None
@@ -3159,6 +3212,33 @@ def cmd_retire(a: argparse.Namespace) -> None:
         die("task %s is still running; next: stop it first, then retire it" % a.task)
     write_retired(tdir, a.reason)
     print("retired %s: %s" % (a.task, a.reason))
+
+
+def cmd_cancel(a: argparse.Namespace) -> None:
+    cfg, tdir, _ = task_paths(a.repo, a.task)
+    meta = load_meta(tdir)
+    pid, host = meta.get("pid"), meta.get("host")
+    if not (type(pid) is int and pid > 0):
+        die("task %s has no started run to cancel; next: check the task name" % a.task)
+    if host:
+        h = host_cfg(host)
+        script = "\n".join(["set -u", "d=%s" % shlex.quote(meta.get("remote_dir") or ""),
+                            '[ "$(cat "$d/pid" 2>/dev/null)" = %d ] && ps -p %d -o command= 2>/dev/null | grep -qF "$d/run.sh" || { echo NOT_RUNNING; exit 0; }' % (pid, pid),
+                            "kill -TERM -- -%d" % pid,
+                            "for i in 1 2 3 4 5 6 7 8 9 10; do ps -p %d >/dev/null 2>&1 || break; sleep 0.5; done" % pid,
+                            "ps -p %d >/dev/null 2>&1 && kill -KILL -- -%d" % (pid, pid), "echo STOPPED", ""])
+        r = ssh_run(h, "bash -s", script.encode(), timeout=60)
+        if r.returncode:
+            die("cannot stop %s on %s: %s; next: check the host with ssh %s true" % (a.task, host, ssh_err(r), h["ssh"]))
+        if "STOPPED" not in ssh_text(r):
+            die("task %s is not running on %s; next: report it" % (a.task, host))
+    else:
+        if not runs_for(a.repo, a.task):
+            die("task %s is not running; next: report it" % a.task)
+        os.kill(pid, signal.SIGTERM)
+    meta["cancelled"] = True
+    save_meta(tdir, meta)
+    print("cancelled %s" % a.task)
 
 
 def write_retired(tdir: str, reason: str) -> None:
@@ -3387,6 +3467,9 @@ def main() -> None:
     p.add_argument("--seed-patch", help="with --host: patch applied to the checkout before Codex starts (repair rounds)")
     p.add_argument("--item", help="queue item id the run carries; recorded with --wave")
     p.set_defaults(fn=cmd_run)
+
+    p = add("cancel", "Stop a running run and mark it cancelled in run-meta.")
+    p.set_defaults(fn=cmd_cancel)
 
     p = add("report", "Print a compact (about 40 lines) summary of a run; reads only.")
     p.add_argument("--wt", help="worktree path when the run predates run-meta.json")
