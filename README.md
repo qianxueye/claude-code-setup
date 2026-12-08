@@ -228,8 +228,8 @@ ssh <节点> 'mkdir -p ~/.codex && test ! -e ~/.codex/AGENTS.md' && scp config/c
 3. 收尾 `wave.py close <id>`：所有成员运行都已结束，或开启后已满 `close_after_h` 小时，才能收尾。到期仍在运行的成员移出 wave，按普通规则处理。`--dry-run` 用 `git merge-tree` 预演合并顺序和冲突，不写任何引用或工作树。
    - 带迁移的成员先合，按迁移链排序：先把链上前一个成员合进来，再运行 `migrations.rechain` 重新编号。
    - 所有成员按顺序合进基础提交上的集成引用 `refs/waves/<id>/integration`。只在 `generated_files` 上冲突时取本方并运行 `regenerate`；其他冲突的成员不进集成。全部合完后再运行一次 `regenerate`。
-4. 验证 `wave.py verify <id>`（`close` 不带 `--no-verify` 时接着运行）：在集成提交的临时工作树里运行 `verify.command`。失败按成员归因；修好成员分支后重新 `close`，再用 `verify --delta` 只重跑上次失败的部分。通过时记录各成员的 head 和集成 head，并在 git 公共目录的 `pass_marker_dir` 下为每个 head 写一个标记。
-5. 发布 `collect-to-pr.py --repo <repo_key> --wave <id> [--spec <json>]`：整个 wave 只发布一个 PR。从验证通过的集成提交建分支 `wave/<id>` 并推送；wave 没有验证通过，或集成引用已不是验证过的提交时，拒绝发布。首次发布用 `--spec`（`{title, body, draft}`，`-` 表示从标准输入读）里的标题和正文开 PR，PR 号写回 wave 文件；之后重跑会推到同一个 PR。成员分支不各自开 PR。`wave.py passed-heads` 列出这个 PR 和它的集成 head，供合并队列整批合并。
+4. 验证（可选）`wave.py verify <id>`（`close --verify` 时接着运行；`close` 默认不运行）：在集成提交的临时工作树里运行 `verify.command`。失败按成员归因；修好成员分支后重新 `close`，再用 `verify --delta` 只重跑上次失败的部分。通过时记录各成员的 head 和集成 head，并在 git 公共目录的 `pass_marker_dir` 下为每个 head 写一个标记。
+5. 发布 `collect-to-pr.py --repo <repo_key> --wave <id> [--spec <json>]`：整个 wave 只发布一个 PR，全量测试由 CI 在这个 PR 上运行。从收尾时建好的集成提交建分支 `wave/<id>` 并推送；有验证通过记录时以通过的集成提交为准。wave 尚未收尾、集成引用缺失，或集成引用已不是记录的提交时，拒绝发布。首次发布用 `--spec`（`{title, body, draft}`，`-` 表示从标准输入读）里的标题和正文开 PR，PR 号写回 wave 文件；之后重跑会推到同一个 PR。成员分支不各自开 PR。有验证通过记录时，`wave.py passed-heads` 列出这个 PR 和它的集成 head，供合并队列整批合并；没有时，这个 PR 按普通 PR 进入合并队列。
 
 ### 欠账规则
 

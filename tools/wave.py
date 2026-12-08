@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Waves: every ready queue item in one parallel round from one base commit; one integration and one verify run at close; then publish together.
+"""Waves: every ready queue item in one parallel round from one base commit; one integration at close; then one PR, whose full suite runs in CI.
 
 Commands: open, add, remove, mark, status, close, verify, passed-heads. State: one JSON file per wave in the wave directory (no report files).
 Config: WAVE_CONFIG (default ~/.claude/tools/wave.json); keys in config/wave.example.json, design in the README section "Wave".
@@ -813,8 +813,8 @@ def cmd_close(a):
         if m.get("reason", "").startswith("left out at close"):
             print("  %-40s %s; owed under the normal rule from now" % (m["branch"], m["reason"]))
     print("integration %s at %s; heads check: %s" % (w["integration"]["ref"], head[:10], heads_note or "one head"))
-    if a.no_verify:
-        print("next: wave.py verify %s (long; run it in a background shell)" % w["id"])
+    if not getattr(a, "verify", False):
+        print("next: collect-to-pr.py --wave %s (the full suite runs in CI on its PR); wave.py verify %s is optional" % (w["id"], w["id"]))
         return 0
     return verify(w["id"], delta=False)
 
@@ -928,21 +928,27 @@ def last_pass(w):
     return v if v and v["status"] == "pass" else None
 
 
+def current_pass(w):
+    """The last pass while it still covers the integration (state verified or published), else None; a rebuild resets the state to closed."""
+    return last_pass(w) if w.get("state") in ("verified", "published") else None
+
+
 def publish_plan(wid):
-    """Members in integration order with their verified heads and PR bases; refuses unless the last decided verify passed on today's heads."""
+    """Members in integration order with their heads and PR bases: the heads of a current pass, else the heads recorded at close."""
     w = load(wid)
-    v = last_pass(w)
-    if w.get("state") not in ("verified", "published") or not v:
-        raise Refuse("wave %s has no recorded pass (state %s); verify it first" % (wid, w.get("state")))
+    if w.get("state") not in ("closed", "verified", "published") or not (w.get("integration") or {}).get("head"):
+        raise Refuse("wave %s is %s and has no integration head; close it first (wave.py close %s)" % (wid, w.get("state"), wid))
+    v = current_pass(w)
+    heads = v["heads"] if v else {m["branch"]: m["head"] for m in w["members"] if m.get("head")}
     order = w["integration"]["order"]
     plan = []
     for b in order:
         m = member(w, b)
-        if b not in v["heads"]:
+        if b not in heads:
             continue
         h = head_of(b)
-        if h != v["heads"][b]:
-            raise Refuse("%s moved to %s after the pass on %s; rebuild and verify again" % (b, h[:10], v["heads"][b][:10]))
+        if h != heads[b]:
+            raise Refuse("%s moved to %s after %s on %s; rebuild with wave.py close" % (b, h[:10], "the pass" if v else "close", heads[b][:10]))
         plan.append({"branch": b, "head": h, "pr": m.get("pr"), "task": m.get("task") or "", "items": m.get("items") or [],
                      "base": m.get("stacked_on") or MAIN, "worktree": worktree_of(b), "risk": m.get("risk") or ""})
     return w, plan
@@ -1016,11 +1022,12 @@ def main(argv=None):
     p.add_argument("--all", action="store_true")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_status)
-    p = sub.add_parser("close", help="Check the close rule, build the integration, then run the verify command on it.")
+    p = sub.add_parser("close", help="Check the close rule and build the integration; --verify also runs verify on it.")
     p.add_argument("wave")
     p.add_argument("--dry-run", action="store_true", help="simulate merges with merge-tree; no worktree, branch or ref changes")
     p.add_argument("--force", action="store_true", help="close before the deadline with runs still going (they are left out)")
-    p.add_argument("--no-verify", action="store_true")
+    p.add_argument("--verify", action="store_true", help="also run wave.py verify on the integration (optional; CI runs the full suite)")
+    p.add_argument("--no-verify", action="store_true", help="the default; kept for existing callers")
     p.set_defaults(fn=cmd_close)
     p = sub.add_parser("verify", help="Run the verify command (or --delta: only the last failures) on the integration head.")
     p.add_argument("wave")

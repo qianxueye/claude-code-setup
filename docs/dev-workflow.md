@@ -71,7 +71,7 @@ Every brief states:
 
 - Outside a wave, a local commit goes into a PR in the same turn: folded into its open PR or the area's bundle PR, or opened as a new PR (a draft when unfinished). [collect-to-pr.py]
 - An unpushed committed branch is owed by its owner after 15 min (default, plain configuration) and refuses that session's stop. A wave member is owed only from its wave's close (or close deadline) plus a grace period (default 4 h, plain configuration); unreadable wave state falls back to the 15-minute rule. [dispatch-stop-guard, stale-work-watch.py: report]
-- A wave publishes only after its integration pass, as one PR built from the verified integration branch; member branches are never pushed as PRs of their own (rul-directive-2026-12-08-wave-no-pr-per-member). `collect-to-pr.py --wave <id> [--spec <json>]` pushes that one PR and refuses an unverified wave or an integration head that differs from the verified one. The PR gets one review and one fix round. [collect-to-pr.py, wave.py]
+- A wave publishes its integration head as one PR; the full suite runs in CI (rul-directive-2026-12-08-all-work-to-pr-ci-full-suite). Member branches are never pushed as PRs of their own (rul-directive-2026-12-08-wave-no-pr-per-member). `collect-to-pr.py --wave <id> [--spec <json>]` pushes that one PR from a closed wave and refuses a wave that is not closed, a missing integration ref, or an integration head that differs from the recorded one. The PR gets one review and one fix round. [collect-to-pr.py, wave.py]
 - Nothing waits locally for a bundle to fill or for a full preflight; a targeted-test pass on the exact commit is enough to push. [pre-push hook]
 - A new PR opens only through `collect-to-pr.py --new`, which decides from open PRs and git ancestry: a branch with no open PR under it opens against the default branch; a branch built on a root PR opens as that PR's single follow-up, or folds into the follow-up it already has; a branch built on a stacked PR folds into it. Any other stack needs an Owner ruling (`--owner-ruling`). [collect-to-pr.py, block-gh-body-path]
 - Publish with `collect-to-pr.py --repo <key> --branch <b> (--into-pr <n> | --new --title <t> --body-file <f|->) [--draft] [--retire <run>] [--queue <id>]`. [collect-to-pr.py]
@@ -108,13 +108,13 @@ Every brief states:
 - A migration number already used on the default branch refuses the push. [pre-push hook]
 - A wave lands its members together at close. The close rule: every member run has ended, or a fixed time after the wave opened (default 4 h, plain configuration); runs still going at the deadline are left out and continue under the normal rules. [wave.py]
 - `wave.py close` merges the base into each migration member and renumbers its migrations onto its chain parent, merges every member onto the base in one integration branch (migration members first, in chain order), regenerates generated files once and records the integration head; `--dry-run` shows the order, the renumbering plan and every conflict without writing anything. [wave.py]
-- The full suite runs once, on the integration head, on the build-node fleet. Failures are attributed to members and fixed in the member branch; `wave.py verify --delta` reruns only the failed tests. A hash pin that no generator covers shows up as an attributed failure and is re-recorded in its member branch. A pass is recorded for exactly the member heads it ran on. [wave.py]
+- `wave.py close` runs no tests; the wave's PR carries the full suite in CI. `wave.py verify` (full suite on the build-node fleet; `--delta` reruns only the failed tests) is optional, and a pass is recorded for exactly the member heads it ran on. [wave.py]
 
 ## 7. Merge queue
 
 - A ready PR without `hold`, with a usable review verdict on its head and no unresolved threads, enters the next batch by itself. [merge queue]
 - Batch size and the related-test selection cap are project settings; a member that would exceed the cap waits for the next batch. [merge queue]
-- A wave's PR with a recorded integration pass on its head batches alone; the related-test cap is waived only while the pass covers exactly that head. The batch gate still runs once. [merge queue, wave.py passed-heads]
+- A wave's PR with a recorded integration pass on its head (optional, `wave.py verify`) batches alone; the related-test cap is waived only while the pass covers exactly that head. Without a pass it batches like any other PR. The batch gate still runs once. [merge queue, wave.py passed-heads]
 - The batch gate runs the full suite on the batch head; a job that failed on a timeout is an environment failure and is rerun once. [merge queue]
 - A merge happens only through the gate, with a review verdict on every member head. [require-remote-review, merge queue]
 - Watch the queue log for the first gate failure and dispatch the fix at once; the failure test list is complete only after every job ends. [manual]

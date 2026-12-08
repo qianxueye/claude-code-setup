@@ -214,7 +214,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--repo", required=True, help="codex-local repo key")
     ap.add_argument("--branch")
-    ap.add_argument("--wave", help="publish every member of this verified wave (wave.py) in integration order")
+    ap.add_argument("--wave", help="publish this closed wave (wave.py) as one PR from its integration branch")
     ap.add_argument("--spec", help="with --wave: JSON file or - with {branch: {title, body, draft}} for members without a PR")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--into-pr", type=int)
@@ -351,16 +351,20 @@ def wave_module():
 
 
 def publish_wave(args):
-    """A verified wave as one PR from its verified integration branch; member branches are never pushed (rul-directive-2026-12-08-wave-no-pr-per-member)."""
+    """A closed wave as one PR from its integration branch; member branches are never pushed (rul-directive-2026-12-08-wave-no-pr-per-member).
+    Without a recorded pass the PR carries the full suite in CI (rul-directive-2026-12-08-all-work-to-pr-ci-full-suite)."""
     wv = wave_module()
     try:
         w, plan = wv.publish_plan(args.wave)
     except wv.Refuse as e:
         raise Stop(str(e))
-    verified = wv.last_pass(w)["integration"]
+    v = wv.current_pass(w)
+    expect = v["integration"] if v else w["integration"]["head"]
     head = wv.git("rev-parse", "--verify", "-q", w["integration"]["ref"] + "^{commit}", check=False).stdout.strip()
-    if head != verified:
-        raise Stop("integration of wave %s is at %s, not the verified %s; rebuild and verify again" % (args.wave, head[:10], verified[:10]))
+    if not head:
+        raise Stop("integration ref %s of wave %s is missing; rebuild it with wave.py close %s" % (w["integration"]["ref"], args.wave, args.wave))
+    if head != expect:
+        raise Stop("integration of wave %s is at %s, not the recorded %s; rebuild it with wave.py close %s" % (args.wave, head[:10], expect[:10], args.wave))
     spec = {}
     if args.spec:
         spec = json.load(sys.stdin if args.spec == "-" else open(args.spec, encoding="utf-8"))
@@ -371,14 +375,16 @@ def publish_wave(args):
     branch = "wave/" + args.wave
     if wv.git("rev-parse", "-q", "--verify", "refs/heads/" + branch, check=False).returncode == 0:
         if wv.head_of(branch) != head:
-            raise Stop("branch %s exists at %s, not the verified integration %s" % (branch, wv.head_of(branch)[:10], head[:10]))
+            raise Stop("branch %s exists at %s, not the integration %s" % (branch, wv.head_of(branch)[:10], head[:10]))
     elif not DRY:
         wv.git("branch", branch, head)
     marker = os.path.join(wv.markers_dir(), head) if wv.CFG["pass_marker_dir"] else ""
     if not DRY and marker and not os.path.exists(marker):
         os.makedirs(os.path.dirname(marker), exist_ok=True)
         with open(marker, "w") as f:
-            f.write("wave %s pass on integration %s\n" % (args.wave, head))
+            f.write(("wave %s pass on integration %s\n" if v else
+                     "wave %s integration %s: no local pass; the full suite runs in CI (rul-directive-2026-12-08-all-work-to-pr-ci-full-suite)\n")
+                    % (args.wave, head))
     body = spec.get("body")
     if body and items and not re.search(r"^Queue:", body, re.M):
         body = body.rstrip("\n") + "\n\nQueue: %s\n" % ", ".join(items)
