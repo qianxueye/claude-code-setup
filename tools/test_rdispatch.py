@@ -306,6 +306,12 @@ def test_receipt_without_apply_points_at_the_patch(tmp_path):
     assert st["status"] == "accepted" and "git apply" in st["receipt"] and "codex-local.py commit" not in st["receipt"]
 
 
+def test_launch_timeout_without_ssh_errors_is_busy_not_down():
+    assert rd.launch_failure_kind(124, "item-gate: missing --item\nhost n1 has 2 of 2 Codex runs; waiting") == "busy"
+    assert rd.launch_failure_kind(124, "cannot reach host n1") == "down"
+    assert rd.launch_failure_kind(2, "unknown model x") is None
+
+
 def test_compressed_error_and_fingerprint():
     err = rd.compress_error(FAIL_LOG * 50, 600)
     assert len(err) <= 600 and "assert 41 == 42" in err

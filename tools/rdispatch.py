@@ -458,6 +458,15 @@ class Provider:
         return ""
 
 
+def launch_failure_kind(rc: int, text: str) -> Optional[str]:
+    """Infra kind of a failed codex-local launch, or None for a refusal; a timeout without ssh errors is local queueing, not a down node."""
+    if re.search(r"Codex runs active on|at or above its \d+ cores", text):
+        return "busy"
+    if re.search(r"cannot reach host|shipping to|starting the run on|returned no home|ssh timed out", text):
+        return "down"
+    return "busy" if rc == 124 else None
+
+
 def in_peak(now: float, peak: Dict[str, Any]) -> bool:
     t = datetime.datetime.fromtimestamp(now, datetime.timezone.utc)
     if t.weekday() not in (peak.get("weekdays") or []):
@@ -588,10 +597,9 @@ class CodexProvider(Provider):
         meta = cl.load_meta(tdir)
         if rc or not meta.get("remote_dir"):
             last = (text.strip().splitlines() or ["rc=%d" % rc])[-1]
-            if re.search(r"Codex runs active on|at or above its \d+ cores", text):
-                raise InfraError("busy", node, last)
-            if re.search(r"cannot reach host|shipping to|starting the run on|returned no home|ssh timed out", text) or rc == 124:
-                raise InfraError("down", node, last)
+            kind = launch_failure_kind(rc, text)
+            if kind:
+                raise InfraError(kind, node, last if rc != 124 else "launch timed out after %ds: %s" % (self.lim["launch_timeout_sec"], last))
             raise Refuse("codex-local refused the launch: %s" % last[:300])
         return {"node": node, "task": task, "repo": repo, "tdir": tdir, "rdir": meta["remote_dir"], "pid": meta["pid"],
                 "base_sha": meta.get("base_sha") or att["base_sha"], "gate": meta["gate_dir"] + "/" + task,
