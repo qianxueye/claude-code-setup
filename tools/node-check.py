@@ -437,6 +437,12 @@ def prelude(host, home, wdir):
         '  if [ -z "$p" ] || [ ! -e "$p" ]; then echo "== playwright install chromium"; npx playwright install chromium || exit 1; fi ) || exit 1; }',
         'free_port() { python3 -c \'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])\'; }',
         'tick() { date +%s; }',
+        # A killed postmaster leaves its 56-byte SysV interlock segment; enough of them exhaust kern.sysv.shmmni and initdb fails.
+        'shmclean() { [ "$(uname)" = Darwin ] || return 0; local n=0 x me; me=$(id -un)',
+        '  for x in $(ipcs -m -a 2>/dev/null | awk -v u="$me" \'$1=="m" && $5==u && $9==0 && $10==56 && $11+0>0 {print $2":"$11}\'); do',
+        '    ps -p "${x#*:}" >/dev/null 2>&1 || { ipcrm -m "${x%%:*}" 2>/dev/null && n=$((n+1)); }; done',
+        '  echo "node-check: removed $n orphaned PostgreSQL shared memory segments"; }',
+        'shmclean',
     ]) + "\n"
 
 
