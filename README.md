@@ -299,7 +299,7 @@ EOF
 
 ### 一次派工的过程
 
-1. 按 `pool` 排出模型梯级。不可用的 provider 跳过，并写进回执。`codex` 以外的 provider 都经 pi 运行（见「pi 节点」）；它在 `enabled` 为 false 或处于 `peak_utc` 时段时不可用，配了 `tunnel` 的 provider 在服务端没有空闲槽位或答 5xx 时也不可用。spec 用 `provider` 指定一个配了 `rungs` 的 provider 时，梯级先是它自己的 `rungs`，之后照常接 `pool` 的梯级（池里该 provider 的条目除外）；它的 `rungs` 都不可用时，派工直接交回。
+1. 按 `pool` 排出模型梯级。不可用的 provider 跳过，并写进回执。`codex` 以外的 provider 都经 pi 运行（见「pi 节点」）；它在 `enabled` 为 false 或处于 `peak_utc` 时段时不可用，配了 `tunnel` 的 provider 在服务端没有空闲槽位或答 5xx 时也不可用。spec 用 `provider` 指定一个配了 `rungs` 的 provider 时，梯级先是它自己的 `rungs`，之后照常接 `pool` 的梯级（池里该 provider 的条目除外）；它的 `rungs` 都不可用，或者在这一级运行时出现基础设施故障（服务端出错、没有可用节点）时，派工直接交回；只有模型做了但没通过验收，才接着走 `pool` 的下一级。
 2. 选有空位、未在冷却期的节点，按 `base` 建独立检出。任务正文只含目标、步骤、允许路径、验收命令、限额和指定的接口摘要与文件切片，不带主会话的历史。
 3. 模型退出后，派工器取回补丁，检查改动路径是否都在白名单内、改动行数是否超过上限。两项都通过后才写 go 文件，节点趁环境还在时运行 `verify_cmd`。验收脚本和 `run.sh` 用 sha256 校验，验收前后补丁摘要必须一致。
 4. 处理结果：

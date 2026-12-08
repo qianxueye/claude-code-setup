@@ -919,7 +919,8 @@ class Dispatcher:
         if spec["pool"] == esc:
             entries = [dict(e, tier="heavy") for e in entries]
         if spec.get("provider") and own:  # a trial provider sits in no pool: its own rungs, then spec.pool's ladder as usual
-            entries = [dict(e, provider=spec["provider"], tier="pool") for e in own] + [e for e in entries if e["provider"] != spec["provider"]]
+            # tier "trial": an infra failure there hands the work back instead of moving sideways into the pool
+            entries = [dict(e, provider=spec["provider"], tier="trial") for e in own] + [e for e in entries if e["provider"] != spec["provider"]]
         elif spec.get("provider"):
             entries = [e for e in entries if e["provider"] == spec["provider"]]
         out, skipped = [], []
@@ -1092,7 +1093,7 @@ class Dispatcher:
             while True:
                 p = prov.poll(h)
                 if p["phase"] == "lost":
-                    raise InfraError("lost", h["node"], "lost contact for %d polls" % self.lim["lost_polls"])
+                    raise InfraError("lost", res["node"], "lost contact for %d polls" % self.lim["lost_polls"])
                 if not aborted:
                     if p.get("steps", 0) > spec["max_turns"]:
                         aborted = "max_turns"
@@ -1125,10 +1126,12 @@ class Dispatcher:
                 return self.close_fail(prov, h, res, patch, logdir, t0)
             kind = prov.exit_class(h, p)
             if kind:
-                raise InfraError(kind, h["node"], p.get("exit_line") or "")
-            self.health.ok(h["node"])
+                raise InfraError(kind, res["node"], p.get("exit_line") or "")
+            self.health.ok(res["node"])
             if check is None:
                 patch = prov.fetch_patch(h)
+                if res.get("collected") and not digest:
+                    res["note"] = "collected after its gate; no pre-verify digest on record, so tree_changed covers only the time after collect"
                 digest = digest or hashlib.sha256(patch).hexdigest()
                 check = check_patch(patch.decode("utf-8", "replace"), spec["allowed_write_paths"], spec["max_diff_lines"])
             res["check"] = {k: check[k] for k in ("files", "outside", "size", "add", "del")}
@@ -1151,7 +1154,7 @@ class Dispatcher:
             if rc is None:
                 with open(os.path.join(logdir, "unverified.patch"), "wb") as f:
                     f.write(patch)
-                raise InfraError("gate", h["node"], "verify did not run (gate missed or verify-rc unreadable); patch kept in unverified.patch")
+                raise InfraError("gate", res["node"], "verify did not run (gate missed or verify-rc unreadable); patch kept in unverified.patch")
             if rc != 0:
                 err = compress_error(vlog, self.lim["error_chars"])
                 if rc == 124:
@@ -1628,8 +1631,6 @@ def cmd_collect(a: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     res = {"n": cur["n"], "task": task, "provider": name, "model": cur["model"], "effort": cur.get("effort") or meta.get("effort") or "-",
            "tier": cur.get("tier") or "-", "repair": cur.get("repair") or 0, "node": meta["host"], "outcome": "", "reason": "", "detail": "",
            "logdir": logdir, "remote": cur["remote"], "collected": True}
-    if not cur.get("digest"):
-        res["note"] = "collected; no pre-verify digest on record, so tree_changed covers only the time after collect"
     since = iso_ts(cur["since"])
     res = d.follow(prov, rs, h, res, since, since + rs["timeout_sec"], st, cur.get("digest") or "")
     st.pop("current", None)
