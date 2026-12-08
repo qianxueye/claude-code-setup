@@ -127,7 +127,29 @@ def _committed_since(branch, ended):
 
 
 def stop_reason(payload, now=None):
-    """Reason to refuse this stop, or None; refuses at most once per stop so a turn can always end."""
+    """Reason to refuse this stop, or None: the dispatch and collection checks, then the rdispatch gate."""
+    reasons = [_dispatch_reason(payload, now)]
+    try:
+        reasons.append(_remote_dispatch_reason(payload))
+    except Exception as e:  # noqa: BLE001 - the rdispatch gate fails open
+        _log("remote dispatch check error %s" % str(e)[:150])
+    return "\n\n".join(r for r in reasons if r) or None
+
+
+def _remote_dispatch_reason(payload):
+    """rdispatch end-of-turn gate (orphans, unacknowledged handbacks); an absent guard file means no refusal."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "remote-dispatch-guard.py")
+    if not os.path.exists(path) or "PYTEST_CURRENT_TEST" in os.environ and not os.environ.get("RDISPATCH_STATE"):
+        return None
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("remote_dispatch_guard", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.stop_reason(payload)
+
+
+def _dispatch_reason(payload, now=None):
+    """Dispatch and collection refusal; refuses at most once per stop so a turn can always end."""
     now = now or time.time()
     if payload.get("stop_hook_active"):
         return None

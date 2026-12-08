@@ -799,6 +799,8 @@ def cmd_run(a: argparse.Namespace) -> None:
         stamp = datetime.datetime.now().strftime("%H%M%S")
         die("%s already holds a run; next: mv %s %s, or use a new task name such as %s-fix1"
             % (tdir, shlex.quote(tdir), shlex.quote(tdir + ".prev-" + stamp), a.task))
+    if not getattr(a, "host", None) and (getattr(a, "verify_file", None) or getattr(a, "seed_patch", None)):
+        die("--verify-file and --seed-patch need --host; next: pick a build node")
     if getattr(a, "host", None):
         return cmd_run_host(a, cfg, tdir, rec_mod, rec, con, text, disk, tfile, rid, warns, kind, triage)
     lock = contextlib.nullcontext() if a.dry_run else slot_lock()
@@ -2461,6 +2463,33 @@ def web_browser_lines(src: str) -> List[str]:
     ]
 
 
+VERIFY_TIMEOUT_PY = ("import os,signal,subprocess,sys\n"
+                     "p=subprocess.Popen(sys.argv[2:],start_new_session=True)\n"
+                     "try:\n sys.exit(p.wait(timeout=int(sys.argv[1])))\n"
+                     "except subprocess.TimeoutExpired:\n os.killpg(p.pid,signal.SIGKILL); sys.exit(124)\n")
+
+
+def gate_dir(h: Cfg, home: str) -> str:
+    """Control files of a gated verify; under work_root, which is not a sandbox writable root (only the run dir is)."""
+    return remote_path(h["work_root"], home).rstrip("/") + "/.rdispatch"
+
+
+def verify_gate_lines(h: Cfg, a: argparse.Namespace, home: str, src: str) -> List[str]:
+    """run.sh lines: after a clean Codex exit, wait for the dispatcher's go file, then run the verify script with the environment still up."""
+    g = shlex.quote(gate_dir(h, home) + "/" + a.task)
+    return [
+        'if [ "$rc" = 0 ] && [ -f %s.verify.sh ] && [ ! -e %s.abort ]; then' % (g, g),
+        '  : > %s.wait; go=skip' % g,
+        '  for _ in $(seq %d); do if [ -s %s.go ]; then go=$(head -c 16 %s.go); break; fi; [ -e %s.abort ] && break; sleep 1; done'
+        % (a.verify_gate_sec, g, g, g),
+        '  if [ "$go" = verify ]; then',
+        '    (cd %s && python3 -c %s %d bash %s.verify.sh) > "$D/verify.log" 2>&1; echo $? > %s.verify-rc.tmp && mv %s.verify-rc.tmp %s.verify-rc'
+        % (shlex.quote(src), shlex.quote(VERIFY_TIMEOUT_PY), a.verify_timeout, g, g, g, g),
+        '  else echo skip > %s.verify-rc; fi' % g,
+        'fi',
+    ]
+
+
 def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: str) -> str:
     """The detached launcher: exports, stall watchdog around codex, then the exit-status file."""
     src = "%s/src/%s" % (rdir, repo_dir)
@@ -2490,6 +2519,8 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
              % (shlex.quote(watch), a.stall_sec or 1800, shlex.quote(codex), shlex.quote(src), shlex.quote(a.model),
                 shlex.quote("sandbox_workspace_write.writable_roots=" + json.dumps(roots)), shlex.quote(a.effort)))
     L.append("rc=$?")
+    if getattr(a, "verify_file", None):
+        L += verify_gate_lines(h, a, home, src)
     if web:
         L.append('kill -TERM "$pwpid" 2>/dev/null')
     if webapp:
@@ -2569,6 +2600,18 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
     wt = os.path.abspath(a.wt) if a.wt else wt_for(cfg, a.branch)
     wait = True if getattr(a, "wait", None) is None else a.wait
     poll = float(os.environ.get("CODEX_LOCAL_POLL_S") or 20)
+    gated: Dict[str, bytes] = {}
+    for flag, name in (("verify_file", "verify.sh"), ("seed_patch", "seed.patch")):
+        path = getattr(a, flag, None)
+        if not path:
+            continue
+        if h.get("cloud") or h.get("local_shell"):
+            die("--%s needs an ssh build node" % flag.replace("_", "-"))
+        try:
+            with open(path, "rb") as f:
+                gated[name] = f.read()
+        except OSError as e:
+            die("cannot read --%s %s: %s" % (flag.replace("_", "-"), path, e))
     lock_path = SLOT_LOCK + "." + a.host
     with (contextlib.nullcontext() if a.dry_run else slot_lock(path=lock_path)):
         runs = active_runs()
@@ -2631,7 +2674,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
                 with open(os.path.join(tdir, STRUCTURE_RULES_LOG), "rb") as f:
                     extra.append((STRUCTURE_RULES_LOG, f.read(), 0o644))
             files = [("task.md", shipped_text.encode("utf-8"), 0o644), ("prompt.txt", prompt.encode("utf-8"), 0o644),
-                     ("run.sh", script.encode("utf-8"), 0o755)] + extra
+                     ("run.sh", script.encode("utf-8"), 0o755)] + extra + [(n, b, 0o644) for n, b in sorted(gated.items())]
             for name, path, sha in [(repo_dir, cfg["repo"], base_sha)] + [(n, p, s) for n, p, s in sibs]:
                 out = os.path.join(tmp, name + ".bundle")
                 make_bundle(path, sha, out, "%s-%s-%d" % (a.task, name, os.getpid()))
@@ -2646,6 +2689,9 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
                 "effort": a.effort, "mode": "web" if getattr(a, "web", False) else "", "stall_sec": a.stall_sec or 1800, "host": a.host, "remote_dir": rdir,
                 "repo_dir": repo_dir, "pid": None, "siblings": ["%s@%s" % (n, s) for n, _, s in sibs],
                 "cmd": "run --host %s" % a.host, "claude_session": os.environ.get("CLAUDE_CODE_SESSION_ID", ""), "started": started}
+        if gated:
+            meta.update(gate_dir=gate_dir(h, home), run_sh_sha256=hashlib.sha256(script.encode("utf-8")).hexdigest(),
+                        verify=bool(gated.get("verify.sh")), seeded=bool(gated.get("seed.patch")))
         if cfg.get("_generic"):
             meta.update(repo_path=cfg["repo"], kind=kind)
         save_meta(tdir, meta)
@@ -2661,10 +2707,17 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
                       % (d, shlex.quote(name), tag)]
             if name == repo_dir:
                 setup.append("git -C %s checkout -q -b %s %s" % (d, shlex.quote(a.branch), sha))
+                if "seed.patch" in gated:
+                    setup.append("git -C %s apply --binary \"$PWD/seed.patch\"" % d)
                 if webapp:
                     setup.append("git -C %s update-ref refs/remotes/origin/main %s" % (d, sha))
             else:
                 setup.append("git -c advice.detachedHead=false -C %s checkout -q --detach %s" % (d, sha))
+        if "verify.sh" in gated:
+            g = shlex.quote(gate_dir(h, home))
+            t = shlex.quote(gate_dir(h, home) + "/" + a.task)
+            setup += ["mkdir -p %s" % g, "rm -f %s.go %s.wait %s.abort %s.verify-rc" % (t, t, t, t),
+                      "mv verify.sh %s.verify.sh" % t, "chmod 0444 %s.verify.sh" % t]
         setup += ["nohup python3 -c 'import os; os.setsid(); os.execvp(\"bash\", [\"bash\", \"%s/run.sh\"])' >/dev/null 2>&1 </dev/null &" % rdir,
                   "echo $! > pid", "echo PID $!"]
         r = ssh_run(h, "bash -s", ("\n".join(setup) + "\n").encode(), timeout=300)
@@ -3293,6 +3346,10 @@ def main() -> None:
     p.add_argument("--wait", action=argparse.BooleanOptionalAction, default=None,
                    help="with --host: block until the node run exits (default); --no-wait returns once it has started")
     p.add_argument("--wave", help="record the run as a member of this open wave (wave.py); --base must resolve to the wave's base")
+    p.add_argument("--verify-file", help="with --host: script run in the checkout after a clean Codex exit, once <work_root>/.rdispatch/<task>.go says verify (rdispatch.py)")
+    p.add_argument("--verify-timeout", type=int, default=1200, help="seconds the verify script may run (default 1200)")
+    p.add_argument("--verify-gate-sec", type=int, default=900, help="seconds run.sh waits for the go file before skipping verify (default 900)")
+    p.add_argument("--seed-patch", help="with --host: patch applied to the checkout before Codex starts (repair rounds)")
     p.add_argument("--item", help="queue item id the run carries; recorded with --wave")
     p.set_defaults(fn=cmd_run)
 

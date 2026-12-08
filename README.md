@@ -33,6 +33,7 @@
   - 本仓库的 `dispatch-stop-guard.py` 没有 `register_role`，需要你自己的守卫提供该函数，并用 `STOP_GUARD_PATH` 指向它；状态目录由该守卫自己的环境变量决定。
   - 测试：`python3 -m unittest discover -s hooks/tests -p 'test_role_autoregister.py'`。
 - `work-owed-guard.py`：欠账 Stop 守卫，见下文「欠账 Stop 守卫」。
+- `remote-dispatch-guard.py`：`rdispatch.py` 周边的 hook，见下文「远程派工 rdispatch」。
 - `tests/`：hook 的测试，单独能跑。
 
 ### 派工给 Codex `tools/` 和 `skills/`
@@ -45,6 +46,7 @@
 - `work-owed-watch.py`、`work_sources/gh_queue.py`：欠账守卫的报告生成器和一个示例工作来源（`gh` 加队列文件）。
 - `wave.py`：wave 的分拣、集成、验证和状态，见下文「Wave」。`codex-local.py run --wave <id>` 把运行登记为成员。
 - `codex-stall-watch.py`：Codex 卡住时发现并处理。
+- `rdispatch.py`：远程派工的统一入口，包在 `codex-local.py run --host` 外面，自己做验收，只交回一张简短回执，见下文「远程派工 rdispatch」。
 - `node-check.py`：在空闲的构建节点上跑定向测试、预检和前端检查。节点名用 `NODE_CHECK_NODES`（逗号分隔）、本机名用 `NODE_CHECK_LOCAL` 设定。
   - 每次运行在同步前清理该节点的工作目录：删除闲置超过 `NODE_CHECK_WT_IDLE_HOURS`（默认 12）小时的目录；剩余空间低于 `NODE_CHECK_WT_MIN_FREE_GB`（默认 100）GB 时，从最久未用的开始删。当前运行和其他运行正在用的目录不删。
 - `codex-sandbox-deny.py`、`codex-sandbox-deny.txt`：Codex 沙箱不许读的路径清单。
@@ -64,6 +66,7 @@
 - `statusline.py`、`statusline-command.sh`：状态栏。
 - `work-owed.example.json`：欠账守卫的配置示例。
 - `wave.example.json`：`wave.py` 的配置示例。
+- `rdispatch.example.json`：`rdispatch.py` 的配置示例，复制为 `~/.claude/tools/rdispatch.json`。
 - `conflict-matrix.example.json`：`conflict-matrix.py` 默认排除文件的示例，复制到仓库根目录并改名为 `.conflict-matrix.json`。
 - `settings.example.json`：主题、状态栏、hooks 和插件启用项的示例，自己合并进 `~/.claude/settings.json`。
 - `codex/AGENTS.md`：Codex 任务运行的通用说明。装到每台运行 Codex 的主机上（见「安装」里的「Codex 主机」）；仓库自己的 `AGENTS.md` 在它之上补充本仓库的细则。
@@ -255,6 +258,55 @@ ssh <节点> 'mkdir -p ~/.codex && test ! -e ~/.codex/AGENTS.md' && scp config/c
 `verify.command` 在集成提交的分离工作树里运行，标准输出和标准错误追加到 `<wave_dir>/<id>.verify.log`。环境变量：`WAVE_ID`、`WAVE_BASE`、`WAVE_HEAD`、`WAVE_MEMBERS`（JSON，成员编号到 head）、`WAVE_LOG`、`WAVE_RESULT`；`--delta` 时另有 `WAVE_DELTA`，指向 JSON 文件 `{"test_ids", "tests", "steps"}`。命令把结果以 JSON 写入 `WAVE_RESULT`：`status`（`pass` 或 `fail`）、`drop`（失败归因的成员编号）、`tests`、`test_ids`、`steps`、`reason`、`degraded`、`seconds`、`runner`。没写结果、超时、`degraded` 为真，或失败却没指出任何测试和步骤时，记为 `undecided`，既不算通过也不算失败。
 
 测试：`python3 -m pytest tools/test_wave.py`（只用临时 git 仓库，不需要注册表文件）。
+
+## 远程派工 rdispatch
+
+`tools/rdispatch.py` 把一次编码任务派到构建节点上的模型，由派工器自己验收，主会话只收到一张简短回执。派工引擎仍是 `codex-local.py`：rdispatch 只给 `run --host` 加了 `--verify-file` 和 `--seed-patch` 两个参数；不带这两个参数时，节点上的 `run.sh` 与原来逐字节相同。
+
+### 用法
+
+```bash
+/usr/bin/python3 ~/.claude/tools/rdispatch.py run <<'EOF'
+{"task": "fix-x-1", "pool": "standard", "goal": "修正 x 的边界处理并补一个回归测试",
+ "allowed_write_paths": ["src/x.py", "tests/x/"], "verify_cmd": "python -m pytest -q tests/x/test_x.py",
+ "base": "origin/main", "branch": "fix/x-1"}
+EOF
+```
+
+- 必填：`goal`、`allowed_write_paths`、`verify_cmd`、`base`、`branch`。`allowed_write_paths` 是仓库内的相对路径、`目录/` 前缀或 glob，不能是绝对路径，不能含 `..`，也不能是 `*` 或 `**`。不填 `repo` 时取配置里的 `default_repo`。
+- 可选：`pool`（`fast`、`standard`、`astra`）、`steps`、`context`（`{"interfaces": [路径], "slices": [{"path": 路径, "lines": "A-B"}]}`）、`timeout_sec`、`max_turns`、`max_diff_lines`、`repair_rounds`、`max_rungs`、`apply`（默认 true，验收通过后把补丁应用到本地 worktree）。
+- 退出码：0 表示通过；3 表示交回主会话；2 表示规格不合格或环境不允许，没有派工。`run --dry-run` 只打印任务正文和模型梯级。
+- 其他子命令：`status [--all]`、`receipt <id>`、`ack <id>`（接手交回的任务后确认）、`abort <id>`、`reap [<id>]`（派工进程已经不在时收尾）。
+
+### 一次派工的过程
+
+1. 按 `pool` 排出模型梯级。不可用的 provider 跳过，并写进回执；DeepSeek 目前只是占位实现，总是不可用。
+2. 选有空位、未在冷却期的节点，按 `base` 建独立检出。任务正文只含目标、步骤、允许路径、验收命令、限额和指定的接口摘要与文件切片，不带主会话的历史。
+3. 模型退出后，派工器取回补丁，检查改动路径是否都在白名单内、改动行数是否超过上限。两项都通过后才写 go 文件，节点趁环境还在时运行 `verify_cmd`。验收脚本和 `run.sh` 用 sha256 校验，验收前后补丁摘要必须一致。
+4. 处理结果：
+   - 验收退出码非 0：以失败补丁为种子，附上压缩后的错误，最多修 `repair_rounds` 轮；同一错误指纹出现两次就停止修复。
+   - 路径越界、超过改动上限或补丁为空：保存失败补丁，写一条不超过 `hint_chars` 字的提示，只重置这个节点的检出，换梯级上的下一个模型；梯级用完后交回主会话。
+   - 基础设施故障（ssh 不通、节点忙、API 错误、卡死）：节点进入冷却，冷却时间逐次加倍；换节点或同层模型重试，不算升级。
+   - 超过 `timeout_sec` 或 `max_turns`（按完成的工具调用计数）时中止。
+5. 回执不超过 `receipt_lines` 行，完整日志在 `<state_dir>/runs/<id>/`。每次派工在 `<state_dir>/telemetry.jsonl` 追加一行，含 task_id、pool、model、effort、node、status、escalated、tokens、wall_time 等字段。
+
+### Hooks（`hooks/remote-dispatch-guard.py`）
+
+- PreToolUse（Bash）`pre`：拒绝 force-push（`--force`、`-f`、`--force-with-lease`、`+refspec`）；拒绝递归删除 `/`、家目录、`~/.claude`、`codex-local.repos.json` 里的仓库根目录和 worktree 父目录，以及 `hooks.protected_paths` 里的路径。在构建节点上用裸 ssh 启动编码 agent、派工规格缺 `verify_cmd` 或 `allowed_write_paths` 这两种情况默认只记日志，`<state_dir>/ENFORCE` 存在时才拦截。
+- PostToolUseFailure（Bash）`post-failure`：派工命令异常结束时，提示用 `status` 查看、用 `reap` 收尾。
+- PostToolUse（Edit|Write|MultiEdit）`post-edit`：改完 .py 做编译检查，改完 .json 做解析检查；失败时退出码 2。
+- PostToolBatch `batch`：同一批有两个以上派工时，汇总各自的回执首行，并指出允许路径重叠的组合。
+- SessionEnd `session-end`：给本会话还没结束的派工打上 `session_ended` 标记。
+- Stop：`dispatch-stop-guard.py` 调用 `stop_reason()`。本会话有派工进程已消失的派工，或有未确认的交回时，拒绝结束这一轮；同一组欠账最多拒绝 `stop_block_cap` 次。
+- 关闭开关：环境变量 `REMOTE_DISPATCH_HOOKS_OFF=1`，或建 `<state_dir>/hooks-off/all`、`<state_dir>/hooks-off/<模式>`（模式名同上，Stop 检查为 `stop`）。任何异常都放行（退出 0），并写进 `<state_dir>/hooks.log`。
+- 注册：`config/settings.example.json` 里有这五个条目。
+
+### 配置
+
+- 把 `config/rdispatch.example.json` 复制为 `~/.claude/tools/rdispatch.json`，或用 `RDISPATCH_CONFIG` 指定路径。节点名取自 `codex-local.hosts.json`；`providers.codex.host_flag_by_repo` 写成 `{"<仓库键>": "<主机字段>"}` 时，该仓库只用这个字段为真的节点。
+- `limits` 里的值都是普通配置，有默认值，可以逐项覆盖。
+- 不支持 wave：wave 成员继续用 `codex-local.py run --wave`。
+- 测试：`python3 -m pytest -q tools/test_rdispatch.py hooks/tests/test_remote_dispatch_guard.py`。
 
 ## 本地敏感信息不提交
 

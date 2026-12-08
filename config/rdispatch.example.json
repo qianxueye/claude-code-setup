@@ -1,0 +1,78 @@
+{
+ "state_dir": "~/.claude/tools/remote-dispatch",
+ "default_repo": "project-a",
+ "limits": {
+  "timeout_sec": 2700,
+  "max_turns": 150,
+  "repair_rounds": 2,
+  "max_rungs": 3,
+  "max_diff_lines": 800,
+  "launch_wait_sec": 90,
+  "no_capacity_wait_sec": 1800,
+  "stop_block_cap": 2
+ },
+ "pools": {
+  "fast": [
+   {
+    "provider": "deepseek",
+    "model": "deepseek-flash",
+    "effort": "none"
+   },
+   {
+    "provider": "codex",
+    "model": "gpt-6-luna",
+    "effort": "medium"
+   }
+  ],
+  "standard": [
+   {
+    "provider": "deepseek",
+    "model": "deepseek-flash",
+    "effort": "high"
+   },
+   {
+    "provider": "codex",
+    "model": "gpt-6.2-sol",
+    "effort": "high"
+   }
+  ],
+  "astra": [
+   {
+    "provider": "codex",
+    "model": "gpt-6.2-astra",
+    "effort": "xhigh"
+   }
+  ]
+ },
+ "escalate_to": "astra",
+ "providers": {
+  "codex": {
+   "nodes": [
+    "node-1",
+    "node-2"
+   ],
+   "host_flag_by_repo": {}
+  },
+  "deepseek": {
+   "enabled": false,
+   "peak_utc": {
+    "weekdays": [
+     0,
+     1,
+     2,
+     3,
+     4
+    ],
+    "ranges": [
+     "01:00-04:00",
+     "06:00-10:00"
+    ]
+   }
+  }
+ },
+ "hooks": {
+  "protected_paths": [
+   "~/records-store"
+  ]
+ }
+}

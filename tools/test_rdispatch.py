@@ -1,0 +1,351 @@
+"""Unit tests for rdispatch.py: checks, ladder and receipt with a fake provider and a fake clock; no node is contacted."""
+import argparse
+import importlib.util
+import json
+import os
+import shutil
+import sys
+
+import pytest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+rd = load("rdispatch_under_test", os.path.join(HERE, "rdispatch.py"))
+
+GOOD = ("diff --git a/tests/test_x.py b/tests/test_x.py\n--- a/tests/test_x.py\n+++ b/tests/test_x.py\n"
+        "@@ -1,2 +1,3 @@\n def test_a():\n+    assert 1\n-    pass\n+    pass\n")
+OUTSIDE = GOOD + ("diff --git a/src/core.py b/src/core.py\n--- a/src/core.py\n+++ b/src/core.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n")
+FAIL_LOG = "collected 3 items\n=== short test summary info ===\nFAILED tests/test_x.py::test_a - assert 41 == 42\n1 failed in 0.21s\n"
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1_765_000_000.0
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+class FakeProvider(rd.Provider):
+    """Each launch consumes the next scripted outcome."""
+    name = "fake"
+
+    def __init__(self, outcomes, clock, unavailable=()):
+        self.outcomes, self.clock, self.unavailable = list(outcomes), clock, set(unavailable)
+        self.launches, self.aborts, self.finished, self.resets, self.bodies, self.seeds = [], [], [], [], [], []
+        self.busy = set()
+        self.health = None
+
+    def available(self, model, now):
+        return (model not in self.unavailable), "scripted unavailable"
+
+    def nodes(self, repo):
+        return [(n, 1) for n in ("n1", "n2", "n3") if n not in self.busy and not (self.health and self.health.cooling(n))]
+
+    def launch(self, att, node, body, verify_cmd, seed):
+        o = self.outcomes.pop(0)
+        self.launches.append((att["model"], node))
+        self.bodies.append(body)
+        self.seeds.append(seed)
+        if o.get("launch_infra"):
+            raise rd.InfraError(o["launch_infra"], node, "scripted")
+        return {"o": o, "polls": 0, "gated": None, "aborted": None, "node": node, "logdir": None}
+
+    def poll(self, h):
+        o = h["o"]
+        h["polls"] += 1
+        steps = min(h["polls"] * 10, o.get("steps", 10))
+        if h["aborted"]:
+            return {"phase": "exited", "steps": steps, "exit_code": 143, "exit_line": "exit=143"}
+        if o.get("hang") or h["polls"] < o.get("running_polls", 2):
+            return {"phase": "running", "steps": steps}
+        if o.get("exit_code", 0) != 0:
+            return {"phase": "exited", "steps": steps, "exit_code": o["exit_code"], "exit_line": "exit=%s" % o["exit_code"]}
+        if h["gated"] is None:
+            return {"phase": "gate", "steps": steps}
+        return {"phase": "exited", "steps": steps, "exit_code": 0, "exit_line": "exit=0"}
+
+    def abort(self, h, reason):
+        self.aborts.append(reason)
+        h["aborted"] = reason
+
+    def fetch_patch(self, h):
+        p = h["o"].get("patch", GOOD)
+        if h.get("verified") and h["o"].get("change_during_verify"):
+            p += "+drift\n"
+        return p.encode()
+
+    def gate(self, h, go):
+        h["gated"] = go
+
+    def verify_result(self, h):
+        h["verified"] = True
+        if h["gated"] != "verify":
+            return None, ""
+        return h["o"].get("verify_rc", 0), h["o"].get("verify_log", "1 passed")
+
+    def integrity(self, h):
+        return not h["o"].get("tamper")
+
+    def exit_class(self, h, p):
+        code = p.get("exit_code")
+        return None if code == 0 else {70: "env", 124: "stall"}.get(code, "api")
+
+    def usage(self, h):
+        return {"input_tokens": 1000, "cached_input_tokens": 800, "output_tokens": 50, "reasoning_output_tokens": 10}
+
+    def reset_worker(self, h):
+        self.resets.append(h["node"])
+
+    def finish(self, h, accepted, apply, reason):
+        self.finished.append((accepted, reason))
+        return "applied to /wt" if accepted and apply else "retired"
+
+
+def make(tmp_path, outcomes, pools=None, unavailable=(), **lim):
+    clock = Clock()
+    cfg = rd.load_config(os.path.join(str(tmp_path), "absent.json"))
+    cfg["state_dir"] = str(tmp_path / "state")
+    cfg["pools"] = pools or {"standard": [{"provider": "fake", "model": "flash", "effort": "high"},
+                                          {"provider": "fake", "model": "sol", "effort": "high"}],
+                             "astra": [{"provider": "fake", "model": "astra", "effort": "xhigh"}]}
+    cfg["limits"].update(lim)
+    prov = FakeProvider(outcomes, clock, unavailable)
+    d = rd.Dispatcher(cfg, {"fake": prov}, clock=clock, sleep=clock.sleep)
+    prov.health = d.health
+    return d, prov, cfg
+
+
+def spec(cfg, **kw):
+    s = {"goal": "Add a regression test", "verify_cmd": "pytest -q tests/test_x.py", "allowed_write_paths": ["tests/"],
+         "base": "origin/main", "branch": "test/x", "pool": "standard", "repo": "r"}
+    s.update(kw)
+    return rd.validate_spec(s, cfg)
+
+
+def resolve(_spec):
+    return "a" * 40, "/repo", []
+
+
+# ---------------------------------------------------------------- whitelist and size
+
+def test_path_whitelist_exact_dir_and_glob():
+    assert rd.path_allowed("tests/test_x.py", ["tests/"])
+    assert rd.path_allowed("src/a.py", ["src/a.py"])
+    assert rd.path_allowed("src/pkg/mod_test.py", ["src/*/mod_*.py"])
+    assert not rd.path_allowed("tests2/test_x.py", ["tests/"])
+    assert not rd.path_allowed("src/a.pyc", ["src/a.py"])
+
+
+def test_check_patch_refuses_outside_paths_and_rename_sources():
+    c = rd.check_patch(OUTSIDE, ["tests/"], 800)
+    assert (c["ok"], c["reason"], c["outside"]) == (False, "path_violation", ["src/core.py"])
+    ren = "diff --git a/src/old.py b/tests/new.py\nsimilarity index 100%\nrename from src/old.py\nrename to tests/new.py\n"
+    c = rd.check_patch(ren, ["tests/"], 800)
+    assert c["reason"] == "path_violation" and c["outside"] == ["src/old.py"]
+
+
+def test_diff_cap_counts_hunk_lines_only():
+    removed_dashes = ("diff --git a/tests/a.py b/tests/a.py\n--- a/tests/a.py\n+++ b/tests/a.py\n@@ -1,2 +1,1 @@\n"
+                      "--- not a header\n+++ not a header either\n")
+    c = rd.check_patch(removed_dashes, ["tests/"], 800)
+    assert (c["add"], c["del"], c["size"]) == (1, 1, 2)
+    big = "diff --git a/tests/b.py b/tests/b.py\n@@ -0,0 +1,5 @@\n" + "+x\n" * 5
+    assert rd.check_patch(big, ["tests/"], 4)["reason"] == "diff_cap"
+    assert rd.check_patch(big, ["tests/"], 5)["ok"]
+    assert rd.check_patch("", ["tests/"], 5)["reason"] == "empty"
+
+
+# ---------------------------------------------------------------- spec
+
+def test_spec_without_verify_or_paths_is_refused(tmp_path):
+    cfg = rd.load_config(os.path.join(str(tmp_path), "absent.json"))
+    with pytest.raises(rd.Refuse, match="verify_cmd"):
+        rd.validate_spec({"goal": "g", "allowed_write_paths": ["a"], "base": "b", "branch": "c"}, cfg)
+    with pytest.raises(rd.Refuse, match="allowed_write_paths"):
+        rd.validate_spec({"goal": "g", "verify_cmd": "true", "base": "b", "branch": "c"}, cfg)
+    with pytest.raises(rd.Refuse, match="allows everything"):
+        rd.validate_spec({"goal": "g", "verify_cmd": "true", "allowed_write_paths": ["**"], "base": "b", "branch": "c"}, cfg)
+    with pytest.raises(rd.Refuse, match="「」"):
+        rd.validate_spec({"goal": "按「裁决」", "verify_cmd": "true", "allowed_write_paths": ["a"], "base": "b", "branch": "c"}, cfg)
+    with pytest.raises(rd.Refuse, match="spec.repo is required"):
+        rd.validate_spec({"goal": "g", "verify_cmd": "true", "allowed_write_paths": ["a"], "base": "b", "branch": "c"}, cfg)
+
+
+# ---------------------------------------------------------------- verify exit codes
+
+def test_verify_rc_zero_is_accepted_and_applied(tmp_path):
+    d, prov, cfg = make(tmp_path, [{"verify_rc": 0}])
+    st = d.run(spec(cfg), resolve)
+    assert st["status"] == "accepted"
+    assert prov.finished == [(True, "accepted")]
+    assert st["attempts"][0]["verify_rc"] == 0
+
+
+def test_verify_nonzero_gets_a_repair_round_seeded_with_the_failed_patch(tmp_path):
+    d, prov, cfg = make(tmp_path, [{"verify_rc": 1, "verify_log": FAIL_LOG}, {"verify_rc": 0}])
+    st = d.run(spec(cfg), resolve)
+    assert st["status"] == "accepted"
+    assert [m for m, _ in prov.launches] == ["flash", "flash"]
+    assert prov.seeds[1] == GOOD.encode()
+    assert "## Repair round 1" in prov.bodies[1] and "assert 41 == 42" in prov.bodies[1]
+
+
+def test_missed_gate_is_infra_not_a_verify_failure(tmp_path):
+    d, prov, cfg = make(tmp_path, [{"verify_rc": None}, {"verify_rc": 0}])
+
+    real = prov.verify_result
+    calls = []
+
+    def no_verify_once(h):
+        calls.append(1)
+        if len(calls) == 1:
+            h["verified"] = True
+            return None, ""
+        return real(h)
+    prov.verify_result = no_verify_once
+    st = d.run(spec(cfg), resolve)
+    assert st["attempts"][0]["outcome"] == "infra" and st["attempts"][0]["reason"] == "gate"
+
+
+def test_tree_change_during_verify_and_tamper_are_refused(tmp_path):
+    d, prov, cfg = make(tmp_path, [{"change_during_verify": True}, {"tamper": True}], max_rungs=2, repair_rounds=0)
+    st = d.run(spec(cfg), resolve)
+    assert [a["reason"] for a in st["attempts"]] == ["tree_changed", "tamper"]
+    assert st["status"] == "handback"
+
+
+# ---------------------------------------------------------------- fingerprint and ladder
+
+def test_same_fingerprint_twice_stops_repairs_and_moves_up(tmp_path):
+    log2 = FAIL_LOG.replace("41", "17").replace("0.21", "0.35")
+    d, prov, cfg = make(tmp_path, [{"verify_rc": 1, "verify_log": FAIL_LOG}, {"verify_rc": 1, "verify_log": log2}, {"verify_rc": 0}])
+    st = d.run(spec(cfg), resolve)
+    assert [m for m, _ in prov.launches] == ["flash", "flash", "sol"]
+    assert st["attempts"][1]["note"].startswith("same error fingerprint")
+    assert st["status"] == "accepted"
+
+
+def test_ladder_alternate_then_astra_then_handback_with_hint(tmp_path):
+    d, prov, cfg = make(tmp_path, [{"patch": OUTSIDE}, {"patch": OUTSIDE}, {"patch": ""}])
+    st = d.run(spec(cfg), resolve)
+    assert [m for m, _ in prov.launches] == ["flash", "sol", "astra"]
+    assert st["status"] == "handback"
+    assert len(prov.resets) == 3 and all(not acc for acc, _ in prov.finished)
+    hint = prov.bodies[1].split("## Note from an earlier attempt\n")[1].splitlines()[0]
+    assert len(hint) <= 150 and "path_violation" in hint and "src/core.py" in hint
+    t = [json.loads(l) for l in open(os.path.join(cfg["state_dir"], "telemetry.jsonl"))]
+    assert t[-1]["status"] == "handback" and t[-1]["escalated"] is True
+    assert {"task_id", "pool", "model", "effort", "node", "status", "escalated", "tokens", "wall_time"} <= set(t[-1])
+
+
+def test_max_rungs_caps_the_ladder(tmp_path):
+    d, prov, cfg = make(tmp_path, [{"patch": OUTSIDE}])
+    st = d.run(spec(cfg, max_rungs=1), resolve)
+    assert len(prov.launches) == 1 and st["status"] == "handback"
+
+
+def test_unavailable_model_is_skipped_not_failed(tmp_path):
+    d, prov, cfg = make(tmp_path, [{"verify_rc": 0}], unavailable={"flash"})
+    st = d.run(spec(cfg), resolve)
+    assert [m for m, _ in prov.launches] == ["sol"] and st["status"] == "accepted"
+    assert any("flash" in s for s in st["skipped"])
+
+
+def test_infra_moves_node_without_escalating(tmp_path):
+    d, prov, cfg = make(tmp_path, [{"launch_infra": "down"}, {"exit_code": 70}, {"verify_rc": 0}])
+    st = d.run(spec(cfg), resolve)
+    assert st["status"] == "accepted"
+    assert prov.launches == [("flash", "n1"), ("flash", "n2"), ("flash", "n3")]
+    health = json.load(open(os.path.join(cfg["state_dir"], "node-health.json")))
+    assert health["n1"]["fails"] == 1 and health["n2"]["fails"] == 1 and health["n3"]["fails"] == 0
+    assert health["n1"]["cooldown_until"] > d.clock()
+
+
+def test_infra_exhausted_goes_lateral_in_the_same_tier(tmp_path):
+    d, prov, cfg = make(tmp_path, [{"launch_infra": "down"}] * 2 + [{"verify_rc": 0}], infra_retries=1)
+    st = d.run(spec(cfg), resolve)
+    assert [m for m, _ in prov.launches] == ["flash", "flash", "sol"] and st["status"] == "accepted"
+    assert not any(a.get("tier") == "heavy" for a in st["attempts"])
+
+
+def test_timeout_and_max_turns_abort_the_worker(tmp_path):
+    d, prov, cfg = make(tmp_path, [{"hang": True, "steps": 5}, {"hang": True, "steps": 999}], max_rungs=2)
+    st = d.run(spec(cfg, timeout_sec=100, max_turns=50), resolve)
+    assert prov.aborts == ["timeout", "max_turns"]
+    assert [a["reason"] for a in st["attempts"]] == ["timeout", "max_turns"]
+
+
+# ---------------------------------------------------------------- receipt and errors
+
+def test_receipt_is_truncated(tmp_path):
+    many = "".join("diff --git a/tests/t%d.py b/tests/t%d.py\n@@ -0,0 +1,3 @@\n+%s\n+b\n+c\n" % (i, i, "x" * 400) for i in range(30))
+    d, prov, cfg = make(tmp_path, [{"patch": many, "verify_log": "\n".join("line %d" % i for i in range(500))}],
+                        receipt_lines=25, line_chars=120)
+    st = d.run(spec(cfg), resolve)
+    lines = st["receipt"].splitlines()
+    assert st["status"] == "accepted" and len(lines) <= 25 and max(map(len, lines)) <= 120
+    assert lines[0].startswith("rdispatch d") and "ACCEPTED" in lines[0]
+
+
+def test_compressed_error_and_fingerprint():
+    err = rd.compress_error(FAIL_LOG * 50, 600)
+    assert len(err) <= 600 and "assert 41 == 42" in err
+    assert rd.fingerprint("FAILED t.py::a - assert 1 == 2 at 0x7f3a") == rd.fingerprint("FAILED t.py::a - assert 3 == 4 at 0x8888")
+    assert rd.fingerprint("FAILED t.py::a") != rd.fingerprint("FAILED t.py::b")
+    assert len(rd.negative_hint("m", "verify", "x" * 500, 150)) == 150
+
+
+# ---------------------------------------------------------------- providers and overlap
+
+def test_deepseek_stub_and_peak_window():
+    peak = {"weekdays": [0, 1, 2, 3, 4], "ranges": ["01:00-04:00", "06:00-10:00"]}
+    monday_0230 = 1765157400  # 2025-12-08 01:30 UTC is a Monday; +1 h
+    assert rd.in_peak(monday_0230, peak)
+    assert not rd.in_peak(monday_0230 + 3 * 3600, peak)  # 04:30
+    assert not rd.in_peak(monday_0230 - 2 * 86400, peak)  # Saturday
+    ds = rd.DeepSeekProvider({"providers": {"deepseek": {"enabled": False}}})
+    assert ds.available("deepseek-flash", monday_0230)[0] is False
+
+
+def test_overlap_detects_shared_paths():
+    assert rd.paths_overlap(["tests/"], ["tests/test_x.py"])
+    assert rd.paths_overlap(["src/*.py"], ["src/a.py"])
+    assert not rd.paths_overlap(["tests/a/"], ["tests/b/"])
+
+
+# ---------------------------------------------------------------- engine flags
+
+def test_codex_local_verify_gate_lines_only_with_the_flag(tmp_path):
+    shutil.copy(os.path.join(HERE, "codex-local.py"), tmp_path / "codex-local.py")
+    (tmp_path / "codex-local.repos.json").write_text(json.dumps({"other": {
+        "home": str(tmp_path), "launcher": "generic-impl.sh", "repo": None, "wt_parent": str(tmp_path), "gh": "q/<repo>", "triage_root": str(tmp_path)}}))
+    cl = load("codex_local_under_test", str(tmp_path / "codex-local.py"))
+    h = {"work_root": "~/codex-work/codex-local-runs", "env": {}, "path_prefix": [], "writable_roots": [], "stall_watch": "~/w.py",
+         "codex": "~/codex", "os": "linux"}
+    base = dict(task="t1", repo="other", model="m", effort="high", host="n1", stall_sec=None, web=False)
+    plain = cl.run_script(h, argparse.Namespace(**base), "/home/u", "/home/u/codex-work/codex-local-runs/t1", "r")
+    gated = cl.run_script(h, argparse.Namespace(**base, verify_file="/x/verify.sh", verify_timeout=60, verify_gate_sec=30),
+                          "/home/u", "/home/u/codex-work/codex-local-runs/t1", "r")
+    assert ".rdispatch" not in plain
+    g = "/home/u/codex-work/codex-local-runs/.rdispatch/t1"
+    assert ('[ -f %s.verify.sh ]' % g) in gated and ("%s.go" % g) in gated and "seq 30" in gated
+    assert gated.index(".verify-rc") < gated.index("exit-status")
+    block = "\n".join(cl.verify_gate_lines(h, argparse.Namespace(**base, verify_timeout=60, verify_gate_sec=30), "/home/u",
+                                           "/home/u/codex-work/codex-local-runs/t1/src/r")) + "\n"
+    assert block in gated and gated.replace(block, "") == plain
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-q"]))
