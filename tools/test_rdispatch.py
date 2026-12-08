@@ -244,16 +244,18 @@ def test_same_fingerprint_twice_stops_repairs_and_moves_up(tmp_path):
     assert st["status"] == "accepted"
 
 
-def test_slim_package_stays_on_sol(tmp_path):
+def test_slim_package_stays_on_sol_and_refactor_runs_on_its_own_pool(tmp_path):
     d, prov, cfg = make(tmp_path, [{"patch": OUTSIDE}] * 3,
                         pools={"standard": [{"provider": "fake", "model": "sol", "effort": "high"}],
                                "slim": [{"provider": "fake", "model": "sol", "effort": "xhigh"},
                                         {"provider": "fake", "model": "sol", "effort": "high"}],
+                               "refactor": [{"provider": "fake", "model": "terra", "effort": "xhigh"}],
                                "astra": [{"provider": "fake", "model": "astra", "effort": "xhigh"}]})
     s = {"goal": "g", "verify_cmd": "true", "allowed_write_paths": ["tests/"], "base": "b", "branch": "c", "repo": "r"}
     st = d.run(rd.validate_spec(dict(s, package="slim", steps=["drop the duplicate case"]), cfg), resolve)
     assert [m for m, _ in prov.launches] == ["sol", "sol"] and st["status"] == "handback"
     assert [a["effort"] for a in st["attempts"]] == ["xhigh", "high"]
+    assert [e["model"] for e in d.ladder(rd.validate_spec(dict(s, package="refactor", steps=["move x"]), cfg), 0.0)[0]] == ["terra"]
     for bad in (dict(s, package="slim", steps=["x"], pool="astra"), dict(s, package="slim")):
         with pytest.raises(rd.Refuse):
             rd.validate_spec(bad, cfg)
@@ -336,7 +338,7 @@ def test_receipt_is_truncated(tmp_path):
 def test_receipt_without_apply_points_at_the_patch(tmp_path):
     d, prov, cfg = make(tmp_path, [{"verify_rc": 0}])
     st = d.run(spec(cfg, apply=False), resolve)
-    assert st["status"] == "accepted" and "git apply" in st["receipt"] and "codex-local.py commit" not in st["receipt"]
+    assert st["status"] == "accepted" and '"seed_dispatch": "%s"' % st["id"] in st["receipt"] and "codex-local.py commit" not in st["receipt"]
 
 
 def test_launch_timeout_without_ssh_errors_is_busy_not_down():
@@ -365,7 +367,7 @@ def test_launch_that_starts_no_run_leaves_its_record_for_the_retry(tmp_path, mon
         RECORDS_PY = "records.py"
 
         def task_paths(self, repo, task):
-            return {}, str(tmp_path / task), str(tmp_path / ("task-%s.md" % task))
+            return {"repo": str(tmp_path)}, str(tmp_path / task), str(tmp_path / ("task-%s.md" % task))
 
         def task_rid(self, repo, task):
             return "task-%s-%s" % (repo, task)
@@ -375,6 +377,9 @@ def test_launch_that_starts_no_run_leaves_its_record_for_the_retry(tmp_path, mon
 
         def load_meta(self, tdir):
             return {}
+
+        def host_cfg(self, node):
+            return {"ssh": node}
 
     def run(cmd, **k):
         writes.append(("update", cmd[3]))
@@ -390,6 +395,8 @@ def test_launch_that_starts_no_run_leaves_its_record_for_the_retry(tmp_path, mon
     cfg = rd.load_config(os.path.join(str(tmp_path), "absent.json"))
     prov = rd.CodexProvider(cfg, rd.Health(str(tmp_path / "h.json"), cfg["limits"], lambda: 0.0), lambda att: str(tmp_path))
     prov._cl = CL()
+    monkeypatch.setattr(rd, "branch_worktree", lambda path, branch: "")
+    monkeypatch.setattr(rd, "run_flags", lambda: frozenset())
     monkeypatch.setattr(rd.subprocess, "run", run)
     monkeypatch.setattr(rd.subprocess, "Popen", Popen)
     att = {"dispatch": "d1", "n": 1, "task": "t-a1", "repo": "r", "branch": "b", "base_sha": "a" * 40, "model": "m", "effort": "high"}
@@ -410,8 +417,11 @@ class StartedCL:
     def __init__(self, tmp_path):
         self.tmp = tmp_path
 
+    def host_cfg(self, node):
+        return {"ssh": node}
+
     def task_paths(self, repo, task):
-        return {}, str(self.tmp / task), str(self.tmp / ("task-%s.md" % task))
+        return {"repo": str(self.tmp)}, str(self.tmp / task), str(self.tmp / ("task-%s.md" % task))
 
     def task_rid(self, repo, task):
         return "task-%s-%s" % (repo, task)
@@ -445,6 +455,8 @@ def test_launch_past_its_deadline_is_not_killed_once_the_run_is_being_started(tm
     cfg["limits"]["launch_timeout_sec"] = 0
     prov = rd.CodexProvider(cfg, rd.Health(str(tmp_path / "h.json"), cfg["limits"], lambda: 0.0), lambda att: str(tmp_path))
     prov._cl = StartedCL(tmp_path)
+    monkeypatch.setattr(rd, "branch_worktree", lambda path, branch: "")
+    monkeypatch.setattr(rd, "run_flags", lambda: frozenset())
     monkeypatch.setattr(rd.subprocess, "Popen", Popen)
     att = {"dispatch": "d1", "n": 1, "task": "t-a1", "repo": "r", "branch": "b", "base_sha": "a" * 40, "model": "m", "effort": "high"}
     h = prov.launch(att, "n1", "body", "true", None)
@@ -453,6 +465,8 @@ def test_launch_past_its_deadline_is_not_killed_once_the_run_is_being_started(tm
 
 def test_launch_passes_the_queue_item_and_destination(tmp_path, monkeypatch):
     cmds = []
+    monkeypatch.setattr(rd, "branch_worktree", lambda path, branch: "")
+    monkeypatch.setattr(rd, "run_flags", lambda: frozenset())
     monkeypatch.setattr(rd.subprocess, "Popen", lambda cmd, **k: cmds.append(cmd) or argparse.Namespace(wait=lambda timeout=None: 0))
     cfg = rd.load_config(os.path.join(str(tmp_path), "absent.json"))
     prov = rd.CodexProvider(cfg, rd.Health(str(tmp_path / "h.json"), cfg["limits"], lambda: 0.0), lambda att: str(tmp_path))
@@ -545,12 +559,18 @@ def test_compressed_error_and_fingerprint():
 
 # ---------------------------------------------------------------- providers and overlap
 
-def test_peak_window():
+def test_deepseek_rung_is_skipped_and_peak_window(tmp_path):
     peak = {"weekdays": [0, 1, 2, 3, 4], "ranges": ["01:00-04:00", "06:00-10:00"]}
     monday_0230 = 1765157400  # 2025-12-08 01:30 UTC is a Monday; +1 h
     assert rd.in_peak(monday_0230, peak)
     assert not rd.in_peak(monday_0230 + 3 * 3600, peak)  # 04:30
     assert not rd.in_peak(monday_0230 - 2 * 86400, peak)  # Saturday
+    d, _, cfg = make(tmp_path, [], pools={"standard": [{"provider": "deepseek", "model": "deepseek-flash", "effort": "high"},
+                                                    {"provider": "fake", "model": "sol", "effort": "high"}],
+                                         "astra": [{"provider": "fake", "model": "astra", "effort": "xhigh"}]})
+    s = {"goal": "g", "verify_cmd": "true", "allowed_write_paths": ["tests/"], "base": "b", "branch": "c", "repo": "r"}
+    out, skipped = d.ladder(rd.validate_spec(s, cfg), monday_0230)
+    assert [e["model"] for e in out] == ["sol", "astra"] and skipped == ["deepseek deepseek-flash: provider deepseek not configured"]
 
 
 def test_overlap_detects_shared_paths():
