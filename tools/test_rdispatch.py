@@ -43,7 +43,7 @@ class FakeProvider(rd.Provider):
 
     def __init__(self, outcomes, clock, unavailable=()):
         self.outcomes, self.clock, self.unavailable = list(outcomes), clock, set(unavailable)
-        self.launches, self.aborts, self.finished, self.resets, self.bodies, self.seeds = [], [], [], [], [], []
+        self.launches, self.aborts, self.finished, self.bodies, self.seeds = [], [], [], [], []
         self.busy = set()
         self.health = None
 
@@ -105,11 +105,10 @@ class FakeProvider(rd.Provider):
     def usage(self, h):
         return {"input_tokens": 1000, "cached_input_tokens": 800, "output_tokens": 50, "reasoning_output_tokens": 10}
 
-    def reset_worker(self, h):
-        self.resets.append(h["node"])
-
     def finish(self, h, accepted, apply, reason):
         self.finished.append((accepted, reason))
+        if accepted and apply and h["o"].get("apply_fail"):
+            return "apply failed: worktree is dirty"
         return "applied to /wt" if accepted and apply else "retired"
 
 
@@ -180,6 +179,9 @@ def test_spec_without_verify_or_paths_is_refused(tmp_path):
         rd.validate_spec({"goal": "g", "verify_cmd": "true", "allowed_write_paths": ["**"], "base": "b", "branch": "c"}, cfg)
     with pytest.raises(rd.Refuse, match="「」"):
         rd.validate_spec({"goal": "按「裁决」", "verify_cmd": "true", "allowed_write_paths": ["a"], "base": "b", "branch": "c"}, cfg)
+    with pytest.raises(rd.Refuse, match="spec.apply"):
+        rd.validate_spec({"goal": "g", "verify_cmd": "true", "allowed_write_paths": ["a"], "base": "b", "branch": "c", "repo": "r",
+                          "apply": "false"}, cfg)
     with pytest.raises(rd.Refuse, match="spec.repo is required"):
         rd.validate_spec({"goal": "g", "verify_cmd": "true", "allowed_write_paths": ["a"], "base": "b", "branch": "c"}, cfg)
 
@@ -259,7 +261,7 @@ def test_ladder_alternate_then_astra_then_handback_with_hint(tmp_path):
     st = d.run(spec(cfg), resolve)
     assert [m for m, _ in prov.launches] == ["flash", "sol", "astra"]
     assert st["status"] == "handback"
-    assert len(prov.resets) == 3 and all(not acc for acc, _ in prov.finished)
+    assert len(prov.finished) == 3 and all(not acc for acc, _ in prov.finished)
     hint = prov.bodies[1].split("## Note from an earlier attempt\n")[1].splitlines()[0]
     assert len(hint) <= 150 and "path_violation" in hint and "src/core.py" in hint
     t = [json.loads(l) for l in open(os.path.join(cfg["state_dir"], "telemetry.jsonl"))]
@@ -295,6 +297,18 @@ def test_infra_exhausted_goes_lateral_in_the_same_tier(tmp_path):
     st = d.run(spec(cfg), resolve)
     assert [m for m, _ in prov.launches] == ["flash", "flash", "sol"] and st["status"] == "accepted"
     assert not any(a.get("tier") == "heavy" for a in st["attempts"])
+
+
+def test_max_turns_passed_before_the_gate_is_not_verified(tmp_path):
+    d, prov, cfg = make(tmp_path, [{"steps": 40}], max_rungs=1)
+    st = d.run(spec(cfg, max_turns=15), resolve)
+    assert prov.aborts == ["max_turns"] and st["attempts"][0]["reason"] == "max_turns" and st["status"] == "handback"
+
+
+def test_apply_failure_after_verify_is_a_handback_that_keeps_the_patch(tmp_path):
+    d, prov, cfg = make(tmp_path, [{"verify_rc": 0, "apply_fail": True}])
+    st = d.run(spec(cfg), resolve)
+    assert st["status"] == "handback" and "apply failed" in st["reason"] and st["reason"].endswith("accepted.patch")
 
 
 def test_timeout_and_max_turns_abort_the_worker(tmp_path):
@@ -446,6 +460,72 @@ def test_launch_passes_the_queue_item_and_destination(tmp_path, monkeypatch):
     assert cmds[0][cmds[0].index("--item"):][:4] == ["--item", "25.1", "--dest", "#12"]
 
 
+
+def codex_prov(tmp_path, cl):
+    cfg = rd.load_config(os.path.join(str(tmp_path), "absent.json"))
+    prov = rd.CodexProvider(cfg, rd.Health(str(tmp_path / "h.json"), cfg["limits"], lambda: 0.0), lambda att: str(tmp_path))
+    prov._cl = cl
+    return prov
+
+
+def test_item_and_dest_need_a_codex_local_that_accepts_them(tmp_path, monkeypatch):
+    cfg = rd.load_config(os.path.join(str(tmp_path), "absent.json"))
+    s = {"goal": "g", "verify_cmd": "true", "allowed_write_paths": ["a"], "base": "b", "branch": "c", "repo": "r", "item": "25.1"}
+    monkeypatch.setattr(rd, "_RUN_FLAGS", [frozenset({"--wave"})])
+    with pytest.raises(rd.Refuse, match="--item"):
+        rd.validate_spec(s, cfg)
+    monkeypatch.setattr(rd, "_RUN_FLAGS", [frozenset({"--item", "--dest"})])
+    assert rd.validate_spec(s, cfg)["item"] == "25.1"
+
+
+def test_finish_applies_only_the_verified_patch_and_reports_a_failed_retire(tmp_path, monkeypatch):
+    calls = []
+
+    def run(cmd, stdout=None, **k):
+        calls.append(cmd)
+        stdout.write(b"codex-local.py: error: invalid choice: 'retire'\n")
+        return argparse.Namespace(returncode=0 if cmd[2] == "report" else 2)
+    monkeypatch.setattr(rd.subprocess, "run", run)
+    prov = codex_prov(tmp_path, argparse.Namespace(load_meta=lambda tdir: {"patch_applied": "other", "wt": "/wt"}))
+    monkeypatch.setattr(prov, "_ssh", lambda h, script, **k: None)
+    h = {"gate": "/g/t", "task": "t", "repo": "r", "tdir": str(tmp_path), "logdir": str(tmp_path), "digest": "d" * 64}
+    assert prov.finish(h, True, True, "accepted").startswith("apply failed")
+    assert calls[0][calls[0].index("--expect-sha256") + 1] == "d" * 64
+    assert prov.finish(h, False, False, "verify").startswith("retire failed")
+
+
+def test_nodes_lists_only_hosts_with_a_free_slot(tmp_path):
+    cl = argparse.Namespace(
+        enabled_hosts=lambda: {"full": {"max_runs": 1, "work_root": "w"}, "free": {"max_runs": 2, "work_root": "w"}},
+        remote_path=lambda root, home: "/w", probe_script=lambda h, specs, scan=None: "",
+        ssh_run=lambda h, *a, **k: argparse.Namespace(returncode=0), ssh_text=lambda r: "",
+        parse_probe=lambda text: {"runs": {"/w/a": {"alive": True, "exit": ""}}, "ps": [], "home": "/h"},
+        foreign_codex=lambda ps, root: [])
+    assert codex_prov(tmp_path, cl).nodes("r") == [("free", 1)]
+
+
+def test_reap_skips_runs_of_other_dispatches_and_keeps_a_failed_reap_open(tmp_path, monkeypatch):
+    cfg = rd.load_config(os.path.join(str(tmp_path), "absent.json"))
+    cfg["state_dir"] = str(tmp_path / "state")
+    aborts = []
+
+    class Prov:
+        cl = argparse.Namespace(task_paths=lambda repo, task: ({}, str(tmp_path / task), ""),
+                                load_meta=lambda tdir: {"remote_dir": "/r/t-a1", "pid": 5, "host": "n1"})
+
+        def abort(self, h, reason):
+            aborts.append(h["rdir"])
+            raise RuntimeError("node down")
+    monkeypatch.setattr(rd, "make_dispatcher", lambda c: rd.Dispatcher(c, {"codex": Prov()}))
+    for did, attempts in (("d1", [{"remote": {"rdir": "/r/t-a1", "pid": 5}}]), ("d2", [])):
+        os.makedirs(os.path.join(cfg["state_dir"], "runs", did, "a1"))
+        rd.atomic_json(os.path.join(cfg["state_dir"], "runs", did, "state.json"),
+                       {"id": did, "task": "t", "spec": {"repo": "r", "pool": "standard"}, "status": "running", "pid": 999999, "attempts": attempts})
+    rd.cmd_reap(argparse.Namespace(id=None), cfg)
+    st = {s["id"]: s for s in rd.states(cfg)}
+    assert aborts == ["/r/t-a1"] and st["d1"]["status"] == "running"
+    assert st["d2"]["status"] == "orphaned" and "another dispatch" in st["d2"]["reason"]
+
 def test_ladder_reuses_the_task_name_after_a_launch_that_started_no_run(tmp_path):
     d, prov, cfg = make(tmp_path, [{"launch_infra": "busy", "reusable": True}, {"verify_rc": 0}])
     st = d.run(spec(cfg, task="t"), resolve)
@@ -477,6 +557,7 @@ def test_overlap_detects_shared_paths():
     assert rd.paths_overlap(["src/*.py"], ["src/a.py"])
     assert not rd.paths_overlap(["tests/a/"], ["tests/b/"])
     assert rd.paths_overlap(["tests/a"], ["tests/a/b.py"]) and not rd.paths_overlap(["tests/a"], ["tests/ab.py"])
+    assert rd.paths_overlap(["src/test_*.py"], ["src/*_api.py"]) and not rd.paths_overlap(["src/*.py"], ["tests/*.py"])
 
 
 # ---------------------------------------------------------------- engine flags

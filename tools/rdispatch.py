@@ -27,6 +27,18 @@ TOOLS = os.path.dirname(os.path.realpath(__file__))
 CONFIG_PATH = os.environ.get("RDISPATCH_CONFIG") or os.path.join(TOOLS, "rdispatch.json")
 CODEX_LOCAL = os.environ.get("RDISPATCH_CODEX_LOCAL") or os.path.join(TOOLS, "codex-local.py")
 PY = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+_RUN_FLAGS: List[frozenset] = []
+
+
+def run_flags() -> frozenset:
+    """Options `codex-local.py run` accepts, read once from its --help; empty when that fails."""
+    if not _RUN_FLAGS:
+        try:
+            out = subprocess.run([PY, CODEX_LOCAL, "run", "--help"], capture_output=True, text=True, timeout=30).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        _RUN_FLAGS.append(frozenset(re.findall(r"(?<![\w-])--[a-z][a-z0-9-]*", out)))
+    return _RUN_FLAGS[0]
 
 # Plain configuration; rdispatch.json "limits" overrides each.
 LIMITS = {
@@ -180,6 +192,8 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     for k in ("item", "dest"):
         if k in spec and (not isinstance(spec[k], str) or not spec[k].strip()):
             raise Refuse("spec.%s must be a non-empty string (codex-local --%s)" % (k, k))
+        if k in spec and "--" + k not in run_flags():
+            raise Refuse("spec.%s needs `codex-local.py run --%s`, which this codex-local.py does not offer" % (k, k))
     if spec.get("wave"):
         raise Refuse("waves are not supported by rdispatch v1; wave members keep using codex-local.py run --wave")
     pool = spec.get("pool", "standard")
@@ -213,6 +227,8 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     for k in ("timeout_sec", "max_turns", "max_diff_lines", "repair_rounds", "max_rungs"):
         out.setdefault(k, lim[k])
     out.setdefault("apply", True)
+    if not isinstance(out["apply"], bool):
+        raise Refuse("spec.apply must be true or false")
     out.setdefault("steps", [])
     out.setdefault("rulings", [])
     out.setdefault("context", {})
@@ -283,17 +299,21 @@ def check_patch(patch: str, allowed: List[str], max_lines: int) -> Dict[str, Any
     return res
 
 
+def _may_meet(x: str, y: str) -> bool:
+    """False only when the literal text before the first or after the last wildcard proves the patterns disjoint."""
+    if x == y or y.startswith(x.rstrip("/") + "/") or x.startswith(y.rstrip("/") + "/"):
+        return True
+    wild = re.compile(r"[*?\[]")
+    if not (wild.search(x) or wild.search(y)):
+        return False
+    px, py = wild.split(x, 1)[0], wild.split(y, 1)[0]
+    sx, sy = wild.split(x)[-1] if wild.search(x) else x, wild.split(y)[-1] if wild.search(y) else y
+    return (px.startswith(py) or py.startswith(px)) and (sx.endswith(sy) or sy.endswith(sx))
+
+
 def paths_overlap(a: List[str], b: List[str]) -> List[str]:
     """Pairs of allowed-path patterns that can name the same file."""
-    out = []
-    for x in a:
-        for y in b:
-            xs, ys = x.rstrip("*"), y.rstrip("*")
-            if x == y or y.startswith(x.rstrip("/") + "/") or x.startswith(y.rstrip("/") + "/") \
-                    or fnmatch.fnmatchcase(x, y) or fnmatch.fnmatchcase(y, x) or (xs and ys and (xs.startswith(ys) or ys.startswith(xs))
-                                                                                  and ("*" in x or "*" in y)):
-                out.append("%s ~ %s" % (x, y))
-    return out
+    return ["%s ~ %s" % (x, y) for x in a for y in b if _may_meet(x, y)]
 
 
 # ---------------------------------------------------------------- errors, fingerprints, hints
@@ -468,9 +488,6 @@ class Provider:
     def usage(self, h: Dict[str, Any]) -> Dict[str, int]:
         return {}
 
-    def reset_worker(self, h: Dict[str, Any]) -> None:
-        pass
-
     def finish(self, h: Dict[str, Any], accepted: bool, apply: bool, reason: str) -> str:
         return ""
 
@@ -571,7 +588,7 @@ class CodexProvider(Provider):
             t.start()
         for t in threads:
             t.join(60)
-        return sorted(out.items(), key=lambda kv: (-kv[1], kv[0]))
+        return sorted(((n, f) for n, f in out.items() if f > 0), key=lambda kv: (-kv[1], kv[0]))
 
     def _ssh(self, h: Dict[str, Any], script: str, timeout: int = 60, stdin_extra: bytes = b"") -> Any:
         host = self.cl.host_cfg(h["node"])
@@ -749,30 +766,26 @@ class CodexProvider(Provider):
             pass
         return tot
 
-    def reset_worker(self, h: Dict[str, Any]) -> None:
-        host = self.cl.host_cfg(h["node"])
-        rdir, repo_dir = str(h.get("rdir") or ""), str(h.get("repo_dir") or "")
-        if not rdir.endswith("/" + h["task"]) or not TASK_RE.fullmatch(repo_dir) or not os.path.isabs(rdir):
-            return
-        src = "%s/src/%s" % (rdir, repo_dir)
-        self.cl.ssh_run(host, "cd %s && git reset -q --hard && git clean -fdq\n" % shlex.quote(src), timeout=120)
-
     def finish(self, h: Dict[str, Any], accepted: bool, apply: bool, reason: str) -> str:
         g = shlex.quote(h["gate"])
         self._ssh(h, "rm -f %s.go %s.wait %s.abort %s.verify-rc %s.verify.sh\n" % (g, g, g, g, g))
         if accepted and apply:
             log = os.path.join(h["logdir"], "report.log")
             with open(log, "wb") as lf:
-                r = subprocess.run([PY, CODEX_LOCAL, "report", h["task"], "--repo", h["repo"]], stdout=lf, stderr=subprocess.STDOUT, timeout=900)
+                r = subprocess.run([PY, CODEX_LOCAL, "report", h["task"], "--repo", h["repo"], "--expect-sha256", h["digest"]],
+                                   stdout=lf, stderr=subprocess.STDOUT, timeout=900)
             meta = self.cl.load_meta(h["tdir"])
-            if r.returncode or not meta.get("patch_applied"):
+            if r.returncode or meta.get("patch_applied") != h["digest"]:
                 with open(log, encoding="utf-8", errors="replace") as f:
                     return "apply failed: %s" % ((f.read().strip().splitlines() or ["?"])[-1][:200])
             return "applied to %s" % meta.get("wt")
         log = os.path.join(h["logdir"], "retire.log")
         with open(log, "wb") as lf:
-            subprocess.run([PY, CODEX_LOCAL, "retire", h["task"], "--repo", h["repo"], "--reason",
-                            "rdispatch %s: %s" % (h.get("dispatch", "?"), reason)], stdout=lf, stderr=subprocess.STDOUT, timeout=600)
+            r = subprocess.run([PY, CODEX_LOCAL, "retire", h["task"], "--repo", h["repo"], "--reason",
+                                "rdispatch %s: %s" % (h.get("dispatch", "?"), reason)], stdout=lf, stderr=subprocess.STDOUT, timeout=600)
+        if r.returncode or not os.path.exists(os.path.join(h["tdir"], "RETIRED")):
+            with open(log, encoding="utf-8", errors="replace") as f:
+                return "retire failed: %s" % ((f.read().strip().splitlines() or ["?"])[-1][:200])
         return "retired"
 
 
@@ -885,6 +898,8 @@ class Dispatcher:
                     rungs -= 1
                     break
                 if res["outcome"] == "accepted":
+                    if str(res.get("applied", "")).startswith("apply failed"):
+                        return self.final(st, "handback", "%s; verified patch kept at %s" % (res["applied"], res["patch"]), start, res)
                     return self.final(st, "accepted", "", start, res)
                 if res["reason"] == "verify" and repairs < spec["repair_rounds"]:
                     if prev_fp is not None and res["fingerprint"] == prev_fp:
@@ -930,7 +945,8 @@ class Dispatcher:
             h["dispatch"] = att["dispatch"]
             res["remote"] = {k: h.get(k) for k in ("rdir", "pid", "gate")}
             if st is not None:
-                st["current"] = {"n": att["n"], "task": att["task"], "model": att["model"], "node": node, "since": now_iso(self.clock())}
+                st["current"] = {"n": att["n"], "task": att["task"], "model": att["model"], "node": node, "since": now_iso(self.clock()),
+                                 "remote": res["remote"]}
                 self.save(st)
             aborted = ""
             deadline = self.clock() + spec["timeout_sec"]
@@ -941,7 +957,14 @@ class Dispatcher:
                 p = prov.poll(h)
                 if p["phase"] == "lost":
                     raise InfraError("lost", node, "lost contact for %d polls" % self.lim["lost_polls"])
-                if p["phase"] == "gate":
+                if not aborted:
+                    if p.get("steps", 0) > spec["max_turns"]:
+                        aborted = "max_turns"
+                    elif p["phase"] != "exited" and self.clock() > deadline:
+                        aborted = "timeout"
+                    if aborted and p["phase"] != "exited":
+                        prov.abort(h, aborted)
+                if p["phase"] == "gate" and not aborted:
                     patch = prov.fetch_patch(h)
                     digest = hashlib.sha256(patch).hexdigest()
                     check = check_patch(patch.decode("utf-8", "replace"), spec["allowed_write_paths"], spec["max_diff_lines"])
@@ -949,12 +972,6 @@ class Dispatcher:
                     continue
                 if p["phase"] == "exited":
                     break
-                if not aborted and self.clock() > deadline:
-                    aborted = "timeout"
-                    prov.abort(h, aborted)
-                elif not aborted and p.get("steps", 0) > spec["max_turns"]:
-                    aborted = "max_turns"
-                    prov.abort(h, aborted)
                 self.sleep(self.lim["poll_sec"])
             res["steps"] = p.get("steps", 0)
             res["usage"] = prov.usage(h)
@@ -1000,6 +1017,7 @@ class Dispatcher:
             with open(os.path.join(logdir, "accepted.patch"), "wb") as f:
                 f.write(patch)
             res.update(outcome="accepted", patch=os.path.join(logdir, "accepted.patch"), patch_text=patch.decode("utf-8", "replace"))
+            h["digest"] = digest
             res["applied"] = prov.finish(h, True, spec["apply"], "accepted")
             res["wall"] = int(self.clock() - t0)
             return res
@@ -1022,8 +1040,6 @@ class Dispatcher:
             f.write(patch)
         res["patch"] = pfile
         res["patch_bytes"] = patch if patch.strip() else None
-        with contextlib.suppress(Exception):
-            prov.reset_worker(h)
         res["applied"] = prov.finish(h, False, False, "%s: %s" % (res["reason"], res.get("detail", "")[:120]))
         res["wall"] = int(self.clock() - t0)
         return res
@@ -1245,8 +1261,10 @@ def cmd_reap(a: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     for st in states(cfg):
         if (a.id and st["id"] != a.id) or st.get("status") in FINAL or pid_alive(st.get("pid")):
             continue
-        notes = []
+        notes, failed = [], False
         cl = prov.cl  # type: ignore[attr-defined]
+        ours = {(r.get("rdir"), str(r.get("pid"))) for r in [a.get("remote") for a in st.get("attempts", [])]
+                + [(st.get("current") or {}).get("remote")] if r}
         for att_dir in sorted(os.listdir(d.run_dir(st["id"]))):
             if not re.fullmatch(r"a\d+", att_dir):
                 continue
@@ -1254,6 +1272,9 @@ def cmd_reap(a: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             _cfg, tdir, _ = cl.task_paths(st["spec"]["repo"], task)
             meta = cl.load_meta(tdir)
             if not meta.get("remote_dir") or os.path.exists(os.path.join(tdir, "RETIRED")) or meta.get("patch_applied"):
+                continue
+            if (meta["remote_dir"], str(meta.get("pid"))) not in ours:
+                notes.append("%s skipped: started by another dispatch" % task)
                 continue
             h = {"node": meta["host"], "rdir": meta["remote_dir"], "gate": (meta.get("gate_dir") or "") + "/" + task, "task": task,
                  "repo": st["spec"]["repo"], "tdir": tdir, "repo_dir": meta.get("repo_dir"), "base_sha": meta.get("base_sha"),
@@ -1268,7 +1289,11 @@ def cmd_reap(a: argparse.Namespace, cfg: Dict[str, Any]) -> int:
                     f.write(prov.fetch_patch(h))
                 notes.append("%s %s" % (task, prov.finish(h, False, False, "reaped orphan")))
             except Exception as e:  # noqa: BLE001 - keep reaping the others
+                failed = True
                 notes.append("%s not reaped: %s" % (task, e))
+        if failed:
+            print("reap %s incomplete, retry later: %s" % (st["id"], "; ".join(notes)))
+            continue
         st.update(status="orphaned", reason="dispatcher process gone; reaped: %s" % ("; ".join(notes) or "nothing live"), acked=True)
         st["receipt"] = receipt(st, None, cfg["limits"])
         atomic_json(os.path.join(d.run_dir(st["id"]), "state.json"), st)

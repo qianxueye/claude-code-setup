@@ -2849,6 +2849,9 @@ def apply_node_patch(h: Cfg, a: argparse.Namespace, cfg: Cfg, tdir: str, meta: D
     digest = hashlib.sha256(patch).hexdigest()
     with open(pfile, "wb") as f:
         f.write(patch)
+    expect = getattr(a, "expect_sha256", None)
+    if expect and digest != expect:
+        die("the node patch (sha256 %s) differs from the verified one (%s); nothing applied; saved: %s" % (digest[:12], expect[:12], pfile))
     if meta.get("patch_applied") == digest:
         return
     if not patch.strip():
@@ -2963,7 +2966,7 @@ def host_runs_local() -> Dict[str, List[Dict[str, Any]]]:
                 age = now - calendar.timegm(time.strptime(meta.get("started", ""), "%Y-%m-%dT%H:%M:%SZ"))
             except ValueError:
                 age = 0
-            if age > 3 * 86400 or exit_line(cfg, task, tdir):
+            if age > 3 * 86400 or exit_line(cfg, task, tdir, since=started_epoch(meta)):
                 continue
             by_host.setdefault(meta["host"], []).append(dict(meta, _tdir=tdir, _repo=repo))
     return by_host
@@ -2971,6 +2974,11 @@ def host_runs_local() -> Dict[str, List[Dict[str, Any]]]:
 
 def mirror_path(host: str, rdir: str) -> str:
     return os.path.join(STATUS_CACHE, "hostevents", hashlib.sha1(("%s:%s" % (host, rdir)).encode("utf-8")).hexdigest()[:24] + ".jsonl")
+
+
+def same_run_ended(cached: Dict[str, Any], pid: Any) -> bool:
+    """True when the cache already holds the exit of this pid's run (a reused task name reuses the remote dir)."""
+    return bool(cached.get("exit")) and (not pid or not cached.get("pid") or str(cached["pid"]) == str(pid))
 
 
 def refresh_hosts() -> None:
@@ -2991,7 +2999,7 @@ def refresh_hosts() -> None:
             ent["attempt_at"] = now
             mine = runs.get(name, [])
             specs = [(m["remote_dir"], m.get("repo_dir") or "") for m in mine
-                     if not (ent["runs"].get(m["remote_dir"]) or {}).get("exit")]
+                     if not same_run_ended(ent["runs"].get(m["remote_dir"]) or {}, m.get("pid"))]
             r = ssh_run(h, "bash -s", probe_script(h, specs).encode(), timeout=20)
             if r.returncode:
                 ent.update(ok=False, error=ssh_err(r))
@@ -3002,7 +3010,7 @@ def refresh_hosts() -> None:
             ent.update(ok=True, error="", checked_at=now, other=foreign_codex(info["ps"], work))
             for d, st in info["runs"].items():
                 # A run dispatched without --wait has no process left to report its end; the first poll that sees it does.
-                if st["exit"] and not (ent["runs"].get(d) or {}).get("exit"):
+                if st["exit"] and not same_run_ended(ent["runs"].get(d) or {}, st["pid"]):
                     for m in mine:
                         if m["remote_dir"] == d:
                             report_run("end", m, state=ended_state(st["exit"]))
@@ -3083,6 +3091,8 @@ def host_status_entry(repo: str, task: str, cfg: Cfg, tdir: str, meta: Dict[str,
     started_ts = started_epoch(meta)
     ent = (cache["hosts"].get(host) or {})
     rs = (ent.get("runs") or {}).get(rdir) or {}
+    if meta.get("pid") and rs.get("pid") and str(rs["pid"]) != str(meta["pid"]):
+        rs = {}  # the cache entry belongs to an earlier run under this task name
     summ = summaries.get(host) or {"state": "unknown"}
     # A dated exit line from this run wins (the cache may lag); a live process wins over an undated line,
     # which may be an earlier run's under a reused task name.
@@ -3139,6 +3149,16 @@ def host_status_entry(repo: str, task: str, cfg: Cfg, tdir: str, meta: Dict[str,
 # ---------------------------------------------------------------- cli
 
 RUN_MARKERS = ("RETIRED", "STOPPED")
+
+
+def cmd_retire(a: argparse.Namespace) -> None:
+    _cfg, tdir, _ = task_paths(a.repo, a.task)
+    if not os.path.isdir(tdir):
+        die("%s does not exist; next: check the task name" % tdir)
+    if runs_for(a.repo, a.task):
+        die("task %s is still running; next: stop it first, then retire it" % a.task)
+    write_retired(tdir, a.reason)
+    print("retired %s: %s" % (a.task, a.reason))
 
 
 def write_retired(tdir: str, reason: str) -> None:
@@ -3371,7 +3391,12 @@ def main() -> None:
     p = add("report", "Print a compact (about 40 lines) summary of a run; reads only.")
     p.add_argument("--wt", help="worktree path when the run predates run-meta.json")
     p.add_argument("--branch", help="branch, to derive the worktree path")
+    p.add_argument("--expect-sha256", help="apply the node patch only if its sha256 equals this (the bytes a caller verified)")
     p.set_defaults(fn=cmd_report)
+
+    p = add("retire", "Mark an ended run RETIRED (handled; dropped from status).")
+    p.add_argument("--reason", required=True, help="why the run is retired")
+    p.set_defaults(fn=cmd_retire)
 
     p = add("commit", "Stage the changed files and make one signed commit; never pushes.")
     p.add_argument("-m", "--message", action="append", required=True, help="subject, then optional body paragraphs")
