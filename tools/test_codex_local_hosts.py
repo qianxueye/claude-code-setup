@@ -371,6 +371,19 @@ def test_status_exited_run_uses_cached_exit_then_local_launch_log(env):
     assert [r["task"] for r in env.cl.status_snapshot(session="sess-1")["runs"]] == ["t1"]
 
 
+def test_status_rerun_under_a_reused_task_name_is_running_not_the_old_exit(env):
+    env.cl.cmd_run(run_args(env))
+    _, tdir, _ = env.cl.task_paths("demo", "t1")
+    with open(os.path.join(tdir, "launch.log"), "a") as f:
+        f.write("local codex t1 exit=0 wt=/n dirty=1 end=%d\n" % (int(time.time()) - 7200))
+    rdir = "/Users/node/work/runs/t1"
+    write_cache(env, runs={rdir: {"alive": True, "pid": "4242", "exit": "", "size": 1, "changed": None, "missing": False, "seen_at": time.time()}})
+    r = next(r for r in snap(env)["runs"] if r["task"] == "t1")
+    assert (r["state"], r["exit"]) == ("running", None)
+    write_cache(env, runs={})
+    assert next(r for r in snap(env)["runs"] if r["task"] == "t1")["state"] == "running"
+
+
 def test_cmd_status_triggers_one_detached_refresh_and_never_calls_ssh(env, monkeypatch, capsys):
     popen = []
     monkeypatch.setattr(env.cl.subprocess, "Popen", lambda args, **kw: popen.append((args, kw)))

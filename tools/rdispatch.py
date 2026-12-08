@@ -57,7 +57,8 @@ FINAL = {"accepted", "handback", "refused", "orphaned"}
 LAUNCH_GRACE_SEC = 360  # above codex-local's 300 s ssh cap for the start step
 STEP_RE = r'^\{"type":"item\.completed","item":\{"id":"[^"]*","type":"(command_execution|file_change|mcp_tool_call|web_search)"'
 SPEC_KEYS = {"repo", "task", "pool", "provider", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
-             "base", "branch", "context", "rulings", "max_diff_lines", "repair_rounds", "max_rungs", "apply", "kind", "wave"}
+             "base", "branch", "context", "rulings", "max_diff_lines", "repair_rounds", "max_rungs", "apply", "kind", "wave",
+             "item", "dest"}
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$")
 
 
@@ -173,6 +174,9 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     for p in paths:
         if p.startswith("/") or ".." in p.split("/") or p in ("*", "**", "/"):
             raise Refuse("allowed path %r is absolute, climbs out, or allows everything" % p)
+    for k in ("item", "dest"):
+        if k in spec and (not isinstance(spec[k], str) or not spec[k].strip()):
+            raise Refuse("spec.%s must be a non-empty string (codex-local --%s)" % (k, k))
     if spec.get("wave"):
         raise Refuse("waves are not supported by rdispatch v1; wave members keep using codex-local.py run --wave")
     pool = spec.get("pool", "standard")
@@ -461,7 +465,7 @@ class Provider:
 
 def launch_failure_kind(rc: int, text: str) -> Optional[str]:
     """Infra kind of a failed codex-local launch, or None for a refusal; a timeout without ssh errors is local queueing, not a down node."""
-    if re.search(r"Codex runs active on|at or above its \d+ cores", text):
+    if re.search(r"Codex runs active on|at or above its \d+ cores|another `codex-local.py run` held", text):
         return "busy"
     if re.search(r"cannot reach host|shipping to|starting the run on|returned no home|ssh timed out", text):
         return "down"
@@ -589,6 +593,9 @@ class CodexProvider(Provider):
                "--model", att["model"], "--effort", att["effort"], "--host", node, "--no-wait",
                "--verify-file", vfile, "--verify-timeout", str(self.lim["verify_timeout_sec"]),
                "--verify-gate-sec", str(self.lim["verify_gate_sec"])]
+        for k in ("item", "dest"):
+            if att.get(k):
+                cmd += ["--" + k, att[k]]
         if seed:
             sfile = os.path.join(logdir, "seed.patch")
             with open(sfile, "wb") as f:
@@ -845,6 +852,7 @@ class Dispatcher:
                 if os.path.exists(os.path.join(self.run_dir(did), "ABORT")):
                     return self.final(st, "handback", "aborted by request", start)
                 att = {"dispatch": did, "n": n, "task": reuse or "%s-a%d" % (task, n), "reuse": bool(reuse), "repo": spec["repo"], "branch": spec["branch"],
+                       "item": spec.get("item"), "dest": spec.get("dest"),
                        "base_sha": base_sha, "provider": rung["provider"], "model": rung["model"], "effort": rung["effort"],
                        "tier": rung["tier"], "repair": repairs, "error": error, "hint": hint, "started": now_iso(self.clock())}
                 res = self.attempt(spec, att, context, seed, st)

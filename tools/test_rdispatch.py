@@ -309,6 +309,7 @@ def test_receipt_without_apply_points_at_the_patch(tmp_path):
 def test_launch_timeout_without_ssh_errors_is_busy_not_down():
     assert rd.launch_failure_kind(124, "item-gate: missing --item\nhost n1 has 2 of 2 Codex runs; waiting") == "busy"
     assert rd.launch_failure_kind(124, "cannot reach host n1") == "down"
+    assert rd.launch_failure_kind(2, "error: another `codex-local.py run` held /t/.slots.lock.n1 for 1050 s") == "busy"
     assert rd.launch_failure_kind(2, "unknown model x") is None
 
 
@@ -369,24 +370,29 @@ def test_launch_that_starts_no_run_leaves_its_record_for_the_retry(tmp_path, mon
     assert writes == [("put", "task-r-t-a1"), ("launch", "t-a1"), ("update", "task-r-t-a1"), ("launch", "t-a1")]
 
 
+class StartedCL:
+    """codex-local stand-in whose launch always reaches a started run."""
+    RECORDS_PY = "records.py"
+
+    def __init__(self, tmp_path):
+        self.tmp = tmp_path
+
+    def task_paths(self, repo, task):
+        return {}, str(self.tmp / task), str(self.tmp / ("task-%s.md" % task))
+
+    def task_rid(self, repo, task):
+        return "task-%s-%s" % (repo, task)
+
+    def records_store(self):
+        rec = argparse.Namespace(get_record=lambda con, rid: None, task_put=lambda *a, **k: None)
+        return rec, argparse.Namespace(close=lambda: None)
+
+    def load_meta(self, tdir):
+        return {"remote_dir": "/r/t-a1", "pid": 7, "gate_dir": "/r/.rdispatch"}
+
+
 def test_launch_past_its_deadline_is_not_killed_once_the_run_is_being_started(tmp_path, monkeypatch):
     events = []
-
-    class CL:
-        RECORDS_PY = "records.py"
-
-        def task_paths(self, repo, task):
-            return {}, str(tmp_path / task), str(tmp_path / ("task-%s.md" % task))
-
-        def task_rid(self, repo, task):
-            return "task-%s-%s" % (repo, task)
-
-        def records_store(self):
-            rec = argparse.Namespace(get_record=lambda con, rid: None, task_put=lambda *a, **k: None)
-            return rec, argparse.Namespace(close=lambda: None)
-
-        def load_meta(self, tdir):
-            return {"remote_dir": "/r/t-a1", "pid": 7, "gate_dir": "/r/.rdispatch"}
 
     class Popen:
         def __init__(self, cmd, **k):
@@ -405,11 +411,23 @@ def test_launch_past_its_deadline_is_not_killed_once_the_run_is_being_started(tm
     cfg = rd.load_config(os.path.join(str(tmp_path), "absent.json"))
     cfg["limits"]["launch_timeout_sec"] = 0
     prov = rd.CodexProvider(cfg, rd.Health(str(tmp_path / "h.json"), cfg["limits"], lambda: 0.0), lambda att: str(tmp_path))
-    prov._cl = CL()
+    prov._cl = StartedCL(tmp_path)
     monkeypatch.setattr(rd.subprocess, "Popen", Popen)
     att = {"dispatch": "d1", "n": 1, "task": "t-a1", "repo": "r", "branch": "b", "base_sha": "a" * 40, "model": "m", "effort": "high"}
     h = prov.launch(att, "n1", "body", "true", None)
     assert h["rdir"] == "/r/t-a1" and events == ["waited", "waited"]
+
+
+def test_launch_passes_the_queue_item_and_destination(tmp_path, monkeypatch):
+    cmds = []
+    monkeypatch.setattr(rd.subprocess, "Popen", lambda cmd, **k: cmds.append(cmd) or argparse.Namespace(wait=lambda timeout=None: 0))
+    cfg = rd.load_config(os.path.join(str(tmp_path), "absent.json"))
+    prov = rd.CodexProvider(cfg, rd.Health(str(tmp_path / "h.json"), cfg["limits"], lambda: 0.0), lambda att: str(tmp_path))
+    prov._cl = StartedCL(tmp_path)
+    att = {"dispatch": "d1", "n": 1, "task": "t-a1", "repo": "r", "branch": "b", "base_sha": "a" * 40, "model": "m", "effort": "high",
+           "item": "25.1", "dest": "#12"}
+    prov.launch(att, "n1", "body", "true", None)
+    assert cmds[0][cmds[0].index("--item"):][:4] == ["--item", "25.1", "--dest", "#12"]
 
 
 def test_ladder_reuses_the_task_name_after_a_launch_that_started_no_run(tmp_path):

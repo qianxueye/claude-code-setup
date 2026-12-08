@@ -324,7 +324,13 @@ def worktrees(repo_path: str) -> Dict[str, str]:
     return res
 
 
-def exit_line(cfg: Cfg, task: str, tdir: str, memo: Optional[Dict[str, Tuple[float, str]]] = None) -> str:
+def ended_before(line: str, since: float) -> bool:
+    """True when the line's end= stamp is older than `since` (an earlier run under the same task name)."""
+    m = re.search(r"\bend=(\d+)", line)
+    return bool(since and m and int(m.group(1)) < since)
+
+
+def exit_line(cfg: Cfg, task: str, tdir: str, memo: Optional[Dict[str, Tuple[float, str]]] = None, since: float = 0) -> str:
     pat = re.compile(r"local codex %s (?:exit=\d+|launcher-failed rc=-?\d+)[^\n]*" % re.escape(task))
     best = (-1.0, "")
     for p in [os.path.join(tdir, "launch.log")] + glob.glob(os.path.join(cfg["home"], "*.log")):
@@ -339,12 +345,19 @@ def exit_line(cfg: Cfg, task: str, tdir: str, memo: Optional[Dict[str, Tuple[flo
                     text = f.read()
                 if memo is not None:
                     memo[p] = (mtime, text)
-            hits = pat.findall(text)
+            hits = [h for h in pat.findall(text) if not ended_before(h, since)]
         except OSError:
             continue
         if hits and mtime >= best[0]:
             best = (mtime, hits[-1])
     return best[1]
+
+
+def started_epoch(meta: Dict[str, Any]) -> int:
+    try:
+        return calendar.timegm(time.strptime(meta.get("started") or "", "%Y-%m-%dT%H:%M:%SZ"))
+    except ValueError:
+        return 0
 
 
 def exit_code_of(line: str) -> Optional[int]:
@@ -1464,7 +1477,7 @@ def run_state(cfg: Cfg, task: str, tdir: str, running: List[Dict[str, str]],
     """State and exit code of a run, from the process list, stderr.log BLOCKED and the exit line."""
     if running:
         return ("running" if running[0]["phase"] == "codex" else "setup"), None
-    code = exit_code_of(exit_line(cfg, task, tdir, memo))
+    code = exit_code_of(exit_line(cfg, task, tdir, memo, since=started_epoch(load_meta(tdir))))
     if blocked_reason(tdir):
         return "blocked", code
     if code == 124:
@@ -3067,20 +3080,19 @@ def host_status_entry(repo: str, task: str, cfg: Cfg, tdir: str, meta: Dict[str,
     if session is not None and meta.get("claude_session") != session:
         return None
     host, rdir = meta.get("host"), meta.get("remote_dir") or ""
-    try:
-        started_ts = calendar.timegm(time.strptime(meta.get("started") or "", "%Y-%m-%dT%H:%M:%SZ"))
-    except ValueError:
-        started_ts = 0
-    line = exit_line(cfg, task, tdir, memo)
+    started_ts = started_epoch(meta)
     ent = (cache["hosts"].get(host) or {})
     rs = (ent.get("runs") or {}).get(rdir) or {}
     summ = summaries.get(host) or {"state": "unknown"}
+    # A live node process wins over any exit line: a reused task name leaves the earlier run's line in the logs.
+    live = summ["state"] == "ok" and rs.get("alive") is True and (not meta.get("pid") or str(rs.get("pid")) == str(meta.get("pid")))
+    line = "" if live else exit_line(cfg, task, tdir, memo, since=started_ts)
     code: Optional[int] = None
     end: Optional[int] = None
     dirty: Optional[int] = None
     if line:
         code, end, dirty = exit_of_line(line)
-    elif rs.get("exit"):
+    elif rs.get("exit") and not live and not ended_before(rs["exit"], started_ts):
         code, end, dirty = exit_of_line(rs["exit"])
         line = rs["exit"]
     if line:
