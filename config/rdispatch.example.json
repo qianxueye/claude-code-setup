@@ -95,6 +95,11 @@
      "01:00-04:00",
      "06:00-10:00"
     ]
+   },
+   "limits": {
+    "max_turns": null,
+    "timeout_sec": 1800,
+    "repair_rounds": 1
    }
   },
   "local-llm": {
@@ -108,7 +113,7 @@
     "port": 18080
    },
    "limits": {
-    "max_turns": 40,
+    "max_turns": null,
     "timeout_sec": 1800,
     "repair_rounds": 1
    },
