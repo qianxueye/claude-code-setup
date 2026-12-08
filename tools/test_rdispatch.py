@@ -299,6 +299,12 @@ def test_receipt_is_truncated(tmp_path):
     assert lines[0].startswith("rdispatch d") and "ACCEPTED" in lines[0]
 
 
+def test_receipt_without_apply_points_at_the_patch(tmp_path):
+    d, prov, cfg = make(tmp_path, [{"verify_rc": 0}])
+    st = d.run(spec(cfg, apply=False), resolve)
+    assert st["status"] == "accepted" and "git apply" in st["receipt"] and "codex-local.py commit" not in st["receipt"]
+
+
 def test_compressed_error_and_fingerprint():
     err = rd.compress_error(FAIL_LOG * 50, 600)
     assert len(err) <= 600 and "assert 41 == 42" in err

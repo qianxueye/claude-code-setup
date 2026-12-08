@@ -1060,7 +1060,11 @@ def receipt(st: Dict[str, Any], res: Optional[Dict[str, Any]], lim: Dict[str, An
             L.append("verify tail:")
             L += [cut("  " + x) for x in res["verify_tail"]]
         L.append(cut("result: %s; patch %s" % (res.get("applied"), res.get("patch"))))
-        L.append("next: review the hunks, then codex-local.py commit %s --repo %s -m ... (or discard)" % (res["task"], st["spec"]["repo"]))
+        if st["spec"].get("apply", True):
+            L.append("next: review the hunks, then codex-local.py commit %s --repo %s -m ... (or discard)" % (res["task"], st["spec"]["repo"]))
+        else:
+            L.append(cut("next: the run is retired; to use the change, git apply %s on a branch at %s (or discard)"
+                         % (res.get("patch"), str(st.get("base_sha") or st["spec"]["base"])[:12])))
     elif st["status"] == "handback":
         lp = next((a.get("patch") for a in reversed(atts) if a.get("patch")), None)
         L.append(cut("handback: Claude takes it over; last failed patch %s" % (lp or "-")))
