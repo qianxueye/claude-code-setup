@@ -113,7 +113,7 @@ ssh <节点> 'mkdir -p ~/.codex && test ! -e ~/.codex/AGENTS.md' && scp config/c
 Codex 以外的模型（例如 DeepSeek）在节点上由 pi 运行。`codex-local.py run --host <节点> --engine pi` 在节点上调用 `pi-exec.py`；它接受 `codex exec` 的参数，输出 Codex 格式的事件，所以收取、验收和状态命令都不用改。
 
 - 只在 macOS 节点上运行：pi 本身没有沙箱，`pi-exec.py` 用 `sandbox-exec` 把写入限制在 Codex 的可写目录、`/tmp` 和 `$TMPDIR` 内（与 Codex 的 workspace-write 相同），并禁止读取任何 `~/.<名称>/api_key`。没有 `sandbox-exec` 时以退出码 70 拒绝运行。
-- 密钥：每个 provider 一个文件 `~/.<provider>/api_key`，权限 0600。`pi-exec.py` 读取后只传给 pi（环境变量 `<PROVIDER>_API_KEY`），沙箱禁止 pi 及其子进程读这个目录。密钥出现在事件、最后消息或 stderr 里时替换为 `[redacted]`；出现在检出的改动里时，重置检出，以退出码 3 结束。
+- 密钥：每个 provider 一个文件 `~/.<provider>/api_key`，权限 0600，沙箱禁止 pi 及其子进程读这个目录。`pi-exec.py` 读取密钥后只留在自己的进程里：它在 127.0.0.1 上为本次运行开一个代理，把 pi 的模型配置指向这个代理，并给 pi 一个随机令牌代替密钥。代理只转发带这个令牌的 `POST /chat/completions`（其他请求回 401 或 403），转发时换上真正的密钥；上游地址取自 pi 自带的模型数据，沙箱写不到。pi 的环境里没有任何 `*_API_KEY` 变量，所以 pi 启动的命令读不到密钥。令牌写在本次运行的 pi 配置目录里，沙箱内的命令能读到，它只在本次运行期间对这个代理有效。代理日志 `pi-proxy.log` 只记方法、路径、请求头名称和状态码。密钥出现在事件、最后消息或 stderr 里时替换为 `[redacted]`；出现在检出的改动里时，重置检出，以退出码 3 结束。
 - pi 在 JSON 模式下请求失败也返回 0，`pi-exec.py` 按最后一条模型消息的 `stopReason` 判定：`error`、`aborted`、`length` 或没有消息都算失败（退出码 1），错误文字写进 stderr，派工器据此区分 API 故障。
 - 节点上的 `~/.codex/AGENTS.md` 也作为追加的系统提示传给 pi。
 - pi 不认识的 provider（例如自建的 OpenAI 兼容服务）由 rdispatch 在每次运行前写入的模型文件定义：`<work_root>/.rdispatch/<任务名>.pi-models.json`，内容是 pi `models.json` 的格式。`pi-exec.py` 把它复制进本次运行的 pi 配置目录；有这个文件时可以没有密钥文件。运行结束时 rdispatch 删除它。
@@ -124,7 +124,7 @@ Codex 以外的模型（例如 DeepSeek）在节点上由 pi 运行。`codex-loc
 mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > package.json && npm install --ignore-scripts --save-exact @earendil-works/pi-coding-agent@<版本>
 ```
 
-然后把 `tools/pi-exec.py` 复制到节点的 `~/pi-cli/pi-exec.py`（`chmod 0755`），在 `codex-local.hosts.json` 的节点条目里加 `"pi": "~/pi-cli/pi-exec.py"`。`pi-exec.py` 默认使用同目录下的 `node_modules/.bin/pi`，也可以用 `PI_EXEC_BIN` 指定。
+然后把 `tools/pi-exec.py` 复制到节点的 `~/pi-cli/pi-exec.py`（`chmod 0755`），在 `codex-local.hosts.json` 的节点条目里加 `"pi": "~/pi-cli/pi-exec.py"`。`pi-exec.py` 默认使用同目录下的 `node_modules/.bin/pi`，也可以用 `PI_EXEC_BIN` 指定；代理的上游地址总是从同目录下 `node_modules` 里 pi 的模型数据读取。
 
 ### 注册 main-merge-guard 和 role-autoregister
 

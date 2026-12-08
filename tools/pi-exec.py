@@ -1,23 +1,33 @@
 #!/usr/bin/env python3
 """Run pi in place of `codex exec` on a build node: same arguments and output files, pi's JSON events rewritten as Codex events.
 
-Writes stay in the Codex writable roots plus /tmp and $TMPDIR, no ~/.<name>/api_key is readable, and the provider key is scrubbed
-from every output; pi exits 0 in JSON mode even when the request failed, so the last assistant message decides. See README "pi 节点".
+Writes stay in the Codex writable roots plus /tmp and $TMPDIR and no ~/.<name>/api_key is readable; the key stays in this process, whose
+local proxy adds it to pi's requests. pi exits 0 in JSON mode even when the request failed, so the last assistant message decides. See README "pi 节点".
 """
 import argparse
+import hmac
+import http.client
+import http.server
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
+import ssl
 import subprocess
 import sys
 import threading
+import urllib.parse
 import uuid
 
 THINKING = {"none": "off"}  # Codex effort name -> pi thinking level; the other names are the same in both
 ENV_EXIT = 70  # codex-local and rdispatch read 70 as an environment failure (node cooldown), never as a model failure
 TOOL_TEXT = 4000
+UPSTREAM_TIMEOUT = 900  # plain configuration: seconds the proxy waits on a silent upstream socket (a long reasoning stretch)
+PROXY_PATH = "/chat/completions"  # the only request the proxy forwards; anything else gets 403
+HOP = {"host", "authorization", "connection", "keep-alive", "proxy-connection", "proxy-authorization", "te", "trailer",
+       "transfer-encoding", "upgrade", "content-length", "accept-encoding"}
 
 
 def die_env(msg: str) -> None:
@@ -60,6 +70,77 @@ def text_of(result) -> str:
     return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
 
 
+def upstream_of(provider: str) -> str:
+    """The provider's https base URL from pi's bundled model data, which sandboxed runs cannot write."""
+    data = os.path.join(os.path.dirname(os.path.realpath(__file__)), "node_modules", "@earendil-works", "pi-ai", "dist", "providers", "data",
+                        provider + ".json")
+    try:
+        with open(data, encoding="utf-8") as f:
+            urls = {m.get("baseUrl") for api in json.load(f).values() for m in api.values() if m.get("provider") == provider}
+    except (OSError, ValueError, AttributeError) as e:
+        die_env("cannot read pi's model data for %s: %s" % (provider, e.__class__.__name__))
+    if len(urls) != 1 or urllib.parse.urlsplit(next(iter(urls)) or "").scheme != "https":
+        die_env("pi's model data for %s has no single https base URL" % provider)
+    return urls.pop()
+
+
+def start_proxy(upstream: str, key: str, token: str, log):
+    """Local proxy: forwards a request bearing the run token to the upstream with the real key; the key never enters pi's environment."""
+    up = urllib.parse.urlsplit(upstream)
+
+    class Relay(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"  # close-delimited replies, so a streamed body needs no re-chunking
+
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            self.relay()
+
+        def do_POST(self):
+            self.relay()
+
+        def relay(self):
+            status = 401
+            try:
+                if not hmac.compare_digest(self.headers.get("Authorization", "").encode(), ("Bearer " + token).encode()):
+                    return self.send_error(401)
+                status = 403
+                if self.command != "POST" or self.path != PROXY_PATH:
+                    return self.send_error(403)
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                hdrs = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+                hdrs.update({"Authorization": "Bearer " + key, "Host": up.netloc, "Accept-Encoding": "identity", "Content-Length": str(len(body))})
+                conn = http.client.HTTPSConnection(up.hostname, up.port or 443, context=ssl.create_default_context(), timeout=UPSTREAM_TIMEOUT)
+                conn.request("POST", up.path.rstrip("/") + self.path, body, hdrs)
+                r = conn.getresponse()
+                status = r.status
+                self.send_response(r.status, r.reason)
+                for k, v in r.getheaders():
+                    if k.lower() not in HOP:
+                        self.send_header(k, v)
+                self.end_headers()
+                for chunk in iter(lambda: r.read1(65536), b""):
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                conn.close()
+            except (OSError, ValueError, http.client.HTTPException) as e:
+                status = "%s %s" % (status, e.__class__.__name__)
+                if status.startswith(("401", "403")):
+                    return
+                try:
+                    self.send_error(502)
+                except OSError:
+                    pass
+            finally:
+                log.write("%s %s [%s] -> %s\n" % (self.command, self.path, ",".join(sorted(k.lower() for k in self.headers.keys())), status))
+                log.flush()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Relay)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
 def git(cwd: str, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", cwd] + list(args), capture_output=True, timeout=300)
 
@@ -98,7 +179,21 @@ def main() -> int:
     roots = sorted({os.path.realpath(os.path.expanduser(r)) for r in roots + [a.cwd, "/tmp", os.environ.get("TMPDIR") or "/tmp"]})
     agent_dir = os.path.join(rdir, "pi-agent")
     os.makedirs(agent_dir, exist_ok=True)
-    if has_models:
+    proxy = None
+    if key:
+        token = secrets.token_hex(32)  # hex: pi reads a leading $ or ! in apiKey as an env name or a command
+        try:
+            proxy = start_proxy(upstream_of(provider), key, token, open(os.path.join(rdir, "pi-proxy.log"), "a", encoding="utf-8"))
+        except OSError as e:
+            die_env("cannot start the key proxy: %s" % e.__class__.__name__)
+        doc = {"providers": {}}
+        if has_models:
+            with open(models, encoding="utf-8") as f:
+                doc = json.load(f)
+        doc["providers"][provider] = dict(doc["providers"].get(provider) or {}, baseUrl="http://127.0.0.1:%d" % proxy.server_address[1], apiKey=token)
+        with open(os.path.join(agent_dir, "models.json"), "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+    elif has_models:
         shutil.copyfile(models, os.path.join(agent_dir, "models.json"))
     effort = a.cfg.get("model_reasoning_effort", "high").strip("'\"")
     cmd = ["/usr/bin/sandbox-exec", "-p", profile(roots, os.path.realpath(os.path.dirname(keyfile)), os.path.realpath(os.path.expanduser("~"))), pi,
@@ -107,9 +202,8 @@ def main() -> int:
     if os.path.isfile(standing):
         cmd += ["--append-system-prompt", standing]
     cmd.append("Carry out the task given above.")
-    env = dict(os.environ, PI_CODING_AGENT_DIR=agent_dir, PI_SKIP_VERSION_CHECK="1")
-    if key:
-        env[re.sub(r"[^A-Z0-9]", "_", provider.upper()) + "_API_KEY"] = key
+    env = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}  # pi's bash tool hands its whole environment to every command
+    env.update(PI_CODING_AGENT_DIR=agent_dir, PI_SKIP_VERSION_CHECK="1")
     prompt = sys.stdin.buffer.read()
     head = git(a.cwd, "rev-parse", "HEAD").stdout.decode().strip()
 
@@ -177,6 +271,8 @@ def main() -> int:
                 sys.stderr.write(scrub("pi: retry %s/%s: %s\n" % (ev.get("attempt"), ev.get("maxAttempts"), ev.get("errorMessage"))))
     rc = proc.wait()
     t.join(5)
+    if proxy:
+        proxy.shutdown()
     emit({"type": "turn.completed", "usage": dict(tot, cost_usd=round(cost, 6))})
 
     final = ""
