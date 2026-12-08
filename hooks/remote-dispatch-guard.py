@@ -78,7 +78,7 @@ HEREDOC_RE = re.compile(r"<<(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|(\w+))")
 
 def command_lines(cmd):
     """Turn newlines outside quotes into `;` and drop heredoc bodies, so each line is its own command."""
-    out, i, n, quote, pending = [], 0, len(cmd), "", []
+    out, i, n, quote, pending, esc = [], 0, len(cmd), "", [], -1
     while i < n:
         c = cmd[i]
         if quote:
@@ -91,6 +91,7 @@ def command_lines(cmd):
         elif c == "\\" and i + 1 < n:
             out.append(c + cmd[i + 1] if cmd[i + 1] != "\n" else " ")
             i += 1
+            esc = i
         elif c in "'\"":
             quote = c
             out.append(c)
@@ -99,7 +100,7 @@ def command_lines(cmd):
             pending.append((bool(m.group(1)), m.group(2) or m.group(3) or m.group(4)))
             out.append(m.group(0))
             i = m.end() - 1
-        elif c == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|()"):
+        elif c == "#" and (i == 0 or (cmd[i - 1] in " \t\n;&|()" and esc != i - 1)):
             j = cmd.find("\n", i)
             i = (n if j < 0 else j) - 1
         elif c == "\n":

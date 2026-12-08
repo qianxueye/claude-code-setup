@@ -191,7 +191,8 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p.strip() for p in paths):
         raise Refuse("spec.allowed_write_paths is required: a non-empty list of repo-relative paths, dir/ prefixes or globs")
     for p in paths:
-        if p.startswith("/") or ".." in p.split("/") or re.fullmatch(r"[*/]+", p):
+        if p.startswith("/") or ".." in p.split("/") or re.fullmatch(r"[*/]+", p) or \
+                (any(c in p for c in "*?[") and fnmatch.fnmatchcase("a", p) and fnmatch.fnmatchcase("z/q.y", p)):
             raise Refuse("allowed path %r is absolute, climbs out, or allows everything" % p)
     for k in ("item", "dest"):
         if k in spec and (not isinstance(spec[k], str) or not spec[k].strip() or "\0" in spec[k]):
@@ -252,7 +253,8 @@ def patch_files(patch: str) -> List[Dict[str, Any]]:
     for line in patch.splitlines():
         if line.startswith("diff --git "):
             m = re.match(r'^diff --git "?a/(.+?)"? "?b/(.+?)"?$', line)
-            cur = {"paths": [m.group(1), m.group(2)] if m else [line[11:]], "add": 0, "del": 0, "binary": False, "lines": []}
+            cur = {"paths": [m.group(1), m.group(2)] if m else [line[11:]], "add": 0, "del": 0, "binary": False, "lines": [],
+                   "quoted": '"' in line[11:]}
             files.append(cur)
             in_hunk = False
             continue
@@ -264,6 +266,7 @@ def patch_files(patch: str) -> List[Dict[str, Any]]:
             m = re.match(r"^(?:rename|copy) (?:from|to) (.+)$", line)
             if m:
                 cur["paths"].append(m.group(1))
+                cur["quoted"] = cur["quoted"] or m.group(1).startswith('"')
             if line.startswith("GIT binary patch") or line.startswith("Binary files"):
                 cur["binary"] = True
             continue
@@ -293,7 +296,8 @@ def path_allowed(path: str, patterns: List[str]) -> bool:
 def check_patch(patch: str, allowed: List[str], max_lines: int) -> Dict[str, Any]:
     files = patch_files(patch)
     changed = sorted({p for f in files for p in f["paths"]})
-    outside = [p for p in changed if not path_allowed(p, allowed)]
+    quoted = {p for f in files if f["quoted"] for p in f["paths"]}  # git C-quoted the name: its exact bytes are unknown here
+    outside = [p for p in changed if p in quoted or not path_allowed(p, allowed)]
     size = sum(f["add"] + f["del"] for f in files)
     res = {"files": changed, "outside": outside, "size": size, "add": sum(f["add"] for f in files),
            "del": sum(f["del"] for f in files), "ok": True, "reason": ""}
