@@ -67,9 +67,9 @@ class Refuse(Exception):
 class InfraError(Exception):
     """Node, network or API trouble: cool down and move, never an escalation."""
 
-    def __init__(self, kind: str, node: str, detail: str):
+    def __init__(self, kind: str, node: str, detail: str, reusable: bool = False):
         super().__init__("%s on %s: %s" % (kind, node, detail))
-        self.kind, self.node, self.detail = kind, node, detail
+        self.kind, self.node, self.detail, self.reusable = kind, node, detail, reusable
 
 
 # ---------------------------------------------------------------- config and state
@@ -566,11 +566,20 @@ class CodexProvider(Provider):
         cfg_repo, tdir, tfile = cl.task_paths(repo, task)
         rid = cl.task_rid(repo, task)
         rec_mod, con = cl.records_store()
-        if rec_mod.get_record(con, rid) or os.path.exists(tdir):
+        rec = rec_mod.get_record(con, rid)
+        if os.path.exists(tdir) or (rec and not att.get("reuse")):
             raise Refuse("record %s or %s already exists; pick a new spec.task" % (rid, tdir))
-        rec_mod.task_put(con, rid, body, os.environ.get("RECORDS_ACTOR") or "rdispatch", "rdispatch %s" % att["dispatch"],
-                         path=tfile, repo=repo, task=task)
-        con.close()
+        if rec:  # an earlier attempt of this dispatch wrote it, then its launch started no run
+            con.close()
+            r = subprocess.run([PY, cl.RECORDS_PY, "task-update", rid, "--body-file", "-", "--reason", "rdispatch %s retry" % att["dispatch"]],
+                               input=body, text=True, capture_output=True, timeout=120,
+                               env=dict(os.environ, RECORDS_ACTOR=os.environ.get("RECORDS_ACTOR") or "rdispatch"))
+            if r.returncode:
+                raise Refuse("records.py task-update %s failed: %s" % (rid, (r.stderr or r.stdout).strip()[-200:]))
+        else:
+            rec_mod.task_put(con, rid, body, os.environ.get("RECORDS_ACTOR") or "rdispatch", "rdispatch %s" % att["dispatch"],
+                             path=tfile, repo=repo, task=task)
+            con.close()
         logdir = self.logdir_of(att)
         vfile = os.path.join(logdir, "verify.sh")
         with open(vfile, "w", encoding="utf-8") as f:
@@ -599,7 +608,8 @@ class CodexProvider(Provider):
             last = (text.strip().splitlines() or ["rc=%d" % rc])[-1]
             kind = launch_failure_kind(rc, text)
             if kind:
-                raise InfraError(kind, node, last if rc != 124 else "launch timed out after %ds: %s" % (self.lim["launch_timeout_sec"], last))
+                raise InfraError(kind, node, last if rc != 124 else "launch timed out after %ds: %s" % (self.lim["launch_timeout_sec"], last),
+                                 reusable=not meta.get("remote_dir") and not os.path.exists(tdir))
             raise Refuse("codex-local refused the launch: %s" % last[:300])
         return {"node": node, "task": task, "repo": repo, "tdir": tdir, "rdir": meta["remote_dir"], "pid": meta["pid"],
                 "base_sha": meta.get("base_sha") or att["base_sha"], "gate": meta["gate_dir"] + "/" + task,
@@ -811,6 +821,7 @@ class Dispatcher:
                 context: List[str], start: float) -> Dict[str, Any]:
         did = st["id"]
         hint, n, rungs = "", 0, 0
+        reuse: Optional[str] = None  # task name whose launch started no run; its record is reused, not left open
         i = 0
         last: Dict[str, Any] = {}
         while i < len(ladder) and rungs < spec["max_rungs"]:
@@ -823,10 +834,11 @@ class Dispatcher:
                 n += 1
                 if os.path.exists(os.path.join(self.run_dir(did), "ABORT")):
                     return self.final(st, "handback", "aborted by request", start)
-                att = {"dispatch": did, "n": n, "task": "%s-a%d" % (task, n), "repo": spec["repo"], "branch": spec["branch"],
+                att = {"dispatch": did, "n": n, "task": reuse or "%s-a%d" % (task, n), "reuse": bool(reuse), "repo": spec["repo"], "branch": spec["branch"],
                        "base_sha": base_sha, "provider": rung["provider"], "model": rung["model"], "effort": rung["effort"],
                        "tier": rung["tier"], "repair": repairs, "error": error, "hint": hint, "started": now_iso(self.clock())}
                 res = self.attempt(spec, att, context, seed, st)
+                reuse = res.get("reuse_task")
                 st.pop("current", None)
                 st["attempts"].append({k: v for k, v in res.items() if k not in ("patch_bytes", "patch_text")})
                 self.save(st)
@@ -963,6 +975,8 @@ class Dispatcher:
             return res
         except InfraError as e:
             self.health.fail(e.node, e.kind, e.detail)
+            if not h and e.reusable:
+                res["reuse_task"] = att["task"]
             if h:
                 with contextlib.suppress(Exception):
                     if e.kind in ("lost",):

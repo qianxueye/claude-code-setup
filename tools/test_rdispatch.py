@@ -59,7 +59,7 @@ class FakeProvider(rd.Provider):
         self.bodies.append(body)
         self.seeds.append(seed)
         if o.get("launch_infra"):
-            raise rd.InfraError(o["launch_infra"], node, "scripted")
+            raise rd.InfraError(o["launch_infra"], node, "scripted", reusable=o.get("reusable", False))
         return {"o": o, "polls": 0, "gated": None, "aborted": None, "node": node, "logdir": None}
 
     def poll(self, h):
@@ -310,6 +310,61 @@ def test_launch_timeout_without_ssh_errors_is_busy_not_down():
     assert rd.launch_failure_kind(124, "item-gate: missing --item\nhost n1 has 2 of 2 Codex runs; waiting") == "busy"
     assert rd.launch_failure_kind(124, "cannot reach host n1") == "down"
     assert rd.launch_failure_kind(2, "unknown model x") is None
+
+
+def test_launch_that_starts_no_run_leaves_its_record_for_the_retry(tmp_path, monkeypatch):
+    writes, existing = [], {}
+
+    class Rec:
+        def get_record(self, con, rid):
+            return existing.get(rid)
+
+        def task_put(self, con, rid, *a, **k):
+            writes.append(("put", rid))
+            existing[rid] = {"record_id": rid}
+
+    class Con:
+        def close(self):
+            pass
+
+    class CL:
+        RECORDS_PY = "records.py"
+
+        def task_paths(self, repo, task):
+            return {}, str(tmp_path / task), str(tmp_path / ("task-%s.md" % task))
+
+        def task_rid(self, repo, task):
+            return "task-%s-%s" % (repo, task)
+
+        def records_store(self):
+            return Rec(), Con()
+
+        def load_meta(self, tdir):
+            return {}
+
+    def run(cmd, **k):
+        writes.append(("update", cmd[3]) if "task-update" in cmd else ("launch", cmd[3]))
+        return argparse.Namespace(returncode=0 if "task-update" in cmd else 124)
+
+    cfg = rd.load_config(os.path.join(str(tmp_path), "absent.json"))
+    prov = rd.CodexProvider(cfg, rd.Health(str(tmp_path / "h.json"), cfg["limits"], lambda: 0.0), lambda att: str(tmp_path))
+    prov._cl = CL()
+    monkeypatch.setattr(rd.subprocess, "run", run)
+    att = {"dispatch": "d1", "n": 1, "task": "t-a1", "repo": "r", "branch": "b", "base_sha": "a" * 40, "model": "m", "effort": "high"}
+    with pytest.raises(rd.InfraError) as e:
+        prov.launch(att, "n1", "body", "true", None)
+    assert e.value.reusable and e.value.kind == "busy"
+    with pytest.raises(rd.InfraError):
+        prov.launch(dict(att, n=2, reuse=True), "n2", "body", "true", None)
+    with pytest.raises(rd.Refuse):
+        prov.launch(dict(att, n=3), "n3", "body", "true", None)
+    assert writes == [("put", "task-r-t-a1"), ("launch", "t-a1"), ("update", "task-r-t-a1"), ("launch", "t-a1")]
+
+
+def test_ladder_reuses_the_task_name_after_a_launch_that_started_no_run(tmp_path):
+    d, prov, cfg = make(tmp_path, [{"launch_infra": "busy", "reusable": True}, {"verify_rc": 0}])
+    st = d.run(spec(cfg, task="t"), resolve)
+    assert st["status"] == "accepted" and [a["task"] for a in st["attempts"]] == ["t-a1", "t-a1"]
 
 
 def test_compressed_error_and_fingerprint():
