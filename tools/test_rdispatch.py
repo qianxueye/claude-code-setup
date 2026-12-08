@@ -154,6 +154,7 @@ def test_check_patch_refuses_outside_paths_and_rename_sources():
     ren = "diff --git a/src/old.py b/tests/new.py\nsimilarity index 100%\nrename from src/old.py\nrename to tests/new.py\n"
     c = rd.check_patch(ren, ["tests/"], 800)
     assert c["reason"] == "path_violation" and c["outside"] == ["src/old.py"]
+    assert rd.path_allowed("tests/a/b.py", ["tests/a"]) and not rd.path_allowed("tests/ab.py", ["tests/a"])
 
 
 def test_diff_cap_counts_hunk_lines_only():
@@ -329,6 +330,7 @@ def test_overlap_detects_shared_paths():
     assert rd.paths_overlap(["tests/"], ["tests/test_x.py"])
     assert rd.paths_overlap(["src/*.py"], ["src/a.py"])
     assert not rd.paths_overlap(["tests/a/"], ["tests/b/"])
+    assert rd.paths_overlap(["tests/a"], ["tests/a/b.py"]) and not rd.paths_overlap(["tests/a"], ["tests/ab.py"])
 
 
 # ---------------------------------------------------------------- engine flags

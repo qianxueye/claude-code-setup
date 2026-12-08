@@ -273,7 +273,7 @@ ssh <节点> 'mkdir -p ~/.codex && test ! -e ~/.codex/AGENTS.md' && scp config/c
 EOF
 ```
 
-- 必填：`goal`、`allowed_write_paths`、`verify_cmd`、`base`、`branch`。`allowed_write_paths` 是仓库内的相对路径、`目录/` 前缀或 glob，不能是绝对路径，不能含 `..`，也不能是 `*` 或 `**`。不填 `repo` 时取配置里的 `default_repo`。
+- 必填：`goal`、`allowed_write_paths`、`verify_cmd`、`base`、`branch`。`allowed_write_paths` 的每一项是仓库内的相对路径或 glob；不含通配符的路径同时覆盖它下面的所有文件。不能是绝对路径，不能含 `..`，也不能是 `*` 或 `**`。不填 `repo` 时取配置里的 `default_repo`。
 - 可选：`pool`（`fast`、`standard`、`astra`）、`steps`、`context`（`{"interfaces": [路径], "slices": [{"path": 路径, "lines": "A-B"}]}`）、`timeout_sec`、`max_turns`、`max_diff_lines`、`repair_rounds`、`max_rungs`、`apply`（默认 true，验收通过后把补丁应用到本地 worktree）。
 - 退出码：0 表示通过；3 表示交回主会话；2 表示规格不合格或环境不允许，没有派工。`run --dry-run` 只打印任务正文和模型梯级。
 - 其他子命令：`status [--all]`、`receipt <id>`、`ack <id>`（接手交回的任务后确认）、`abort <id>`、`reap [<id>]`（派工进程已经不在时收尾）。

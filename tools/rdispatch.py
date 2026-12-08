@@ -245,7 +245,7 @@ def path_allowed(path: str, patterns: List[str]) -> bool:
         elif any(c in pat for c in "*?["):
             if fnmatch.fnmatchcase(path, pat):
                 return True
-        elif path == pat:
+        elif path == pat or path.startswith(pat + "/"):
             return True
     return False
 
@@ -272,7 +272,7 @@ def paths_overlap(a: List[str], b: List[str]) -> List[str]:
     for x in a:
         for y in b:
             xs, ys = x.rstrip("*"), y.rstrip("*")
-            if x == y or (x.endswith("/") and y.startswith(x)) or (y.endswith("/") and x.startswith(y)) \
+            if x == y or y.startswith(x.rstrip("/") + "/") or x.startswith(y.rstrip("/") + "/") \
                     or fnmatch.fnmatchcase(x, y) or fnmatch.fnmatchcase(y, x) or (xs and ys and (xs.startswith(ys) or ys.startswith(xs))
                                                                                   and ("*" in x or "*" in y)):
                 out.append("%s ~ %s" % (x, y))
