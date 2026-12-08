@@ -46,6 +46,7 @@
 - `work-owed-watch.py`、`work_sources/gh_queue.py`：欠账守卫的报告生成器和一个示例工作来源（`gh` 加队列文件）。
 - `wave.py`：wave 的分拣、集成、验证和状态，见下文「Wave」。`rdispatch.py run` 的规格带 `wave` 时，把分支登记为成员。
 - `codex-stall-watch.py`：Codex 卡住时发现并处理。
+- `pi-exec.py`：节点上代替 `codex exec` 运行 pi，用于 Codex 以外的模型，见下文「pi 节点」。
 - `rdispatch.py`：远程派工的统一入口，包在 `codex-local.py run --host` 外面，自己做验收，只交回一张简短回执，见下文「远程派工 rdispatch」。
 - `node-check.py`：在空闲的构建节点上跑定向测试、预检和前端检查。节点名用 `NODE_CHECK_NODES`（逗号分隔）、本机名用 `NODE_CHECK_LOCAL` 设定。
   - 每次运行在同步前清理该节点的工作目录：删除闲置超过 `NODE_CHECK_WT_IDLE_HOURS`（默认 12）小时的目录；剩余空间低于 `NODE_CHECK_WT_MIN_FREE_GB`（默认 100）GB 时，从最久未用的开始删。当前运行和其他运行正在用的目录不删。
@@ -106,6 +107,23 @@ ssh <节点> 'mkdir -p ~/.codex && test ! -e ~/.codex/AGENTS.md' && scp config/c
 两条命令只在目标文件还不存在时复制；目标已存在时不复制，并以非零状态退出。这时先备份原文件（例如 `cp -p ~/.codex/AGENTS.md ~/.codex/AGENTS.md.bak`），把其中要保留的规则合并进新文件，再替换。
 
 装好后用 `shasum -a 256` 核对各主机上的副本与仓库里的文件一致。`config/codex/AGENTS.md` 更新后，每台主机都要按同样的方法重新装一次：先备份旧文件，再替换。
+
+### pi 节点
+
+Codex 以外的模型（例如 DeepSeek）在节点上由 pi 运行。`codex-local.py run --host <节点> --engine pi` 在节点上调用 `pi-exec.py`；它接受 `codex exec` 的参数，输出 Codex 格式的事件，所以收取、验收和状态命令都不用改。
+
+- 只在 macOS 节点上运行：pi 本身没有沙箱，`pi-exec.py` 用 `sandbox-exec` 把写入限制在 Codex 的可写目录内。没有 `sandbox-exec` 时以退出码 70 拒绝运行。
+- 密钥：每个 provider 一个文件 `~/.<provider>/api_key`，权限 0600。`pi-exec.py` 读取后只传给 pi（环境变量 `<PROVIDER>_API_KEY`），沙箱禁止 pi 及其子进程读这个目录。密钥出现在事件、最后消息或 stderr 里时替换为 `[redacted]`；出现在检出的改动里时，重置检出，以退出码 3 结束。
+- pi 在 JSON 模式下请求失败也返回 0，`pi-exec.py` 按最后一条模型消息的 `stopReason` 判定：`error`、`aborted`、`length` 或没有消息都算失败（退出码 1），错误文字写进 stderr，派工器据此区分 API 故障。
+- 节点上的 `~/.codex/AGENTS.md` 也作为追加的系统提示传给 pi。
+
+安装（在节点上；版本号写成你核对过的版本）：
+
+```bash
+mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > package.json && npm install --ignore-scripts --save-exact @earendil-works/pi-coding-agent@<版本>
+```
+
+然后把 `tools/pi-exec.py` 复制到节点的 `~/pi-cli/pi-exec.py`（`chmod 0755`），在 `codex-local.hosts.json` 的节点条目里加 `"pi": "~/pi-cli/pi-exec.py"`。`pi-exec.py` 默认使用同目录下的 `node_modules/.bin/pi`，也可以用 `PI_EXEC_BIN` 指定。
 
 ### 注册 main-merge-guard 和 role-autoregister
 
@@ -261,7 +279,7 @@ ssh <节点> 'mkdir -p ~/.codex && test ! -e ~/.codex/AGENTS.md' && scp config/c
 
 ## 远程派工 rdispatch
 
-`tools/rdispatch.py` 把一次编码任务派到构建节点上的模型，由派工器自己验收，主会话只收到一张简短回执。派工引擎仍是 `codex-local.py`：rdispatch 只给 `run --host` 加了 `--verify-file` 和 `--seed-patch` 两个参数；不带这两个参数时，节点上的 `run.sh` 与原来逐字节相同。
+`tools/rdispatch.py` 把一次编码任务派到构建节点上的模型，由派工器自己验收，主会话只收到一张简短回执。派工引擎仍是 `codex-local.py`：rdispatch 只给 `run --host` 加了 `--verify-file`、`--seed-patch` 和 `--engine` 三个参数；不带这些参数时，节点上的 `run.sh` 与原来逐字节相同。
 
 ### 用法
 
@@ -280,7 +298,7 @@ EOF
 
 ### 一次派工的过程
 
-1. 按 `pool` 排出模型梯级。不可用的 provider 跳过，并写进回执；DeepSeek 目前只是占位实现，总是不可用。
+1. 按 `pool` 排出模型梯级。不可用的 provider 跳过，并写进回执。`codex` 以外的 provider 都经 pi 运行（见「pi 节点」）；它在 `enabled` 为 false 或处于 `peak_utc` 时段时不可用。
 2. 选有空位、未在冷却期的节点，按 `base` 建独立检出。任务正文只含目标、步骤、允许路径、验收命令、限额和指定的接口摘要与文件切片，不带主会话的历史。
 3. 模型退出后，派工器取回补丁，检查改动路径是否都在白名单内、改动行数是否超过上限。两项都通过后才写 go 文件，节点趁环境还在时运行 `verify_cmd`。验收脚本和 `run.sh` 用 sha256 校验，验收前后补丁摘要必须一致。
 4. 处理结果：
@@ -304,6 +322,7 @@ EOF
 ### 配置
 
 - 把 `config/rdispatch.example.json` 复制为 `~/.claude/tools/rdispatch.json`，或用 `RDISPATCH_CONFIG` 指定路径。节点名取自 `codex-local.hosts.json`；`providers.codex.host_flag_by_repo` 写成 `{"<仓库键>": "<主机字段>"}` 时，该仓库只用这个字段为真的节点。
+- `providers` 里 `codex` 以外的每一项是一个经 pi 运行的 provider，名字就是 pi 的 provider id，梯级里的 `model` 是 pi 的模型 id。字段：`enabled`、`peak_utc`（该 provider 的高峰价时段，这段时间跳过）、`nodes`、`host_flag_by_repo`（与 `codex` 相同）。只用 `codex-local.hosts.json` 里有 `pi` 字段的节点，与 Codex 共用节点的运行名额。
 - `limits` 里的值都是普通配置，有默认值，可以逐项覆盖。
 - 不支持 wave：wave 成员继续用 `codex-local.py run --wave`。
 - 测试：`python3 -m pytest -q tools/test_rdispatch.py hooks/tests/test_remote_dispatch_guard.py`。

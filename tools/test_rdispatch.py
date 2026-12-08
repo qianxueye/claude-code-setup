@@ -541,14 +541,12 @@ def test_compressed_error_and_fingerprint():
 
 # ---------------------------------------------------------------- providers and overlap
 
-def test_deepseek_stub_and_peak_window():
+def test_peak_window():
     peak = {"weekdays": [0, 1, 2, 3, 4], "ranges": ["01:00-04:00", "06:00-10:00"]}
     monday_0230 = 1765157400  # 2025-12-08 01:30 UTC is a Monday; +1 h
     assert rd.in_peak(monday_0230, peak)
     assert not rd.in_peak(monday_0230 + 3 * 3600, peak)  # 04:30
     assert not rd.in_peak(monday_0230 - 2 * 86400, peak)  # Saturday
-    ds = rd.DeepSeekProvider({"providers": {"deepseek": {"enabled": False}}})
-    assert ds.available("deepseek-flash", monday_0230)[0] is False
 
 
 def test_overlap_detects_shared_paths():

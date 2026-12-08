@@ -831,11 +831,15 @@ def cmd_run(a: argparse.Namespace) -> None:
     if os.path.expanduser("~/briefs") in text:
         warns.append("task file names ~/briefs (a symlink); Codex can write only under %s"
                      % os.path.realpath(os.path.expanduser("~/briefs")))
-    models = load_models()
-    if a.model not in models:
-        die("model %s not in %s; next: use one of %s" % (a.model, MODELS_CACHE, ", ".join(m for m in models if m)))
-    if models[a.model] and a.effort not in models[a.model]:
-        die("effort %s not supported by %s; next: use one of %s" % (a.effort, a.model, ", ".join(models[a.model])))
+    if getattr(a, "engine", "codex") == "pi":
+        if not a.host or not host_cfg(a.host).get("pi"):
+            die("--engine pi needs --host naming a node whose hosts entry has a pi field; next: add it in %s" % HOSTS_PATH)
+    else:
+        models = load_models()
+        if a.model not in models:
+            die("model %s not in %s; next: use one of %s" % (a.model, MODELS_CACHE, ", ".join(m for m in models if m)))
+        if models[a.model] and a.effort not in models[a.model]:
+            die("effort %s not supported by %s; next: use one of %s" % (a.effort, a.model, ", ".join(models[a.model])))
     mode = ""
     if a.web or a.android:
         mode = "web" if a.web else "android"
@@ -2269,7 +2273,7 @@ HOST_STALE_S = 180
 HOST_STAMP_S = 15
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
 EXEC_CMD_RE = re.compile(r"^(?:\S*node\s+)?\S*codex\s+exec\s")
-HOST_KEYS = ("ssh", "codex", "stall_watch", "path_prefix", "env", "work_root", "writable_roots", "max_runs")
+HOST_KEYS = ("ssh", "codex", "stall_watch", "path_prefix", "env", "work_root", "writable_roots", "max_runs", "pi")
 
 
 def load_hosts() -> Dict[str, Cfg]:
@@ -2294,6 +2298,8 @@ def load_hosts() -> Dict[str, Cfg]:
             for k in ("ssh", "codex", "work_root"):
                 if not isinstance(h.get(k), str) or not h[k]:
                     raise ValueError("%s.%s must be a non-empty string" % (name, k))
+            if "pi" in h and (not isinstance(h["pi"], str) or not h["pi"]):
+                raise ValueError("%s.pi must be a non-empty string" % name)
             h = dict(h)
             h.setdefault("stall_watch", "~/codex-work/codex-stall-watch.py")
             for k in ("path_prefix", "writable_roots"):
@@ -2545,7 +2551,7 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     if webapp:
         roots += [remote_path(r, home) for r in WEB_NC_ROOTS]
     watch = remote_path(h["stall_watch"], home)
-    codex = remote_path(h["codex"], home)
+    codex = remote_path(h["pi"] if getattr(a, "engine", "codex") == "pi" else h["codex"], home)
     L = ["#!/bin/bash", "set -uo pipefail", "D=%s" % shlex.quote(rdir)]
     L += ["export %s=%s" % (k, dq(remote_path(v, home))) for k, v in h["env"].items()]
     prefix = ":".join(remote_path(p, home) for p in h["path_prefix"])
@@ -3449,6 +3455,8 @@ def main() -> None:
     p.add_argument("--kind", choices=["fix", "triage"], help="task kind; defaults to the stored kind, or fix")
     p.add_argument("--model", default="gpt-6.2-sol", help="model slug from ~/.codex/models_cache.json")
     p.add_argument("--effort", default="high", help="reasoning effort supported by the model")
+    p.add_argument("--engine", choices=["codex", "pi"], default="codex",
+                   help="with --host: pi runs the node's pi wrapper (hosts field pi) with --model <provider>/<model>; no Codex model check")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--web", action="store_true", help="webapp: link webui/node_modules")
     g.add_argument("--android", action="store_true", help="mobile: JDK, Gradle and SDK env")

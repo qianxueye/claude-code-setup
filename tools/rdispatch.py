@@ -592,21 +592,6 @@ def in_peak(now: float, peak: Dict[str, Any]) -> bool:
     return False
 
 
-class DeepSeekProvider(Provider):
-    """Stub until a DeepSeek harness is chosen; a stub entry is skipped, never counted as a failure."""
-    name = "deepseek"
-
-    def __init__(self, cfg: Dict[str, Any]):
-        self.cfg = cfg["providers"].get("deepseek") or {}
-
-    def available(self, model: str, now: float) -> Tuple[bool, str]:
-        if not self.cfg.get("enabled"):
-            return False, "deepseek harness not selected yet (trial)"
-        if in_peak(now, self.cfg.get("peak_utc") or {}):
-            return False, "deepseek peak window (UTC)"
-        return False, "deepseek adapter is a stub"
-
-
 def load_codex_local() -> Any:
     spec = importlib.util.spec_from_file_location("codex_local_engine", CODEX_LOCAL)
     mod = importlib.util.module_from_spec(spec)
@@ -617,6 +602,7 @@ def load_codex_local() -> Any:
 class CodexProvider(Provider):
     """Codex models on the build nodes through codex-local.py (subprocess for run/report/retire, imported helpers for probes)."""
     name = "codex"
+    engine = "codex"
 
     def __init__(self, cfg: Dict[str, Any], health: Health, logdir_of: Callable[[Dict[str, Any]], str]):
         self.cfg, self.health, self.logdir_of = cfg, health, logdir_of
@@ -641,12 +627,12 @@ class CodexProvider(Provider):
 
     def nodes(self, repo: str) -> List[Tuple[str, int]]:
         cl = self.cl
-        pc = self.cfg["providers"].get("codex", {})
+        pc = self.cfg["providers"].get(self.name, {})
         allow, flag = pc.get("nodes") or [], (pc.get("host_flag_by_repo") or {}).get(repo)
         registry = cl.enabled_hosts() if hasattr(cl, "enabled_hosts") else cl.load_hosts()
         hosts = {n: h for n, h in registry.items()
                  if (not allow or n in allow) and h.get("enabled", True) and not h.get("reverted") and not h.get("cloud")
-                 and (not flag or h.get(flag))}
+                 and (not flag or h.get(flag)) and (self.engine == "codex" or h.get(self.engine))}
         out: Dict[str, int] = {}
 
         def probe(name: str, h: Dict[str, Any]) -> None:
@@ -700,9 +686,11 @@ class CodexProvider(Provider):
         with open(vfile, "w", encoding="utf-8") as f:
             f.write("set -o pipefail\n%s\n" % verify_cmd)
         cmd = [PY, CODEX_LOCAL, "run", task, "--repo", repo, "--base", att["base_sha"], "--branch", att["branch"],
-               "--model", att["model"], "--effort", att["effort"], "--host", node, "--no-wait",
+               "--model", self.worker_model(att), "--effort", att["effort"], "--host", node, "--no-wait",
                "--verify-file", vfile, "--verify-timeout", str(self.lim["verify_timeout_sec"]),
                "--verify-gate-sec", str(self.lim["verify_gate_sec"])]
+        if self.engine != "codex":
+            cmd += ["--engine", self.engine]
         for k in ("item", "dest", "allow_duplicate"):
             if att.get(k):
                 cmd += ["--" + k.replace("_", "-"), att[k]]
@@ -746,6 +734,9 @@ class CodexProvider(Provider):
                 "base_sha": meta.get("base_sha") or att["base_sha"], "gate": meta["gate_dir"] + "/" + task,
                 "repo_dir": meta.get("repo_dir"), "run_sh_sha256": meta.get("run_sh_sha256"),
                 "verify_sha256": hashlib.sha256(open(vfile, "rb").read()).hexdigest(), "logdir": logdir, "lost": 0, "dead": 0}
+
+    def worker_model(self, att: Dict[str, Any]) -> str:
+        return att["model"]
 
     def poll(self, h: Dict[str, Any]) -> Dict[str, Any]:
         d, g = shlex.quote(h["rdir"]), shlex.quote(h["gate"])
@@ -1297,10 +1288,32 @@ def resolver(cfg: Dict[str, Any]) -> Callable[[Dict[str, Any]], Tuple[str, str, 
     return resolve
 
 
+class PiProvider(CodexProvider):
+    """A non-Codex model run through pi on nodes whose codex-local hosts entry has a pi wrapper; skipped, never failed, while disabled or in its peak window."""
+    engine = "pi"
+
+    def __init__(self, name: str, cfg: Dict[str, Any], health: Health, logdir_of: Callable[[Dict[str, Any]], str]):
+        super().__init__(cfg, health, logdir_of)
+        self.name, self.pcfg = name, cfg["providers"].get(name) or {}
+
+    def available(self, model: str, now: float) -> Tuple[bool, str]:
+        if not self.pcfg.get("enabled"):
+            return False, "%s is disabled in rdispatch.json" % self.name
+        if in_peak(now, self.pcfg.get("peak_utc") or {}):
+            return False, "%s peak window (UTC)" % self.name
+        if "--engine" not in run_flags():
+            return False, "codex-local.py run offers no --engine"
+        return True, ""
+
+    def worker_model(self, att: Dict[str, Any]) -> str:
+        return "%s/%s" % (self.name, att["model"])
+
+
 def make_dispatcher(cfg: Dict[str, Any]) -> Dispatcher:
     d = Dispatcher(cfg, {})
-    d.providers = {"codex": CodexProvider(cfg, d.health, lambda att: os.path.join(d.run_dir(att["dispatch"]), "a%d" % att["n"])),
-                   "deepseek": DeepSeekProvider(cfg)}
+    logdir_of = lambda att: os.path.join(d.run_dir(att["dispatch"]), "a%d" % att["n"])  # noqa: E731
+    d.providers = {n: PiProvider(n, cfg, d.health, logdir_of) for n in cfg["providers"] if n != "codex"}
+    d.providers["codex"] = CodexProvider(cfg, d.health, logdir_of)
     return d
 
 

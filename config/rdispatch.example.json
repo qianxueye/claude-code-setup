@@ -79,6 +79,10 @@
   },
   "deepseek": {
    "enabled": false,
+   "nodes": [
+    "node-1"
+   ],
+   "host_flag_by_repo": {},
    "peak_utc": {
     "weekdays": [
      0,
