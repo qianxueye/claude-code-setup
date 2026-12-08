@@ -7,7 +7,9 @@ import sys
 
 import pytest
 
-HOOK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "remote-dispatch-guard.py")
+HOOKS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HOOK = os.path.join(HOOKS, "remote-dispatch-guard.py")
+TOOLS = os.path.join(os.path.dirname(HOOKS), "tools")
 
 
 @pytest.fixture
@@ -20,8 +22,11 @@ def guard(tmp_path, monkeypatch):
     return mod
 
 
-def run(mode, payload, state, config=None):
-    env = dict(os.environ, RDISPATCH_STATE=str(state), RDISPATCH_CONFIG=str(config or os.path.join(str(state), "absent.json")))
+def run(mode, payload, state, config=None, use_state_env=True):
+    env = dict(os.environ, RDISPATCH_TOOLS=TOOLS, RDISPATCH_CONFIG=str(config or os.path.join(str(state), "absent.json")))
+    env.pop("RDISPATCH_STATE", None)
+    if use_state_env:
+        env["RDISPATCH_STATE"] = str(state)
     p = subprocess.run([sys.executable, HOOK, mode], input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=30)
     return p.returncode, p.stdout, p.stderr
 
@@ -97,9 +102,9 @@ def test_session_end_marks_only_this_session(guard, tmp_path):
     put_state(state, id="d1", owner="s1", status="running", pid=999999)
     put_state(state, id="d2", owner="s2", status="running", pid=999999)
     assert run("session-end", {"session_id": "s1"}, state)[0] == 0
-    st1 = json.load(open(os.path.join(state, "runs", "d1", "state.json")))
-    st2 = json.load(open(os.path.join(state, "runs", "d2", "state.json")))
-    assert st1.get("session_ended") and not st2.get("session_ended")
+    runs = os.path.join(state, "runs")
+    assert os.path.exists(os.path.join(runs, "d1", "session-ended")) and not os.path.exists(os.path.join(runs, "d2", "session-ended"))
+    assert json.load(open(os.path.join(runs, "d1", "state.json")))["status"] == "running"
 
 
 def test_post_edit_blocks_broken_python_but_not_newer_syntax(tmp_path):
@@ -116,3 +121,33 @@ def test_post_failure_names_the_resume_commands(tmp_path):
     rc, out, _ = run("post-failure", dict(bash(SPEC_CMD % "{}"), error="interrupted"), tmp_path)
     assert rc == 0 and "rdispatch.py reap" in json.loads(out)["hookSpecificOutput"]["additionalContext"]
     assert run("post-failure", bash("ls"), tmp_path)[1] == ""
+
+
+def test_blocked_command_secrets_stay_out_of_the_log(tmp_path):
+    assert run("pre", bash("git push -f https://user:ghp_FAKETOKEN123@example.com/r.git x"), tmp_path)[0] == 2
+    assert "FAKETOKEN123" not in (tmp_path / "hooks.log").read_text()
+
+
+def test_newline_separates_commands_and_heredoc_body_is_data(tmp_path):
+    assert run("pre", bash("echo ok\ngit push -f origin x"), tmp_path)[0] == 2
+    assert run("pre", bash("cat <<'EOF'\ngit push -f origin x\nEOF\necho done"), tmp_path)[0] == 0
+    assert run("pre", bash("cat <<'EOF'\nbody\nEOF\ngit push -f origin x"), tmp_path)[0] == 2
+
+
+def test_state_dir_comes_from_the_dispatcher_config(tmp_path):
+    state = tmp_path / "custom"
+    put_state(str(state), id="d1", owner="s1", status="running", pid=999999)
+    cfg = tmp_path / "rdispatch.json"
+    cfg.write_text(json.dumps({"state_dir": str(state)}))
+    assert run("session-end", {"session_id": "s1"}, tmp_path / "other", cfg, use_state_env=False)[0] == 0
+    assert (state / "runs" / "d1" / "session-ended").exists()
+
+
+def test_post_edit_reports_json_errors_even_with_a_url(tmp_path):
+    bad = tmp_path / "a.json"
+    bad.write_text('{"u": "https://x.example/p",}')
+    jsonc = tmp_path / "tsconfig.json"
+    jsonc.write_text('{"u": "https://x.example/p",}')
+    edit = lambda p: {"tool_name": "Edit", "tool_input": {"file_path": str(p)}}
+    assert run("post-edit", edit(bad), tmp_path)[0] == 2
+    assert run("post-edit", edit(jsonc), tmp_path)[0] == 0

@@ -17,7 +17,23 @@ import time
 
 HOME = os.path.expanduser("~")
 TOOLS = os.environ.get("RDISPATCH_TOOLS") or os.path.join(HOME, ".claude", "tools")
-STATE = os.path.expanduser(os.environ.get("RDISPATCH_STATE") or os.path.join(TOOLS, "remote-dispatch"))
+
+
+def _state_dir():
+    """RDISPATCH_STATE, else the dispatcher config's state_dir, else the default."""
+    if os.environ.get("RDISPATCH_STATE"):
+        return os.path.expanduser(os.environ["RDISPATCH_STATE"])
+    try:
+        with open(os.environ.get("RDISPATCH_CONFIG") or os.path.join(TOOLS, "rdispatch.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+        if isinstance(cfg, dict) and isinstance(cfg.get("state_dir"), str) and cfg["state_dir"]:
+            return os.path.expanduser(cfg["state_dir"])
+    except (OSError, ValueError):
+        pass
+    return os.path.join(TOOLS, "remote-dispatch")
+
+
+STATE = _state_dir()
 LOG = os.path.join(STATE, "hooks.log")
 FINAL = {"accepted", "handback", "refused", "orphaned"}
 AGENT_RE = re.compile(r"\bcodex\s+(exec|e)\b|\bopencode\b|\bpi\s+(-p|--print)\b|\bclaude\s+(-p|--print)\b")
@@ -56,7 +72,53 @@ def config():
 
 # ---------------------------------------------------------------- pre
 
+HEREDOC_RE = re.compile(r"<<(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|(\w+))")
+
+
+def command_lines(cmd):
+    """Turn newlines outside quotes into `;` and drop heredoc bodies, so each line is its own command."""
+    out, i, n, quote, pending = [], 0, len(cmd), "", []
+    while i < n:
+        c = cmd[i]
+        if quote:
+            out.append(c)
+            if c == "\\" and quote == '"' and i + 1 < n:
+                out.append(cmd[i + 1])
+                i += 1
+            elif c == quote:
+                quote = ""
+        elif c == "\\" and i + 1 < n:
+            out.append(c + cmd[i + 1] if cmd[i + 1] != "\n" else " ")
+            i += 1
+        elif c in "'\"":
+            quote = c
+            out.append(c)
+        elif c == "<" and cmd.startswith("<<", i) and not cmd.startswith("<<<", i) and HEREDOC_RE.match(cmd, i):
+            m = HEREDOC_RE.match(cmd, i)
+            pending.append((bool(m.group(1)), m.group(2) or m.group(3) or m.group(4)))
+            out.append(m.group(0))
+            i = m.end() - 1
+        elif c == "\n":
+            out.append(";")
+            for strip, word in pending:
+                i += 1
+                while i < n:
+                    j = cmd.find("\n", i)
+                    j = n if j < 0 else j
+                    line = cmd[i:j]
+                    i = j
+                    if (line.lstrip("\t") if strip else line) == word:
+                        break
+                    i += 1
+            pending = []
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def tokens(cmd):
+    cmd = command_lines(cmd)
     try:
         lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
         lex.whitespace_split = True
@@ -179,23 +241,23 @@ def pre(payload):
     hosts = ssh_hosts()
     for seg in segments(toks):
         if force_push(seg):
-            log("block force-push: %s" % cmd)
+            log("block force-push")
             print("remote-dispatch-guard: force-push is not allowed (no --force, -f, --force-with-lease or +refspec). "
                   "Push a new commit instead, or ask the Owner; kill switch: %s/hooks-off/pre" % STATE, file=sys.stderr)
             return 2
         for t in rm_targets(seg, cwd):
             if t in roots or any(r.startswith(t.rstrip("/") + "/") for r in roots if t != "/"):
-                log("block rm root %s: %s" % (t, cmd))
+                log("block rm root %s" % t)
                 print("remote-dispatch-guard: refusing recursive delete of %s (a repository root, worktree parent, home, ~/.claude "
                       "or a path in rdispatch.json hooks.protected_paths). Remove a worktree with `git worktree remove` then `git worktree prune`." % t, file=sys.stderr)
                 return 2
             if any(t.startswith(p.rstrip("/") + "/") for p in parents):
-                log("warn rm worktree dir %s: %s" % (t, cmd))
+                log("warn rm worktree dir %s" % t)
         host = bare_ssh_agent(seg, cmd, hosts)
         if host:
             msg = ("remote-dispatch-guard: a coding agent launched over bare ssh on build node %s bypasses the dispatcher; "
                    "use rdispatch.py run (or codex-local.py run --host)." % host)
-            log(("block " if enforce() else "log-only ") + "bare-ssh agent: %s" % cmd)
+            log(("block " if enforce() else "log-only ") + "bare-ssh agent on %s" % host)
             if enforce():
                 print(msg, file=sys.stderr)
                 return 2
@@ -240,16 +302,20 @@ def post_edit(payload):
             compile(text, path, "exec", dont_inherit=True)
         except SyntaxError as e:
             err = newer_python_syntax_error(path)
-    elif path.endswith(".json") and not os.path.basename(path).startswith("tsconfig"):
+    elif path.endswith(".json") and not is_jsonc(path):
         try:
             json.loads(text)
         except ValueError as e:
-            if "//" not in text and "/*" not in text:
-                err = "%s: %s" % (path, e)
+            err = "%s: %s" % (path, e)
     if err:
         print("remote-dispatch-guard: syntax check failed after this edit: %s" % err, file=sys.stderr)
         return 2
     return 0
+
+
+def is_jsonc(path):
+    base = os.path.basename(path)
+    return base.startswith(("tsconfig", "jsconfig")) or os.path.basename(os.path.dirname(path)) == ".vscode"
 
 
 def newer_python_syntax_error(path):
@@ -377,14 +443,11 @@ def session_end(payload):
     if not sid:
         return 0
     for st in states():
-        if st.get("owner") == sid and st.get("status") not in FINAL and not st.get("session_ended"):
-            st["session_ended"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            path = os.path.join(STATE, "runs", st["id"], "state.json")
+        mark = os.path.join(STATE, "runs", st["id"], "session-ended")
+        if st.get("owner") == sid and st.get("status") not in FINAL and not os.path.exists(mark):
             try:
-                tmp = path + ".tmp.%d" % os.getpid()
-                with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(st, f, ensure_ascii=False, indent=1)
-                os.replace(tmp, path)
+                with open(mark, "w", encoding="utf-8") as f:
+                    f.write(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
                 log("session-end %s marked %s (pid alive %s)" % (sid, st["id"], pid_alive(st.get("pid"))))
             except OSError:
                 pass
