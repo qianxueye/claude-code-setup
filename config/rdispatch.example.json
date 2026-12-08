@@ -125,7 +125,7 @@
   "limits.cooldown_sec": "plain configuration; edit limits.cooldown_sec in this file",
   "limits.cooldown_max_sec": "plain configuration; edit limits.cooldown_max_sec in this file",
   "limits.busy_cooldown_sec": "plain configuration; edit limits.busy_cooldown_sec in this file",
-  "limits.launch_wait_sec": "plain configuration; edit limits.launch_wait_sec in this file",
+  "limits.launch_wait_sec": "plain configuration; exported as CODEX_HOST_LOAD_WAIT_S, which the bundled codex-local.py does not read yet, so editing it changes nothing here",
   "limits.launch_timeout_sec": "plain configuration; edit limits.launch_timeout_sec in this file",
   "limits.poll_sec": "plain configuration; edit limits.poll_sec in this file",
   "limits.lost_polls": "plain configuration; edit limits.lost_polls in this file",

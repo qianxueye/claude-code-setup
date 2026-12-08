@@ -11,7 +11,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import time
@@ -25,10 +24,12 @@ def _state_dir():
     if os.environ.get("RDISPATCH_STATE"):
         return os.path.expanduser(os.environ["RDISPATCH_STATE"])
     try:
-        with open(os.environ.get("RDISPATCH_CONFIG") or os.path.join(TOOLS, "rdispatch.json"), encoding="utf-8") as f:
+        conf = os.environ.get("RDISPATCH_CONFIG") or os.path.join(TOOLS, "rdispatch.json")
+        with open(conf, encoding="utf-8") as f:
             cfg = json.load(f)
         if isinstance(cfg, dict) and isinstance(cfg.get("state_dir"), str) and cfg["state_dir"]:
-            return os.path.expanduser(cfg["state_dir"])
+            sd = os.path.expanduser(cfg["state_dir"])
+            return sd if os.path.isabs(sd) else os.path.join(os.path.dirname(os.path.abspath(conf)), sd)
     except (OSError, ValueError):
         pass
     return os.path.join(TOOLS, "remote-dispatch")
@@ -78,7 +79,7 @@ HEREDOC_RE = re.compile(r"<<(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|(\w+))")
 
 def command_lines(cmd):
     """Turn newlines outside quotes into `;` and drop heredoc bodies, so each line is its own command."""
-    out, i, n, quote, pending = [], 0, len(cmd), "", []
+    out, i, n, quote, pending, esc = [], 0, len(cmd), "", [], -1
     while i < n:
         c = cmd[i]
         if quote:
@@ -91,14 +92,18 @@ def command_lines(cmd):
         elif c == "\\" and i + 1 < n:
             out.append(c + cmd[i + 1] if cmd[i + 1] != "\n" else " ")
             i += 1
+            esc = i
         elif c in "'\"":
             quote = c
             out.append(c)
-        elif c == "<" and cmd.startswith("<<", i) and not cmd.startswith("<<<", i) and HEREDOC_RE.match(cmd, i):
+        elif c == "<" and cmd.startswith("<<", i) and not cmd.startswith("<<<", i) and (i == 0 or cmd[i - 1] != "<") and HEREDOC_RE.match(cmd, i):
             m = HEREDOC_RE.match(cmd, i)
             pending.append((bool(m.group(1)), m.group(2) or m.group(3) or m.group(4)))
             out.append(m.group(0))
             i = m.end() - 1
+        elif c == "#" and (i == 0 or (cmd[i - 1] in " \t\n;&|()" and esc != i - 1)):
+            j = cmd.find("\n", i)
+            i = (n if j < 0 else j) - 1
         elif c == "\n":
             out.append(";")
             for strip, word in pending:
@@ -123,6 +128,7 @@ def tokens(cmd):
     try:
         lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
         lex.whitespace_split = True
+        lex.commenters = ""
         return list(lex)
     except ValueError:
         return cmd.split()
@@ -147,20 +153,26 @@ GIT_OPTS_WITH_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "-
 
 def force_push(seg):
     i = 0
-    while i < len(seg) and (seg[i] in WRAPPERS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", seg[i])):
+    while i < len(seg) and os.path.basename(seg[i]) != "git":
+        if not (os.path.basename(seg[i]) in WRAPPERS or seg[i].startswith("-") or (i and seg[i - 1].startswith("-"))
+                or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", seg[i])):
+            return False
         i += 1
-    if i >= len(seg) or os.path.basename(seg[i]) != "git":
+    if i >= len(seg):
         return False
     i += 1
     while i < len(seg) and seg[i].startswith("-"):
         i += 2 if seg[i] in GIT_OPTS_WITH_VALUE else 1
     if i >= len(seg) or seg[i] != "push":
         return False
-    args = []
+    args, skip = [], False
     for a in seg[i + 1:]:
-        if set(a) <= set("<>"):
-            break
-        args.append(a)
+        if skip:
+            skip = False
+        elif set(a) <= set("<>&"):
+            skip = True
+        else:
+            args.append(a)
     return any(a in ("-f", "--force") or a.startswith(("--force-with-lease", "--force-if-includes")) or
                (a.startswith("-") and not a.startswith("--") and "f" in a[1:] and len(a) <= 4) or
                (a.startswith("+") and len(a) > 1) for a in args)
@@ -198,8 +210,11 @@ def rm_targets(seg, cwd):
     return out
 
 
+SSH_OPTS_WITH_VALUE = {"-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w"}
+
+
 def ssh_hosts():
-    hosts = read_json(os.path.join(TOOLS, "codex-local.hosts.json"), {})
+    hosts = read_json(os.environ.get("CODEX_LOCAL_HOSTS_FILE") or os.path.join(TOOLS, "codex-local.hosts.json"), {})
     names = set()
     for name, h in hosts.items() if isinstance(hosts, dict) else []:
         names.add(name)
@@ -211,7 +226,13 @@ def ssh_hosts():
 def bare_ssh_agent(seg, cmd, hosts):
     if not seg or os.path.basename(seg[0]) != "ssh":
         return ""
-    target = next((a for a in seg[1:] if not a.startswith("-") and "=" not in a), "")
+    target, k = "", 1
+    while k < len(seg):
+        if seg[k].startswith("-"):
+            k += 2 if seg[k] in SSH_OPTS_WITH_VALUE else 1
+            continue
+        target = seg[k]
+        break
     host = target.split("@")[-1]
     if host in hosts and AGENT_RE.search(cmd):
         return host
@@ -354,17 +375,22 @@ def post_edit(payload):
 
 def is_jsonc(path):
     base = os.path.basename(path)
-    return base.startswith(("tsconfig", "jsconfig")) or os.path.basename(os.path.dirname(path)) == ".vscode"
+    return (base.startswith(("tsconfig", "jsconfig")) or base in ("devcontainer.json", ".devcontainer.json")
+            or os.path.basename(os.path.dirname(path)) == ".vscode")
+
+
+RECHECK = "import sys; compile(open(sys.argv[1], encoding='utf-8').read(), sys.argv[1], 'exec', dont_inherit=True)"
 
 
 def newer_python_syntax_error(path):
-    """Recheck with the newest python3 on this machine, since the hook's own interpreter may predate the file's syntax; none newer means no verdict."""
+    """Recheck with the newest trusted python3: the error text, or "" when it compiles, none is newer or the recheck failed."""
+    t0 = time.monotonic()
     best, ver = None, sys.version_info[:2]
-    for p in dict.fromkeys(("/opt/homebrew/bin/python3", "/usr/local/bin/python3", shutil.which("python3") or "")):
-        if not p or not os.access(p, os.X_OK):
+    for p in ("/opt/homebrew/bin/python3", "/usr/local/bin/python3"):
+        if not os.access(p, os.X_OK):
             continue
         try:
-            out = subprocess.run([p, "-c", "import sys; print(*sys.version_info[:2])"], capture_output=True, text=True, timeout=5).stdout.split()
+            out = subprocess.run([p, "-c", "import sys; print(*sys.version_info[:2])"], capture_output=True, text=True, timeout=3).stdout.split()
             v = (int(out[0]), int(out[1]))
         except (OSError, ValueError, IndexError, subprocess.SubprocessError):
             continue
@@ -373,9 +399,14 @@ def newer_python_syntax_error(path):
     if not best:
         log("post-edit: no python newer than %d.%d to recheck %s" % (sys.version_info[0], sys.version_info[1], path))
         return ""
-    r = subprocess.run([best, "-c", "import sys; compile(open(sys.argv[1], encoding='utf-8').read(), sys.argv[1], 'exec', dont_inherit=True)",
-                        path], capture_output=True, text=True, timeout=10)
-    return "" if r.returncode == 0 else "%s (python %d.%d): %s" % (path, ver[0], ver[1], (r.stderr.strip().splitlines() or ["?"])[-1])
+    try:
+        r = subprocess.run([best, "-c", RECHECK, path], capture_output=True, text=True, timeout=max(1.0, 12.0 - (time.monotonic() - t0)))
+    except (OSError, subprocess.SubprocessError):
+        log("post-edit: recheck of %s with %s did not finish" % (path, best))
+        return ""
+    if r.returncode == 0 or not re.search(r"(Syntax|Indentation|Tab)Error", r.stderr):
+        return ""
+    return "%s (python %d.%d): %s" % (path, ver[0], ver[1], (r.stderr.strip().splitlines() or ["?"])[-1])
 
 
 def heredoc_spec(cmd):
