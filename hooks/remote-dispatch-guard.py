@@ -10,6 +10,8 @@ import json
 import os
 import re
 import shlex
+import shutil
+import subprocess
 import sys
 import time
 
@@ -76,13 +78,26 @@ def segments(toks):
         yield seg
 
 
+WRAPPERS = {"env", "command", "sudo", "nohup", "time", "exec"}
+GIT_OPTS_WITH_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
+
+
 def force_push(seg):
-    if "git" not in seg:
+    i = 0
+    while i < len(seg) and (seg[i] in WRAPPERS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", seg[i])):
+        i += 1
+    if i >= len(seg) or os.path.basename(seg[i]) != "git":
         return False
-    rest = seg[seg.index("git") + 1:]
-    if "push" not in rest:
+    i += 1
+    while i < len(seg) and seg[i].startswith("-"):
+        i += 2 if seg[i] in GIT_OPTS_WITH_VALUE else 1
+    if i >= len(seg) or seg[i] != "push":
         return False
-    args = rest[rest.index("push") + 1:]
+    args = []
+    for a in seg[i + 1:]:
+        if set(a) <= set("<>"):
+            break
+        args.append(a)
     return any(a in ("-f", "--force") or a.startswith(("--force-with-lease", "--force-if-includes")) or
                (a.startswith("-") and not a.startswith("--") and "f" in a[1:] and len(a) <= 4) or
                (a.startswith("+") and len(a) > 1) for a in args)
@@ -224,7 +239,7 @@ def post_edit(payload):
         try:
             compile(text, path, "exec", dont_inherit=True)
         except SyntaxError as e:
-            err = "%s:%s: %s" % (path, e.lineno, e.msg)
+            err = newer_python_syntax_error(path)
     elif path.endswith(".json") and not os.path.basename(path).startswith("tsconfig"):
         try:
             json.loads(text)
@@ -235,6 +250,27 @@ def post_edit(payload):
         print("remote-dispatch-guard: syntax check failed after this edit: %s" % err, file=sys.stderr)
         return 2
     return 0
+
+
+def newer_python_syntax_error(path):
+    """Recheck with the newest python3 on this machine, since the hook's own interpreter may predate the file's syntax; none newer means no verdict."""
+    best, ver = None, sys.version_info[:2]
+    for p in dict.fromkeys(("/opt/homebrew/bin/python3", "/usr/local/bin/python3", shutil.which("python3") or "")):
+        if not p or not os.access(p, os.X_OK):
+            continue
+        try:
+            out = subprocess.run([p, "-c", "import sys; print(*sys.version_info[:2])"], capture_output=True, text=True, timeout=5).stdout.split()
+            v = (int(out[0]), int(out[1]))
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            continue
+        if v > ver:
+            best, ver = p, v
+    if not best:
+        log("post-edit: no python newer than %d.%d to recheck %s" % (sys.version_info[0], sys.version_info[1], path))
+        return ""
+    r = subprocess.run([best, "-c", "import sys; compile(open(sys.argv[1], encoding='utf-8').read(), sys.argv[1], 'exec', dont_inherit=True)",
+                        path], capture_output=True, text=True, timeout=10)
+    return "" if r.returncode == 0 else "%s (python %d.%d): %s" % (path, ver[0], ver[1], (r.stderr.strip().splitlines() or ["?"])[-1])
 
 
 def heredoc_spec(cmd):

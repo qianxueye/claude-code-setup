@@ -292,9 +292,9 @@ EOF
 
 ### Hooks（`hooks/remote-dispatch-guard.py`）
 
-- PreToolUse（Bash）`pre`：拒绝 force-push（`--force`、`-f`、`--force-with-lease`、`+refspec`）；拒绝递归删除 `/`、家目录、`~/.claude`、`codex-local.repos.json` 里的仓库根目录和 worktree 父目录，以及 `hooks.protected_paths` 里的路径。在构建节点上用裸 ssh 启动编码 agent、派工规格缺 `verify_cmd` 或 `allowed_write_paths` 这两种情况默认只记日志，`<state_dir>/ENFORCE` 存在时才拦截。
+- PreToolUse（Bash）`pre`：拒绝 force-push（`--force`、`-f`、`--force-with-lease`、`+refspec`，只认命令位置上的 `git ... push`）；拒绝递归删除 `/`、家目录、`~/.claude`、`codex-local.repos.json` 里的仓库根目录和 worktree 父目录，以及 `hooks.protected_paths` 里的路径。在构建节点上用裸 ssh 启动编码 agent、派工规格缺 `verify_cmd` 或 `allowed_write_paths` 这两种情况默认只记日志，`<state_dir>/ENFORCE` 存在时才拦截。
 - PostToolUseFailure（Bash）`post-failure`：派工命令异常结束时，提示用 `status` 查看、用 `reap` 收尾。
-- PostToolUse（Edit|Write|MultiEdit）`post-edit`：改完 .py 做编译检查，改完 .json 做解析检查；失败时退出码 2。
+- PostToolUse（Edit|Write|MultiEdit）`post-edit`：改完 .py 做编译检查，改完 .json 做解析检查；失败时退出码 2。hook 自身的解释器编译 .py 报错时，用本机更新的 python3 复核；没有更新的解释器就放行。
 - PostToolBatch `batch`：同一批有两个以上派工时，汇总各自的回执首行，并指出允许路径重叠的组合。
 - SessionEnd `session-end`：给本会话还没结束的派工打上 `session_ended` 标记。
 - Stop：`dispatch-stop-guard.py` 调用 `stop_reason()`。本会话有派工进程已消失的派工，或有未确认的交回时，拒绝结束这一轮；同一组欠账最多拒绝 `stop_block_cap` 次。

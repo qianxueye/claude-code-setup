@@ -343,13 +343,21 @@ def test_launch_that_starts_no_run_leaves_its_record_for_the_retry(tmp_path, mon
             return {}
 
     def run(cmd, **k):
-        writes.append(("update", cmd[3]) if "task-update" in cmd else ("launch", cmd[3]))
-        return argparse.Namespace(returncode=0 if "task-update" in cmd else 124)
+        writes.append(("update", cmd[3]))
+        return argparse.Namespace(returncode=0)
+
+    class Popen:
+        def __init__(self, cmd, **k):
+            writes.append(("launch", cmd[3]))
+
+        def wait(self, timeout=None):
+            return 124
 
     cfg = rd.load_config(os.path.join(str(tmp_path), "absent.json"))
     prov = rd.CodexProvider(cfg, rd.Health(str(tmp_path / "h.json"), cfg["limits"], lambda: 0.0), lambda att: str(tmp_path))
     prov._cl = CL()
     monkeypatch.setattr(rd.subprocess, "run", run)
+    monkeypatch.setattr(rd.subprocess, "Popen", Popen)
     att = {"dispatch": "d1", "n": 1, "task": "t-a1", "repo": "r", "branch": "b", "base_sha": "a" * 40, "model": "m", "effort": "high"}
     with pytest.raises(rd.InfraError) as e:
         prov.launch(att, "n1", "body", "true", None)
@@ -359,6 +367,49 @@ def test_launch_that_starts_no_run_leaves_its_record_for_the_retry(tmp_path, mon
     with pytest.raises(rd.Refuse):
         prov.launch(dict(att, n=3), "n3", "body", "true", None)
     assert writes == [("put", "task-r-t-a1"), ("launch", "t-a1"), ("update", "task-r-t-a1"), ("launch", "t-a1")]
+
+
+def test_launch_past_its_deadline_is_not_killed_once_the_run_is_being_started(tmp_path, monkeypatch):
+    events = []
+
+    class CL:
+        RECORDS_PY = "records.py"
+
+        def task_paths(self, repo, task):
+            return {}, str(tmp_path / task), str(tmp_path / ("task-%s.md" % task))
+
+        def task_rid(self, repo, task):
+            return "task-%s-%s" % (repo, task)
+
+        def records_store(self):
+            rec = argparse.Namespace(get_record=lambda con, rid: None, task_put=lambda *a, **k: None)
+            return rec, argparse.Namespace(close=lambda: None)
+
+        def load_meta(self, tdir):
+            return {"remote_dir": "/r/t-a1", "pid": 7, "gate_dir": "/r/.rdispatch"}
+
+    class Popen:
+        def __init__(self, cmd, **k):
+            self.waits = 0
+
+        def wait(self, timeout=None):
+            self.waits += 1
+            if self.waits < 3:
+                events.append("waited")
+                raise rd.subprocess.TimeoutExpired("codex-local", timeout)
+            return 0
+
+        def kill(self):
+            events.append("killed")
+
+    cfg = rd.load_config(os.path.join(str(tmp_path), "absent.json"))
+    cfg["limits"]["launch_timeout_sec"] = 0
+    prov = rd.CodexProvider(cfg, rd.Health(str(tmp_path / "h.json"), cfg["limits"], lambda: 0.0), lambda att: str(tmp_path))
+    prov._cl = CL()
+    monkeypatch.setattr(rd.subprocess, "Popen", Popen)
+    att = {"dispatch": "d1", "n": 1, "task": "t-a1", "repo": "r", "branch": "b", "base_sha": "a" * 40, "model": "m", "effort": "high"}
+    h = prov.launch(att, "n1", "body", "true", None)
+    assert h["rdir"] == "/r/t-a1" and events == ["waited", "waited"]
 
 
 def test_ladder_reuses_the_task_name_after_a_launch_that_started_no_run(tmp_path):

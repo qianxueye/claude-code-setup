@@ -45,6 +45,8 @@ def test_force_push_and_root_delete_block(tmp_path):
     assert run("pre", bash("git push origin +x"), tmp_path)[0] == 2
     assert run("pre", bash("rm -rf ~/.claude"), tmp_path)[0] == 2
     assert run("pre", bash("git push -u origin x"), tmp_path)[0] == 0
+    assert run("pre", bash("git -C repo push -f origin x"), tmp_path)[0] == 2
+    assert run("pre", bash("git commit -F - <<'EOF'\nfix: push grew by +7 lines\nEOF"), tmp_path)[0] == 0
     assert run("pre", bash("rm -rf /private/tmp/scratch-x"), tmp_path)[0] == 0
     cfg = tmp_path / "rdispatch.json"
     cfg.write_text(json.dumps({"hooks": {"protected_paths": [str(tmp_path / "store")]}}))
@@ -98,6 +100,16 @@ def test_session_end_marks_only_this_session(guard, tmp_path):
     st1 = json.load(open(os.path.join(state, "runs", "d1", "state.json")))
     st2 = json.load(open(os.path.join(state, "runs", "d2", "state.json")))
     assert st1.get("session_ended") and not st2.get("session_ended")
+
+
+def test_post_edit_blocks_broken_python_but_not_newer_syntax(tmp_path):
+    new = tmp_path / "new_syntax.py"
+    new.write_text("match 1:\n    case 1:\n        pass\n")
+    broken = tmp_path / "broken.py"
+    broken.write_text("def (:\n")
+    edit = lambda p: {"tool_name": "Edit", "tool_input": {"file_path": str(p)}}
+    assert run("post-edit", edit(new), tmp_path)[0] == 0
+    assert run("post-edit", edit(broken), tmp_path)[0] == 2
 
 
 def test_post_failure_names_the_resume_commands(tmp_path):

@@ -54,6 +54,7 @@ DEFAULT_CONFIG = {
                            r"usage limit", r"unauthori[sz]ed", r"connection (reset|refused|closed)", r"timed? ?out"],
 }
 FINAL = {"accepted", "handback", "refused", "orphaned"}
+LAUNCH_GRACE_SEC = 360  # above codex-local's 300 s ssh cap for the start step
 STEP_RE = r'^\{"type":"item\.completed","item":\{"id":"[^"]*","type":"(command_execution|file_change|mcp_tool_call|web_search)"'
 SPEC_KEYS = {"repo", "task", "pool", "provider", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
              "base", "branch", "context", "rulings", "max_diff_lines", "repair_rounds", "max_rungs", "apply", "kind", "wave"}
@@ -596,11 +597,20 @@ class CodexProvider(Provider):
         env = dict(os.environ, CODEX_HOST_LOAD_WAIT_S=str(self.lim["launch_wait_sec"]), RDISPATCH_ID=att["dispatch"])
         log = os.path.join(logdir, "launch.log")
         with open(log, "wb") as lf:
-            try:
-                r = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT, env=env, timeout=self.lim["launch_timeout_sec"])
-                rc = r.returncode
-            except subprocess.TimeoutExpired:
-                rc = 124
+            p = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, env=env)
+            deadline = time.time() + self.lim["launch_timeout_sec"]
+            while True:
+                try:
+                    rc = p.wait(timeout=5)
+                    break
+                except subprocess.TimeoutExpired:
+                    # Once run-meta names the remote dir, codex-local is starting the run (ssh step capped at 300 s): killing it would orphan the run.
+                    if time.time() < deadline or (cl.load_meta(tdir).get("remote_dir") and time.time() < deadline + LAUNCH_GRACE_SEC):
+                        continue
+                    p.kill()
+                    p.wait()
+                    rc = 124
+                    break
         with open(log, encoding="utf-8", errors="replace") as f:
             text = f.read()
         meta = cl.load_meta(tdir)
