@@ -316,6 +316,9 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     if not out["repo"]:
         raise Refuse("spec.repo is required (rdispatch.json sets no default_repo)")
     out["pool"] = pool
+    fb = ((cfg["providers"].get(spec.get("provider") or "") or {}).get("fallback_by_repo") or {}).get(out["repo"])
+    if fb is not None and (fb == spec["provider"] or not (cfg["providers"].get(fb) or {}).get("rungs")):
+        raise Refuse("providers.%s.fallback_by_repo.%s must name another provider that has rungs in rdispatch.json" % (spec["provider"], out["repo"]))
     lim = cfg["limits"]
     for k in ("timeout_sec", "max_turns", "max_diff_lines", "repair_rounds", "max_rungs"):
         out.setdefault(k, lim[k])
@@ -949,7 +952,12 @@ class Dispatcher:
 
     def ladder(self, spec: Dict[str, Any], now: float) -> Tuple[List[Dict[str, Any]], List[str]]:
         esc = self.cfg.get("escalate_to")
-        own = (self.cfg["providers"].get(spec.get("provider") or "") or {}).get("rungs")
+        named = self.cfg["providers"].get(spec.get("provider") or "") or {}
+        own = named.get("rungs")
+        # providers.<name>.fallback_by_repo: per repo, a trial provider whose rungs follow the named one's, so its outage moves the work there
+        fb = (named.get("fallback_by_repo") or {}).get(spec["repo"]) if own else None
+        fb_rungs = (self.cfg["providers"].get(fb or "") or {}).get("rungs")
+        trial = {spec.get("provider"), fb} if fb_rungs else {spec.get("provider")}
         entries = [dict(e, tier="pool") for e in self.cfg["pools"][spec["pool"]]]
         if esc and esc != spec["pool"] and self.cfg.get("packages", {}).get(spec.get("package") or "", {}).get("escalate", True):
             entries += [dict(e, tier="heavy") for e in self.cfg["pools"][esc]]
@@ -957,11 +965,12 @@ class Dispatcher:
             entries = [dict(e, tier="heavy") for e in entries]
         if spec.get("provider") and own:  # a trial provider sits in no pool: its own rungs, then spec.pool's ladder as usual
             # tier "trial": an infra failure there hands the work back instead of moving sideways into the pool
-            entries = [dict(e, provider=spec["provider"], tier="trial") for e in own] + [e for e in entries if e["provider"] != spec["provider"]]
+            entries = ([dict(e, provider=spec["provider"], tier="trial") for e in own] + [dict(e, provider=fb, tier="trial") for e in fb_rungs or []]
+                       + [e for e in entries if e["provider"] not in trial])
         elif spec.get("provider"):
             entries = [e for e in entries if e["provider"] == spec["provider"]]
         out, skipped = [], []
-        for e in [e for e in entries if e["provider"] != spec.get("provider") and (self.cfg["providers"].get(e["provider"]) or {}).get("rungs")]:
+        for e in [e for e in entries if e["provider"] not in trial and (self.cfg["providers"].get(e["provider"]) or {}).get("rungs")]:
             entries.remove(e)
             skipped.append("%s %s: trial provider, used only when spec.provider names it" % (e["provider"], e["model"]))
         for e in entries:
@@ -971,8 +980,8 @@ class Dispatcher:
                 out.append(e)
             else:
                 skipped.append("%s %s: %s" % (e["provider"], e["model"], why))
-        if spec.get("provider") and own and not any(e["provider"] == spec["provider"] for e in out):
-            out = []  # work named for a trial provider never skips it: while it is unavailable the work is handed back
+        if spec.get("provider") and own and not any(e["provider"] in trial for e in out):
+            out = []  # work named for a trial provider never skips it: while it and its fallback are unavailable the work is handed back
         return out, skipped
 
     def overlap(self, spec: Dict[str, Any], did: str) -> List[str]:

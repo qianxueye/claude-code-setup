@@ -326,6 +326,7 @@ EOF
 - `providers` 里 `codex` 以外的每一项是一个经 pi 运行的 provider，名字就是 pi 的 provider id，梯级里的 `model` 是 pi 的模型 id。字段：`enabled`、`peak_utc`（该 provider 的高峰价时段，这段时间跳过）、`nodes`、`host_flag_by_repo`（与 `codex` 相同）。只用 `codex-local.hosts.json` 里有 `pi` 字段的节点，与 Codex 共用节点的运行名额。
 - 只有本机能访问的模型服务（例如在本机所在的私有网络里）：给 provider 配 `tunnel: {"target": "<主机>:<端口>", "port": <节点端口>}` 和 `pi_models`（pi `models.json` 里单个 provider 的内容，不写 `baseUrl`）。每次运行时 rdispatch 从本机开一条 `ssh -R 127.0.0.1:<节点端口>:<target>` 反向隧道，经隧道确认服务应答后写入模型文件（`baseUrl` 指向隧道），运行结束时关闭隧道；隧道另有远端 `sleep` 兜底，派工器意外退出也会在限时后断开。可用性检查直接从本机访问 `<target>/slots`，不经代理。
 - provider 的 `limits` 可以给它的梯级压低 `timeout_sec`、`max_turns`、`repair_rounds`（取与 spec 中较小的值）；`max_turns` 写 `null` 时，这个 provider 的运行不限工具步数，仍由 `timeout_sec` 和 `repair_rounds` 限定。`rungs` 是只在 spec 指定该 provider 时使用的梯级，适合试用期的模型：配了 `rungs` 的 provider 即使出现在池里，没有被 spec 指定时也会跳过，不会被自动选用。
+- 配了 `rungs` 的 provider 可以再配 `fallback_by_repo`：`{仓库键: provider 名}`，值是另一个配了 `rungs` 的 provider，只对写了的仓库生效，没写的仓库照旧。spec 指定前者、`repo` 在表里时，梯级在它自己的 `rungs` 之后接上后者的 `rungs`，两者同属试用级：前者不可用，或者运行时出现基础设施故障，派工转到后者；前者的模型做了但没通过验收，也先走后者这一级，再走 `pool`。两者都不可用才交回。表里的 provider 指向自己或没有 `rungs` 时，派工被拒绝。按仓库配置是因为两个模型的输入能力可能不同，例如只收文本的模型接不了图片任务。
 - 模型服务端故障（provider 经 pi 报 API 错误，或隧道不通）记为 `endpoint`：不让节点进入冷却，也不换节点重试。
 - `limits` 里的值都是普通配置，有默认值，可以逐项覆盖。
 - 不支持 wave：wave 成员继续用 `codex-local.py run --wave`。
