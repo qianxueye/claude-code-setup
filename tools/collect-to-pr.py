@@ -351,85 +351,73 @@ def wave_module():
 
 
 def publish_wave(args):
-    """Every member of a verified wave as its PR, parents first; all members are checked before the first push, and a rerun skips what is published."""
+    """A verified wave as one PR from its verified integration branch; member branches are never pushed (rul-directive-2026-12-08-wave-no-pr-per-member)."""
     wv = wave_module()
     try:
         w, plan = wv.publish_plan(args.wave)
     except wv.Refuse as e:
         raise Stop(str(e))
+    verified = wv.last_pass(w)["integration"]
+    head = wv.git("rev-parse", "--verify", "-q", w["integration"]["ref"] + "^{commit}", check=False).stdout.strip()
+    if head != verified:
+        raise Stop("integration of wave %s is at %s, not the verified %s; rebuild and verify again" % (args.wave, head[:10], verified[:10]))
     spec = {}
     if args.spec:
         spec = json.load(sys.stdin if args.spec == "-" else open(args.spec, encoding="utf-8"))
+    if not w.get("pr") and not (spec.get("title") and spec.get("body")):
+        raise Stop("wave %s needs title and body in --spec for its one PR" % args.wave)
     cfg = load_config(args.repo)
+    items = [i for m in plan for i in m["items"]]
+    branch = "wave/" + args.wave
+    if wv.git("rev-parse", "-q", "--verify", "refs/heads/" + branch, check=False).returncode == 0:
+        if wv.head_of(branch) != head:
+            raise Stop("branch %s exists at %s, not the verified integration %s" % (branch, wv.head_of(branch)[:10], head[:10]))
+    elif not DRY:
+        wv.git("branch", branch, head)
+    marker = os.path.join(wv.markers_dir(), head) if wv.CFG["pass_marker_dir"] else ""
+    if not DRY and marker and not os.path.exists(marker):
+        os.makedirs(os.path.dirname(marker), exist_ok=True)
+        with open(marker, "w") as f:
+            f.write("wave %s pass on integration %s\n" % (args.wave, head))
+    body = spec.get("body")
+    if body and items and not re.search(r"^Queue:", body, re.M):
+        body = body.rstrip("\n") + "\n\nQueue: %s\n" % ", ".join(items)
+    sub = argparse.Namespace(repo=args.repo, branch=branch, into_pr=w.get("pr"), new=not w.get("pr"), draft=bool(spec.get("draft")),
+                             title=spec.get("title"), body_file=None, body_text=body, base=None, queue=None,
+                             retire=[m["task"] for m in plan if m["task"]], tests=["auto"], dry_run=args.dry_run, owner_ruling=None)
+    print("wave %s: one PR from %s at %s (%d members; member branches are not pushed)" % (args.wave, branch, head[:10], len(plan)))
+    if DRY:
+        return 0
+    wt, temp = wv.worktree_of(branch), ""
+    if not wt:
+        wt = temp = os.path.join(wv.WAVE_DIR, "wt", args.wave + "-publish")
+        wv.git("worktree", "add", "-q", temp, branch)
     home = os.getcwd()
-    problems, slugs = [], set()
-    if wv.REMOTE != "origin":
-        problems.append("the wave remote is %s, but publishing pushes to origin" % wv.REMOTE)
-    for m in plan:
-        s = spec.get(m["branch"]) or {}
-        if not m["worktree"]:
-            problems.append("%s is checked out in no worktree" % m["branch"])
-        else:
-            os.chdir(m["worktree"])
-            try:
-                slugs.add(origin_slug().lower())
-            except Stop as e:
-                problems.append(str(e))
-            finally:
-                os.chdir(home)
-        if not m["pr"] and not (s.get("title") and s.get("body")):
-            problems.append("%s has no PR and no title and body in --spec" % m["branch"])
-        if not m["pr"] and len(m["items"]) == 1 and cfg["queue_record"]:
-            try:
-                if "pr=new" not in queue_line(cfg, m["items"][0]):
-                    problems.append("queue line %s of %s does not carry {pr=new}" % (m["items"][0], m["branch"]))
-            except Stop as e:
-                problems.append(str(e))
-    pinned = os.environ.get("GH_REPO")
-    if len(slugs) > 1:
-        problems.append("members push to different repositories: %s" % ", ".join(sorted(slugs)))
-    elif slugs and pinned and pinned.lower() not in slugs:
-        problems.append("GH_REPO is %s, but the members push to %s" % (pinned, next(iter(slugs))))
-    if problems:
-        raise Stop("wave %s not published, nothing pushed:\n  %s" % (args.wave, "\n  ".join(problems)))
-    if slugs:
-        os.environ["GH_REPO"] = next(iter(slugs))
+    os.chdir(wt)
     try:
-        return publish_members(args, wv, plan, spec, cfg, home)
+        rc = publish(sub)
     finally:
-        if pinned is None:
-            os.environ.pop("GH_REPO", None)
-        else:
-            os.environ["GH_REPO"] = pinned
-
-
-def publish_members(args, wv, plan, spec, cfg, home):
-    """Publish the checked plan member by member; gh calls go to the repository GH_REPO names."""
-    gh = tool("COLLECT_GH")
-    for m in plan:
-        s = spec.get(m["branch"]) or {}
-        sub = argparse.Namespace(repo=args.repo, branch=m["branch"], into_pr=m["pr"], new=not m["pr"], draft=bool(s.get("draft")),
-                                 title=s.get("title"), body_file=None, body_text=s.get("body"), base=None if m["pr"] or m["base"] == wv.MAIN else m["base"],
-                                 queue=m["items"][0] if not m["pr"] and len(m["items"]) == 1 and cfg["queue_record"] else None,
-                                 retire=[m["task"]] if m["task"] else [], tests=["auto"], dry_run=args.dry_run, owner_ruling=None,
-                                 skip_stack_rule=m["base"] != wv.MAIN)
-        print("wave %s: %s (%s%s)" % (args.wave, m["branch"], "PR #%s" % m["pr"] if m["pr"] else "new PR", ", on " + m["base"]))
-        os.chdir(m["worktree"])
+        os.chdir(home)
+        if temp:
+            wv.git("worktree", "remove", "--force", temp, check=False)
+    num = getattr(sub, "published", None)
+    if num is None:
+        return rc
+    with wv.locked():
+        w = wv.load(args.wave)
+        w.update(pr=int(num), published_at=wv.iso(time.time()), state="published")
+        wv.save(w)
+    failed = []
+    for qid in items if cfg["queue_record"] else []:
         try:
-            rc = publish(sub)
-            if m["pr"] and m["base"] != wv.MAIN:
-                cur = json.loads(run(gh + ["pr", "view", str(m["pr"]), "--json", "baseRefName"], net=True))["baseRefName"]
-                if cur != m["base"]:
-                    run(gh + ["pr", "edit", str(m["pr"]), "--base", m["base"]], write=True, net=True)
-        finally:
-            os.chdir(home)
-        if not DRY and getattr(sub, "published", None) not in (None, "<new>"):
-            wv.record_published(args.wave, m["branch"], int(sub.published))
-        if rc:
-            print("collect-to-pr: wave %s stopped after %s (exit %d); rerun to continue" % (args.wave, m["branch"], rc), file=sys.stderr)
-            return rc
-    print("wave %s: %d member(s) published" % (args.wave, len(plan)))
-    return 0
+            line = queue_line(cfg, qid)
+            if "pr=new" in line:
+                run(tool("COLLECT_RECORDS") + ["task-update", cfg["queue_record"], "--replace", line, line.replace("pr=new", "pr=#%s" % num, 1)], write=True)
+        except Stop as e:
+            failed.append("queue %s: %s" % (qid, e))
+    for f in failed:
+        print("collect-to-pr: after-publish step failed (rerun to retry): %s" % f, file=sys.stderr)
+    return rc or (6 if failed else 0)
 
 
 if __name__ == "__main__":

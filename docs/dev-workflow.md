@@ -11,7 +11,7 @@ Terms
 - Land step: the last step of a branch: its single base merge, the pin re-record, the final targeted tests, the push.
 - Merge queue: the batching tool that merges ready PRs after a batch gate.
 - Lane: a session that owns one stage (dispatch, collection, review threads, close-out).
-- Wave: the packages of one triage, started from one recorded base commit, integrated and verified together, published together and merged as one batch.
+- Wave: the packages of one triage, started from one recorded base commit, integrated and verified together, published as one PR and merged as one batch.
 
 ## 1. Dispatch
 
@@ -71,13 +71,14 @@ Every brief states:
 
 - Outside a wave, a local commit goes into a PR in the same turn: folded into its open PR or the area's bundle PR, or opened as a new PR (a draft when unfinished). [collect-to-pr.py]
 - An unpushed committed branch is owed by its owner after 15 min (default, plain configuration) and refuses that session's stop. A wave member is owed only from its wave's close (or close deadline) plus a grace period (default 4 h, plain configuration); unreadable wave state falls back to the 15-minute rule. [dispatch-stop-guard, stale-work-watch.py: report]
-- A wave publishes after its integration pass: `collect-to-pr.py --wave <id> [--spec <json>]` pushes every member as its PR in integration order, chain members stacked on their parent; it checks every member before the first push and refuses if any cannot publish. Reviews run in parallel; each member gets one fix round. [collect-to-pr.py, wave.py]
+- A wave publishes only after its integration pass, as one PR built from the verified integration branch; member branches are never pushed as PRs of their own (rul-directive-2026-12-08-wave-no-pr-per-member). `collect-to-pr.py --wave <id> [--spec <json>]` pushes that one PR and refuses an unverified wave or an integration head that differs from the verified one. The PR gets one review and one fix round. [collect-to-pr.py, wave.py]
 - Nothing waits locally for a bundle to fill or for a full preflight; a targeted-test pass on the exact commit is enough to push. [pre-push hook]
 - A new PR opens only through `collect-to-pr.py --new`, which decides from open PRs and git ancestry: a branch with no open PR under it opens against the default branch; a branch built on a root PR opens as that PR's single follow-up, or folds into the follow-up it already has; a branch built on a stacked PR folds into it. Any other stack needs an Owner ruling (`--owner-ruling`). [collect-to-pr.py, block-gh-body-path]
 - Publish with `collect-to-pr.py --repo <key> --branch <b> (--into-pr <n> | --new --title <t> --body-file <f|->) [--draft] [--retire <run>] [--queue <id>]`. [collect-to-pr.py]
   - It refuses a dirty tree, a fold that is not a fast-forward, a branch with nothing beyond the base, and PR text without the configured language.
   - It runs targeted tests unless a pass marker exists for the head, retries network steps with bounded waits, and can be rerun after a failure.
 - A PR is one self-contained, working, revertible increment; commit, file or agent counts do not set its boundary. [manual]
+- Choose the publish plan with the fewest PRs, review rounds and merge batches that keeps each PR one coherent, revertible increment; one large coherent PR costs less than many small ones. A tool's default never sets the PR count: when a default would open more PRs, change the tool before publishing. [manual]
 - A draft whose content is complete and green is marked ready at once, also when stacked; the merge queue takes stacked members with their parent. [manual]
 - Unfinished means draft, not `hold`; `hold` is for a safety stop or an Owner hold. [manual]
 - A review finding that needs fixing is fixed in the PR under review; a follow-up PR fixes its own findings in place and opens no further PR. Every other finding is recorded as deferred and resolved later in a few batched PRs; PRs open with restraint (rul-directive-2026-12-06-review-fixes-in-pr). [manual]
@@ -113,7 +114,7 @@ Every brief states:
 
 - A ready PR without `hold`, with a usable review verdict on its head and no unresolved threads, enters the next batch by itself. [merge queue]
 - Batch size and the related-test selection cap are project settings; a member that would exceed the cap waits for the next batch. [merge queue]
-- A wave with a recorded integration pass, all of whose members are ready, batches alone: the batch cap becomes the wave size, and the related-test cap is waived only while the pass covers exactly the member heads in the batch. The batch gate still runs once. [merge queue, wave.py passed-heads]
+- A wave's PR with a recorded integration pass on its head batches alone; the related-test cap is waived only while the pass covers exactly that head. The batch gate still runs once. [merge queue, wave.py passed-heads]
 - The batch gate runs the full suite on the batch head; a job that failed on a timeout is an environment failure and is rerun once. [merge queue]
 - A merge happens only through the gate, with a review verdict on every member head. [require-remote-review, merge queue]
 - Watch the queue log for the first gate failure and dispatch the fix at once; the failure test list is complete only after every job ends. [manual]

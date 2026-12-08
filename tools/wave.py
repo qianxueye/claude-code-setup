@@ -904,7 +904,7 @@ def verify(wid, delta=False):
             if CFG["pass_marker_dir"]:
                 d = markers_dir()
                 os.makedirs(d, exist_ok=True)
-                for b, h in rec["heads"].items():
+                for h in list(rec["heads"].values()) + [integ]:
                     with open(os.path.join(d, h), "w") as f:
                         f.write("wave %s %s pass on integration %s\n" % (wid, rec["mode"], integ))
         save(w)
@@ -948,23 +948,14 @@ def publish_plan(wid):
     return w, plan
 
 
-def record_published(wid, branch, pr):
-    with locked():
-        w = load(wid)
-        m = member(w, branch)
-        m["pr"] = pr
-        m["published_at"] = iso(time.time())
-        if all(x.get("published_at") for x in w["members"] if x.get("head")):
-            w["state"] = "published"
-        save(w)
-
-
 def passed_heads():
     """[{wave, prs: {pr: head}}] of verified or published waves whose last decided verify passed; a merge queue reads this."""
     res = []
     for w in all_waves():
         v = last_pass(w) if w.get("state") in ("verified", "published") else None
-        if v:
+        if v and w.get("pr"):
+            res.append({"wave": w["id"], "prs": {str(w["pr"]): v["integration"]}, "order": [str(w["pr"])], "complete": True})
+        elif v:
             ms = [member(w, b) for b in w["integration"]["order"] if b in v["heads"]]
             prs = {str(m["pr"]): v["heads"][m["branch"]] for m in ms if m.get("pr")}
             res.append({"wave": w["id"], "prs": prs, "order": [str(m["pr"]) for m in ms if m.get("pr")],
