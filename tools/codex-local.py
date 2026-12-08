@@ -326,7 +326,7 @@ def worktrees(repo_path: str) -> Dict[str, str]:
 
 def ended_before(line: str, since: float) -> bool:
     """True when the line's end= stamp is older than `since` (an earlier run under the same task name)."""
-    m = re.search(r"\bend=(\d+)", line)
+    m = re.search(r"(?<!\S)end=(\d+)", line)
     return bool(since and m and int(m.group(1)) < since)
 
 
@@ -2392,7 +2392,7 @@ def foreign_codex(ps: List[Dict[str, str]], work_root: str) -> List[Dict[str, An
 def exit_of_line(line: str) -> Tuple[Optional[int], Optional[int], Optional[int]]:
     """(exit code, end epoch, dirty count) of a node exit line."""
     code = exit_code_of(line)
-    e = re.search(r"\bend=(\d+)", line)
+    e = re.search(r"(?<!\S)end=(\d+)", line)
     d = re.search(r"\bdirty=(\d+)", line)
     return code, int(e.group(1)) if e else None, int(d.group(1)) if d else None
 
@@ -2842,7 +2842,7 @@ def apply_node_patch(h: Cfg, a: argparse.Namespace, cfg: Cfg, tdir: str, meta: D
     pfile = os.path.join(tdir, "node.patch")
     src = "%s/src/%s" % (rdir, repo_dir)
     base = meta.get("base_sha") or meta.get("base")
-    r = ssh_run(h, "cd %s && git add -N . && git diff --binary %s" % (shlex.quote(src), shlex.quote(base)), timeout=300)
+    r = ssh_run(h, "cd %s && git add -N . && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.quotepath GIT_CONFIG_VALUE_0=false git diff --binary %s" % (shlex.quote(src), shlex.quote(base)), timeout=300)
     if r.returncode:
         die("cannot read the node checkout's changes (%s); next: retry report" % ssh_err(r))
     patch = r.stdout
@@ -3098,7 +3098,7 @@ def host_status_entry(repo: str, task: str, cfg: Cfg, tdir: str, meta: Dict[str,
     # which may be an earlier run's under a reused task name.
     live = summ["state"] == "ok" and rs.get("alive") is True and (not meta.get("pid") or str(rs.get("pid")) == str(meta.get("pid")))
     line = exit_line(cfg, task, tdir, memo, since=started_ts)
-    if live and not re.search(r"\bend=\d+", line):
+    if live and not re.search(r"(?<!\S)end=\d+", line):
         line = ""
     code: Optional[int] = None
     end: Optional[int] = None

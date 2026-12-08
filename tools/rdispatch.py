@@ -99,12 +99,16 @@ def load_config(path: str = CONFIG_PATH) -> Dict[str, Any]:
     except FileNotFoundError:
         user = {}
     for k, v in user.items():
-        if isinstance(v, dict) and isinstance(cfg.get(k), dict) and k != "pools":
+        if k == "packages" and isinstance(v, dict) and isinstance(cfg.get(k), dict):
+            cfg[k] = dict(cfg[k], **{n: dict(cfg[k].get(n) or {}, **r) if isinstance(r, dict) else r for n, r in v.items()})
+        elif isinstance(v, dict) and isinstance(cfg.get(k), dict) and k != "pools":
             cfg[k] = dict(cfg[k], **v)
         else:
             cfg[k] = v
     cfg["limits"] = dict(LIMITS, **(cfg.get("limits") or {}))
     cfg["state_dir"] = os.path.expanduser(cfg["state_dir"])
+    if not os.path.isabs(cfg["state_dir"]):
+        cfg["state_dir"] = os.path.join(os.path.dirname(os.path.abspath(path)), cfg["state_dir"])
     return cfg
 
 
@@ -187,23 +191,26 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p.strip() for p in paths):
         raise Refuse("spec.allowed_write_paths is required: a non-empty list of repo-relative paths, dir/ prefixes or globs")
     for p in paths:
-        if p.startswith("/") or ".." in p.split("/") or p in ("*", "**", "/"):
+        if p.startswith("/") or ".." in p.split("/") or re.fullmatch(r"[*/]+", p):
             raise Refuse("allowed path %r is absolute, climbs out, or allows everything" % p)
     for k in ("item", "dest"):
-        if k in spec and (not isinstance(spec[k], str) or not spec[k].strip()):
-            raise Refuse("spec.%s must be a non-empty string (codex-local --%s)" % (k, k))
+        if k in spec and (not isinstance(spec[k], str) or not spec[k].strip() or "\0" in spec[k]):
+            raise Refuse("spec.%s must be a non-empty string without NUL (codex-local --%s)" % (k, k))
         if k in spec and "--" + k not in run_flags():
             raise Refuse("spec.%s needs `codex-local.py run --%s`, which this codex-local.py does not offer" % (k, k))
     if spec.get("wave"):
         raise Refuse("waves are not supported by rdispatch v1; wave members keep using codex-local.py run --wave")
     pool = spec.get("pool", "standard")
+    steps = spec.get("steps", [])
+    if not isinstance(steps, list) or not all(isinstance(s, str) and s.strip() for s in steps):
+        raise Refuse("spec.steps must be a list of non-blank strings")
     if spec.get("package") is not None:
-        rule = cfg.get("packages", {}).get(spec["package"])
+        rule = cfg.get("packages", {}).get(spec["package"]) if isinstance(spec["package"], str) else None
         if not rule:
             raise Refuse("spec.package must be one of %s" % ", ".join(sorted(cfg.get("packages", {}))))
         if "pool" in spec and spec["pool"] != rule["pool"]:
             raise Refuse("package %s runs on pool %s; drop spec.pool" % (spec["package"], rule["pool"]))
-        if rule.get("require_steps") and not spec.get("steps"):
+        if rule.get("require_steps") and not steps:
             raise Refuse("package %s needs its checked requirements in spec.steps" % spec["package"])
         pool = rule["pool"]
     if pool not in cfg["pools"]:
@@ -303,11 +310,13 @@ def _may_meet(x: str, y: str) -> bool:
     """False only when the literal text before the first or after the last wildcard proves the patterns disjoint."""
     if x == y or y.startswith(x.rstrip("/") + "/") or x.startswith(y.rstrip("/") + "/"):
         return True
-    wild = re.compile(r"[*?\[]")
+    wild = re.compile(r"\*|\?|\[[^\]]*\]")
     if not (wild.search(x) or wild.search(y)):
         return False
     px, py = wild.split(x, 1)[0], wild.split(y, 1)[0]
-    sx, sy = wild.split(x)[-1] if wild.search(x) else x, wild.split(y)[-1] if wild.search(y) else y
+    if not (wild.search(x) and wild.search(y)):
+        return px.startswith(py) or py.startswith(px)  # a plain entry also covers everything below it
+    sx, sy = wild.split(x)[-1], wild.split(y)[-1]
     return (px.startswith(py) or py.startswith(px)) and (sx.endswith(sy) or sy.endswith(sx))
 
 
@@ -426,7 +435,7 @@ def task_body(spec: Dict[str, Any], att: Dict[str, Any], context: List[str]) -> 
     if spec["steps"]:
         L += ["## Steps", *["%d. %s" % (i + 1, s) for i, s in enumerate(spec["steps"])], ""]
     L += ["## Files you may change",
-          "Only these paths (exact file, directory ending in /, or glob). A change to any other path is refused and the attempt is discarded:",
+          "Only these paths (a file or directory with everything below it, or a glob). A change to any other path is refused and the attempt is discarded:",
           *["- `%s`" % p for p in spec["allowed_write_paths"]], "",
           "## Acceptance",
           "After you exit, the dispatcher runs this command in your checkout, outside your sandbox, and accepts the change only on exit code 0:",
@@ -605,9 +614,12 @@ class CodexProvider(Provider):
             raise Refuse("record %s or %s already exists; pick a new spec.task" % (rid, tdir))
         if rec:  # an earlier attempt of this dispatch wrote it, then its launch started no run
             con.close()
-            r = subprocess.run([PY, cl.RECORDS_PY, "task-update", rid, "--body-file", "-", "--reason", "rdispatch %s retry" % att["dispatch"]],
-                               input=body, text=True, capture_output=True, timeout=120,
-                               env=dict(os.environ, RECORDS_ACTOR=os.environ.get("RECORDS_ACTOR") or "rdispatch"))
+            try:
+                r = subprocess.run([PY, cl.RECORDS_PY, "task-update", rid, "--body-file", "-", "--reason", "rdispatch %s retry" % att["dispatch"]],
+                                   input=body, encoding="utf-8", capture_output=True, timeout=120,
+                                   env=dict(os.environ, RECORDS_ACTOR=os.environ.get("RECORDS_ACTOR") or "rdispatch"))
+            except subprocess.TimeoutExpired:
+                raise Refuse("records.py task-update %s timed out; the update may have committed, check the record before retrying" % rid)
             if r.returncode:
                 raise Refuse("records.py task-update %s failed: %s" % (rid, (r.stderr or r.stdout).strip()[-200:]))
         else:
@@ -634,14 +646,15 @@ class CodexProvider(Provider):
         log = os.path.join(logdir, "launch.log")
         with open(log, "wb") as lf:
             p = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, env=env)
-            deadline = time.time() + self.lim["launch_timeout_sec"]
+            deadline = time.monotonic() + self.lim["launch_timeout_sec"]
             while True:
+                left = deadline - time.monotonic()
                 try:
-                    rc = p.wait(timeout=5)
+                    rc = p.wait(timeout=min(5, left) if left > 0 else 5)
                     break
                 except subprocess.TimeoutExpired:
                     # Once run-meta names the remote dir, codex-local is starting the run (ssh step capped at 300 s): killing it would orphan the run.
-                    if time.time() < deadline or (cl.load_meta(tdir).get("remote_dir") and time.time() < deadline + LAUNCH_GRACE_SEC):
+                    if time.monotonic() < deadline or (cl.load_meta(tdir).get("remote_dir") and time.monotonic() < deadline + LAUNCH_GRACE_SEC):
                         continue
                     p.kill()
                     p.wait()
@@ -654,7 +667,7 @@ class CodexProvider(Provider):
             last = (text.strip().splitlines() or ["rc=%d" % rc])[-1]
             kind = launch_failure_kind(rc, text)
             if kind:
-                raise InfraError(kind, node, last if rc != 124 else "launch timed out after %ds: %s" % (self.lim["launch_timeout_sec"], last),
+                raise InfraError(kind, node, last if rc != 124 else "launch timed out after %ss: %s" % (self.lim["launch_timeout_sec"], last),
                                  reusable=not meta.get("remote_dir") and not os.path.exists(tdir))
             raise Refuse("codex-local refused the launch: %s" % last[:300])
         return {"node": node, "task": task, "repo": repo, "tdir": tdir, "rdir": meta["remote_dir"], "pid": meta["pid"],
@@ -702,7 +715,7 @@ class CodexProvider(Provider):
 
     def fetch_patch(self, h: Dict[str, Any]) -> bytes:
         src = "%s/src/%s" % (h["rdir"], h["repo_dir"])
-        r = self._ssh(h, "cd %s && git add -N . && git diff --binary %s\n" % (shlex.quote(src), shlex.quote(h["base_sha"])), timeout=300)
+        r = self._ssh(h, "cd %s && git add -N . && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.quotepath GIT_CONFIG_VALUE_0=false git diff --binary %s\n" % (shlex.quote(src), shlex.quote(h["base_sha"])), timeout=300)
         if r.returncode:
             raise InfraError("down", h["node"], "cannot read the node checkout: %s" % self.cl.ssh_err(r))
         return r.stdout if isinstance(r.stdout, bytes) else str(r.stdout).encode()
@@ -716,7 +729,7 @@ class CodexProvider(Provider):
 
     def verify_result(self, h: Dict[str, Any]) -> Tuple[Optional[int], str]:
         g, d = shlex.quote(h["gate"]), shlex.quote(h["rdir"])
-        r = self._ssh(h, "echo \"RC $(cat %s.verify-rc 2>/dev/null)\"\necho ---\ntail -c 400000 %s/verify.log 2>/dev/null\n" % (g, d), timeout=120)
+        r = self._ssh(h, "echo \"RC $(cat %s.verify-rc 2>/dev/null)\"\necho ---\ntail -c 400000 %s/verify.log 2>/dev/null || true\n" % (g, d), timeout=120)
         if r.returncode:
             raise InfraError("down", h["node"], "cannot read the verify result: %s" % self.cl.ssh_err(r))
         text = self.cl.ssh_text(r)
@@ -772,8 +785,11 @@ class CodexProvider(Provider):
         if accepted and apply:
             log = os.path.join(h["logdir"], "report.log")
             with open(log, "wb") as lf:
-                r = subprocess.run([PY, CODEX_LOCAL, "report", h["task"], "--repo", h["repo"], "--expect-sha256", h["digest"]],
-                                   stdout=lf, stderr=subprocess.STDOUT, timeout=900)
+                try:
+                    r = subprocess.run([PY, CODEX_LOCAL, "report", h["task"], "--repo", h["repo"], "--expect-sha256", h["digest"]],
+                                       stdout=lf, stderr=subprocess.STDOUT, timeout=900)
+                except subprocess.TimeoutExpired:
+                    return "apply failed: report timed out after 900 s; check whether the patch was applied before applying it again"
             meta = self.cl.load_meta(h["tdir"])
             if r.returncode or meta.get("patch_applied") != h["digest"]:
                 with open(log, encoding="utf-8", errors="replace") as f:
@@ -781,8 +797,11 @@ class CodexProvider(Provider):
             return "applied to %s" % meta.get("wt")
         log = os.path.join(h["logdir"], "retire.log")
         with open(log, "wb") as lf:
-            r = subprocess.run([PY, CODEX_LOCAL, "retire", h["task"], "--repo", h["repo"], "--reason",
-                                "rdispatch %s: %s" % (h.get("dispatch", "?"), reason)], stdout=lf, stderr=subprocess.STDOUT, timeout=600)
+            try:
+                r = subprocess.run([PY, CODEX_LOCAL, "retire", h["task"], "--repo", h["repo"], "--reason",
+                                    "rdispatch %s: %s" % (h.get("dispatch", "?"), reason)], stdout=lf, stderr=subprocess.STDOUT, timeout=600)
+            except subprocess.TimeoutExpired:
+                return "retire failed: timed out after 600 s"
         if r.returncode or not os.path.exists(os.path.join(h["tdir"], "RETIRED")):
             with open(log, encoding="utf-8", errors="replace") as f:
                 return "retire failed: %s" % ((f.read().strip().splitlines() or ["?"])[-1][:200])
@@ -815,8 +834,7 @@ class Dispatcher:
         if spec["pool"] == esc:
             entries = [dict(e, tier="heavy") for e in entries]
         if spec.get("provider"):
-            forced = [e for e in entries if e["provider"] == spec["provider"]]
-            entries = forced or entries
+            entries = [e for e in entries if e["provider"] == spec["provider"]]
         out, skipped = [], []
         for e in entries:
             prov = self.providers.get(e["provider"])
@@ -844,9 +862,17 @@ class Dispatcher:
     def run(self, spec: Dict[str, Any], resolve: Callable[[Dict[str, Any]], Tuple[str, str, List[str]]]) -> Dict[str, Any]:
         """resolve(spec) -> (base sha, repo path, context lines); raises Refuse."""
         start = self.clock()
-        did = "d%s-%s" % (datetime.datetime.fromtimestamp(start, datetime.timezone.utc).strftime("%m%d%H%M"), secrets.token_hex(2))
-        task = spec.get("task") or "rd-" + did[1:]
         base_sha, _repo_path, context = resolve(spec)
+        for _ in range(20):
+            did = "d%s-%s" % (datetime.datetime.fromtimestamp(start, datetime.timezone.utc).strftime("%m%d%H%M"), secrets.token_hex(3))
+            try:
+                os.makedirs(self.run_dir(did))
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise Refuse("cannot reserve a run directory under %s" % self.state_dir)
+        task = spec.get("task") or "rd-" + did[1:]
         ladder, skipped = self.ladder(spec, start)
         st = {"id": did, "task": task, "spec": spec, "status": "running", "pid": os.getpid(),
               "owner": os.environ.get("CLAUDE_CODE_SESSION_ID", ""), "started": now_iso(start), "base_sha": base_sha,
@@ -881,7 +907,8 @@ class Dispatcher:
                        "base_sha": base_sha, "provider": rung["provider"], "model": rung["model"], "effort": rung["effort"],
                        "tier": rung["tier"], "repair": repairs, "error": error, "hint": hint, "started": now_iso(self.clock())}
                 res = self.attempt(spec, att, context, seed, st)
-                reuse = res.get("reuse_task")
+                if res.get("reason") != "no_capacity":
+                    reuse = res.get("reuse_task")
                 st.pop("current", None)
                 st["attempts"].append({k: v for k, v in res.items() if k not in ("patch_bytes", "patch_text")})
                 self.save(st)
@@ -966,6 +993,10 @@ class Dispatcher:
                         prov.abort(h, aborted)
                 if p["phase"] == "gate" and not aborted:
                     patch = prov.fetch_patch(h)
+                    if self.clock() > deadline:
+                        aborted = "timeout"
+                        prov.abort(h, aborted)
+                        continue
                     digest = hashlib.sha256(patch).hexdigest()
                     check = check_patch(patch.decode("utf-8", "replace"), spec["allowed_write_paths"], spec["max_diff_lines"])
                     prov.gate(h, "verify" if check["ok"] else "skip")
@@ -1128,7 +1159,10 @@ def receipt(st: Dict[str, Any], res: Optional[Dict[str, Any]], lim: Dict[str, An
             L.append("verify tail:")
             L += [cut("  " + x) for x in res["verify_tail"]]
         L.append(cut("result: %s; patch %s" % (res.get("applied"), res.get("patch"))))
-        if st["spec"].get("apply", True):
+        if st["status"] == "handback":
+            L.append(cut("next: apply the verified patch %s in a clean worktree at %s, then `rdispatch.py ack %s`"
+                         % (res.get("patch"), str(st.get("base_sha") or "-")[:12], st["id"])))
+        elif st["spec"].get("apply", True):
             L.append("next: review the hunks, then codex-local.py commit %s --repo %s -m ... (or discard)" % (res["task"], st["spec"]["repo"]))
         else:
             L.append(cut("next: the run is retired; to use the change, git apply %s on a branch at %s (or discard)"
@@ -1139,7 +1173,8 @@ def receipt(st: Dict[str, Any], res: Optional[Dict[str, Any]], lim: Dict[str, An
         L.append("next: read the attempt logs if needed, then `rdispatch.py ack %s`" % st["id"])
     L.append("logs: %s" % os.path.dirname(atts[-1]["logdir"]) if atts else "logs: -")
     if len(L) > lim["receipt_lines"]:
-        L = L[: lim["receipt_lines"] - 1] + [L[-1]]
+        keep = max(1, min(3, lim["receipt_lines"] - 1))  # result, next and logs outrank hunks and stats
+        L = L[: lim["receipt_lines"] - keep] + L[-keep:]
     return "\n".join(cut(x) for x in L)
 
 
@@ -1186,10 +1221,11 @@ def cmd_run(a: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         print("dry-run: base %s; ladder %s; skipped %s; task body %d lines, %d chars; overlap %s"
               % (base[:12], " -> ".join("%s/%s" % (e["model"], e["effort"]) for e in ladder) or "-", "; ".join(skipped) or "-",
                  body.count("\n"), len(body), "; ".join(d.overlap(spec, "dry")) or "-"))
+        print(body)
         return 0
     st = d.run(spec, resolver(cfg))
     print(st["receipt"])
-    return 0 if st["status"] == "accepted" else 3
+    return 0 if st["status"] == "accepted" else 2 if st["status"] == "refused" else 3
 
 
 def states(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -1285,9 +1321,12 @@ def cmd_reap(a: argparse.Namespace, cfg: Dict[str, Any]) -> int:
                     if prov.poll(dict(h, lost=0, dead=0)).get("phase") == "exited":
                         break
                     time.sleep(5)
+                patch = prov.fetch_patch(h)
                 with open(os.path.join(h["logdir"], "reaped.patch"), "wb") as f:
-                    f.write(prov.fetch_patch(h))
-                notes.append("%s %s" % (task, prov.finish(h, False, False, "reaped orphan")))
+                    f.write(patch)
+                outcome = prov.finish(h, False, False, "reaped orphan")
+                failed = failed or outcome.startswith("retire failed")
+                notes.append("%s %s" % (task, outcome))
             except Exception as e:  # noqa: BLE001 - keep reaping the others
                 failed = True
                 notes.append("%s not reaped: %s" % (task, e))
