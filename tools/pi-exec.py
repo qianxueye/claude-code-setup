@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Run pi in place of `codex exec` on a build node: same arguments and output files, pi's JSON events rewritten as Codex events.
 
-Writes are confined to the Codex writable roots with sandbox-exec; the provider key comes from ~/.<provider>/api_key, reaches pi
-only, and is scrubbed from every output. pi exits 0 in JSON mode even when the request failed, so the last assistant message decides.
+sandbox-exec confines writes to the Codex writable roots plus /tmp and $TMPDIR, as Codex workspace-write does; the provider key
+comes from ~/.<provider>/api_key, reaches pi only, and is scrubbed from every output. pi exits 0 in JSON mode even when the
+request failed, so the last assistant message decides.
 """
 import argparse
 import json
@@ -86,7 +87,7 @@ def main() -> int:
         roots = json.loads(a.cfg.get("sandbox_workspace_write.writable_roots", "[]"))
     except ValueError:
         die_env("writable_roots is not JSON")
-    roots = sorted({os.path.realpath(os.path.expanduser(r)) for r in roots + [a.cwd]})
+    roots = sorted({os.path.realpath(os.path.expanduser(r)) for r in roots + [a.cwd, "/tmp", os.environ.get("TMPDIR") or "/tmp"]})
     rdir = os.path.dirname(os.path.abspath(a.last))
     agent_dir = os.path.join(rdir, "pi-agent")
     os.makedirs(agent_dir, exist_ok=True)
