@@ -193,6 +193,7 @@
   "limits.line_chars": "plain configuration; edit limits.line_chars in this file",
   "limits.no_capacity_wait_sec": "plain configuration; edit limits.no_capacity_wait_sec in this file",
   "limits.stop_block_cap": "plain configuration; edit limits.stop_block_cap in this file",
+  "providers.<name>.limits": "plain configuration; timeout_sec, max_turns and repair_rounds there lower the dispatch's values for that provider's rungs, and max_turns null removes the tool-step cap (timeout_sec and repair_rounds still end the run); edit providers.<name>.limits in this file",
   "providers.deepseek.peak_utc": "plain configuration (the provider's peak-price hours); edit providers.deepseek.peak_utc in this file",
   "fingerprint repeat = 2": "plain configuration; rdispatch.py Dispatcher._ladder stops repairs when two consecutive attempts share an error fingerprint",
   "dead polls = 2": "plain configuration; rdispatch.py CodexProvider.poll ends a run after two polls with no live process and no exit-status file",

@@ -120,6 +120,15 @@ def load_config(path: str = CONFIG_PATH) -> Dict[str, Any]:
     return cfg
 
 
+def rung_spec(cfg: Dict[str, Any], provider: str, spec: Dict[str, Any]) -> Dict[str, Any]:
+    """The spec a rung of `provider` runs under: its limits lower the caps, and a null limits.max_turns removes the tool-step cap."""
+    caps = (cfg["providers"].get(provider) or {}).get("limits") or {}
+    rs = dict(spec, **{k: min(spec[k], int(caps[k])) for k in RUNG_CAPS if caps.get(k) is not None})
+    if "max_turns" in caps and caps["max_turns"] is None:
+        rs["max_turns"] = None
+    return rs
+
+
 def now_iso(ts: Optional[float] = None) -> str:
     return datetime.datetime.fromtimestamp(ts if ts is not None else time.time(), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -539,8 +548,9 @@ def task_body(spec: Dict[str, Any], att: Dict[str, Any], context: List[str]) -> 
           "`%s`" % spec["verify_cmd"],
           "Run it yourself before you finish. Do not weaken tests or checks to make it pass unless a step says so.", "",
           "## Limits",
-          "Finish within %d minutes and %d tool steps; the run is stopped past either. The diff may have at most %d changed lines. "
-          "Leave the changes uncommitted in the working tree." % (spec["timeout_sec"] // 60, spec["max_turns"], spec["max_diff_lines"]), ""]
+          "Finish within %d minutes%s; the run is stopped past %s. The diff may have at most %d changed lines. "
+          "Leave the changes uncommitted in the working tree." % (spec["timeout_sec"] // 60, "" if spec["max_turns"] is None else " and %d tool steps" % spec["max_turns"],
+                                                                  "that" if spec["max_turns"] is None else "either", spec["max_diff_lines"]), ""]
     L += context
     if spec.get("seed_dispatch") and not att.get("error"):
         L += ["## Starting point", "This checkout already holds the change that dispatch %s made for this goal. Run the acceptance command first; "
@@ -1020,8 +1030,7 @@ class Dispatcher:
         while i < len(ladder) and rungs < spec["max_rungs"]:
             rung = ladder[i]
             rungs += 1
-            caps = (self.cfg["providers"].get(rung["provider"]) or {}).get("limits") or {}
-            rs = dict(spec, **{k: min(spec[k], int(caps[k])) for k in RUNG_CAPS if k in caps})
+            rs = rung_spec(self.cfg, rung["provider"], spec)
             seed = seed0  # each rung starts from the seed dispatch's patch, if any
             error, prev_fp, repairs, infra = "", None, 0, 0
             lateral = False
@@ -1120,7 +1129,7 @@ class Dispatcher:
                 if p["phase"] == "lost":
                     raise InfraError("lost", res["node"], "lost contact for %d polls" % self.lim["lost_polls"])
                 if not aborted:
-                    if p.get("steps", 0) > spec["max_turns"]:
+                    if spec["max_turns"] is not None and p.get("steps", 0) > spec["max_turns"]:
                         aborted = "max_turns"
                     elif p["phase"] != "exited" and self.clock() > deadline:
                         aborted = "timeout"
@@ -1490,7 +1499,7 @@ def cmd_run(a: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         _seed, seed_path = seed_patch(cfg, spec, base)
         ladder, skipped = d.ladder(spec, time.time())
         att = {"dispatch": "dry", "n": 1, "model": ladder[0]["model"] if ladder else "-", "effort": ladder[0]["effort"] if ladder else "-"}
-        body = task_body(spec, att, ctx)
+        body = task_body(rung_spec(cfg, ladder[0]["provider"], spec) if ladder else spec, att, ctx)
         print("dry-run: base %s; seed %s; ladder %s; skipped %s; task body %d lines, %d chars; overlap %s"
               % (base[:12], seed_path or "-", " -> ".join("%s/%s" % (e["model"], e["effort"]) for e in ladder) or "-", "; ".join(skipped) or "-",
                  body.count("\n"), len(body), "; ".join(d.overlap(spec, "dry")) or "-"))
@@ -1649,8 +1658,7 @@ def cmd_collect(a: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     prov = d.providers.get(name)
     if prov is None:
         raise Refuse("provider %s of run %s is not in rdispatch.json" % (name, task))
-    caps = (cfg["providers"].get(name) or {}).get("limits") or {}
-    rs = dict(spec, **{k: min(spec[k], int(caps[k])) for k in RUNG_CAPS if k in caps})
+    rs = rung_spec(cfg, name, spec)
     logdir = os.path.join(d.run_dir(a.id), "a%d" % cur["n"])
     with open(os.path.join(logdir, "verify.sh"), "rb") as f:
         vsha = hashlib.sha256(f.read()).hexdigest()
