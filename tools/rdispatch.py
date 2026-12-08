@@ -46,8 +46,11 @@ DEFAULT_CONFIG = {
         "standard": [{"provider": "deepseek", "model": "deepseek-flash", "effort": "high"},
                      {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}],
         "astra": [{"provider": "codex", "model": "gpt-6.2-astra", "effort": "xhigh"}],
+        "slim": [{"provider": "codex", "model": "gpt-6.2-sol", "effort": "xhigh"},
+                 {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}],
     },
     "escalate_to": "astra",
+    "packages": {"refactor": {"pool": "astra"}, "slim": {"pool": "slim", "escalate": False, "require_steps": True}},
     "providers": {"codex": {"nodes": []}, "deepseek": {"enabled": False, "peak_utc": {"weekdays": [0, 1, 2, 3, 4],
                                                                                         "ranges": ["01:00-04:00", "06:00-10:00"]}}},
     "api_error_patterns": [r"\b429\b", r"rate.?limit", r"\b5\d\d\b.*(error|status)", r"stream (error|disconnected)",
@@ -58,7 +61,7 @@ LAUNCH_GRACE_SEC = 360  # above codex-local's 300 s ssh cap for the start step
 STEP_RE = r'^\{"type":"item\.completed","item":\{"id":"[^"]*","type":"(command_execution|file_change|mcp_tool_call|web_search)"'
 SPEC_KEYS = {"repo", "task", "pool", "provider", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
              "base", "branch", "context", "rulings", "max_diff_lines", "repair_rounds", "max_rungs", "apply", "kind", "wave",
-             "item", "dest"}
+             "item", "dest", "package"}
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$")
 
 
@@ -180,6 +183,15 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     if spec.get("wave"):
         raise Refuse("waves are not supported by rdispatch v1; wave members keep using codex-local.py run --wave")
     pool = spec.get("pool", "standard")
+    if spec.get("package") is not None:
+        rule = cfg.get("packages", {}).get(spec["package"])
+        if not rule:
+            raise Refuse("spec.package must be one of %s" % ", ".join(sorted(cfg.get("packages", {}))))
+        if "pool" in spec and spec["pool"] != rule["pool"]:
+            raise Refuse("package %s runs on pool %s; drop spec.pool" % (spec["package"], rule["pool"]))
+        if rule.get("require_steps") and not spec.get("steps"):
+            raise Refuse("package %s needs its checked requirements in spec.steps" % spec["package"])
+        pool = rule["pool"]
     if pool not in cfg["pools"]:
         raise Refuse("spec.pool must be one of %s" % ", ".join(sorted(cfg["pools"])))
     for k in ("timeout_sec", "max_turns", "max_diff_lines", "repair_rounds", "max_rungs"):
@@ -785,7 +797,7 @@ class Dispatcher:
     def ladder(self, spec: Dict[str, Any], now: float) -> Tuple[List[Dict[str, Any]], List[str]]:
         entries = [dict(e, tier="pool") for e in self.cfg["pools"][spec["pool"]]]
         esc = self.cfg.get("escalate_to")
-        if esc and esc != spec["pool"]:
+        if esc and esc != spec["pool"] and self.cfg.get("packages", {}).get(spec.get("package") or "", {}).get("escalate", True):
             entries += [dict(e, tier="heavy") for e in self.cfg["pools"][esc]]
         if spec["pool"] == esc:
             entries = [dict(e, tier="heavy") for e in entries]

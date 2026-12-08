@@ -238,6 +238,20 @@ def test_same_fingerprint_twice_stops_repairs_and_moves_up(tmp_path):
     assert st["status"] == "accepted"
 
 
+def test_slim_package_stays_on_sol_and_refactor_runs_on_astra(tmp_path):
+    d, prov, cfg = make(tmp_path, [], pools={"standard": [{"provider": "fake", "model": "sol", "effort": "high"}],
+                                            "slim": [{"provider": "fake", "model": "sol", "effort": "xhigh"},
+                                                     {"provider": "fake", "model": "sol", "effort": "high"}],
+                                            "astra": [{"provider": "fake", "model": "astra", "effort": "xhigh"}]})
+    s = {"goal": "g", "verify_cmd": "true", "allowed_write_paths": ["tests/"], "base": "b", "branch": "c", "repo": "r"}
+    slim = d.ladder(rd.validate_spec(dict(s, package="slim", steps=["drop the duplicate case"]), cfg), 0.0)[0]
+    assert [(e["model"], e["effort"]) for e in slim] == [("sol", "xhigh"), ("sol", "high")]
+    assert [e["model"] for e in d.ladder(rd.validate_spec(dict(s, package="refactor"), cfg), 0.0)[0]] == ["astra"]
+    for bad in (dict(s, package="slim", steps=["x"], pool="astra"), dict(s, package="slim")):
+        with pytest.raises(rd.Refuse):
+            rd.validate_spec(bad, cfg)
+
+
 def test_ladder_alternate_then_astra_then_handback_with_hint(tmp_path):
     d, prov, cfg = make(tmp_path, [{"patch": OUTSIDE}, {"patch": OUTSIDE}, {"patch": ""}])
     st = d.run(spec(cfg), resolve)
