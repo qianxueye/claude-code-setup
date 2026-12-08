@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Publish a collected local branch into a PR: tests, push, PR, retire runs, optional queue line; --wave publishes every member of a verified wave.
+"""Publish a collected local branch into a PR: tests, push, PR, retire runs, optional queue line; --wave publishes a closed wave as one PR.
 
 --new opens a PR only where open PRs and git ancestry allow it (decide_new); --owner-ruling lifts the stacked-follow-up refusals.
 
@@ -351,8 +351,7 @@ def wave_module():
 
 
 def publish_wave(args):
-    """A closed wave as one PR from its integration branch; member branches are never pushed (rul-directive-2026-12-08-wave-no-pr-per-member).
-    Without a recorded pass the PR carries the full suite in CI (rul-directive-2026-12-08-all-work-to-pr-ci-full-suite)."""
+    """A closed wave as one PR from its integration branch; member branches are never pushed (rul-directive-2026-12-08-wave-no-pr-per-member)."""
     wv = wave_module()
     try:
         w, plan = wv.publish_plan(args.wave)
@@ -382,9 +381,7 @@ def publish_wave(args):
     if not DRY and marker and not os.path.exists(marker):
         os.makedirs(os.path.dirname(marker), exist_ok=True)
         with open(marker, "w") as f:
-            f.write(("wave %s pass on integration %s\n" if v else
-                     "wave %s integration %s: no local pass; the full suite runs in CI (rul-directive-2026-12-08-all-work-to-pr-ci-full-suite)\n")
-                    % (args.wave, head))
+            f.write(("wave %s pass on integration %s\n" if v else "wave %s integration %s\n") % (args.wave, head))
     body = spec.get("body")
     if body and items and not re.search(r"^Queue:", body, re.M):
         body = body.rstrip("\n") + "\n\nQueue: %s\n" % ", ".join(items)

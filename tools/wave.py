@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Waves: every ready queue item in one parallel round from one base commit; one integration at close; then one PR, whose full suite runs in CI.
+"""Waves: every ready queue item in one parallel round from one base commit; one integration at close; then publish together.
 
 Commands: open, add, remove, mark, status, close, verify, passed-heads. State: one JSON file per wave in the wave directory (no report files).
 Config: WAVE_CONFIG (default ~/.claude/tools/wave.json); keys in config/wave.example.json, design in the README section "Wave".
@@ -813,10 +813,8 @@ def cmd_close(a):
         if m.get("reason", "").startswith("left out at close"):
             print("  %-40s %s; owed under the normal rule from now" % (m["branch"], m["reason"]))
     print("integration %s at %s; heads check: %s" % (w["integration"]["ref"], head[:10], heads_note or "one head"))
-    if not getattr(a, "verify", False):
-        print("next: collect-to-pr.py --wave %s (the full suite runs in CI on its PR); wave.py verify %s is optional" % (w["id"], w["id"]))
-        return 0
-    return verify(w["id"], delta=False)
+    print("next: collect-to-pr.py --wave %s" % w["id"])
+    return 0
 
 
 # ---------------------------------------------------------------- verify
@@ -1022,12 +1020,11 @@ def main(argv=None):
     p.add_argument("--all", action="store_true")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_status)
-    p = sub.add_parser("close", help="Check the close rule and build the integration; --verify also runs verify on it.")
+    p = sub.add_parser("close", help="Check the close rule and build the integration.")
     p.add_argument("wave")
     p.add_argument("--dry-run", action="store_true", help="simulate merges with merge-tree; no worktree, branch or ref changes")
     p.add_argument("--force", action="store_true", help="close before the deadline with runs still going (they are left out)")
-    p.add_argument("--verify", action="store_true", help="also run wave.py verify on the integration (optional; CI runs the full suite)")
-    p.add_argument("--no-verify", action="store_true", help="the default; kept for existing callers")
+    p.add_argument("--no-verify", action="store_true")
     p.set_defaults(fn=cmd_close)
     p = sub.add_parser("verify", help="Run the verify command (or --delta: only the last failures) on the integration head.")
     p.add_argument("wave")
