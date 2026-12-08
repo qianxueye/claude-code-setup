@@ -1901,6 +1901,7 @@ def status_runs(now: float, running: List[Dict[str, str]], active_only: bool,
             if session is not None and meta.get("claude_session") != session:
                 continue
             state, code = run_state(cfg, task, tdir, act, memo)
+            state = run_status_state(state, meta)
             sc = scan_events(ev) if mt is not None else _blank_scan()
             started = meta.get("started") or ""
             try:
@@ -3074,6 +3075,17 @@ def host_summaries(now: float) -> List[Dict[str, Any]]:
     return out
 
 
+def run_status_state(state: str, meta: Cfg) -> str:
+    """Status word of a run: cancelled wins, and a done run whose result was taken reads collected."""
+    if meta.get("cancelled"):
+        return "cancelled"
+    if state == "done":
+        digest = meta.get("patch_applied")
+        taken = bool(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)) if meta.get("host") else meta.get("reported") is True
+        return "collected" if taken else state
+    return state
+
+
 def host_status_entry(repo: str, task: str, cfg: Cfg, tdir: str, meta: Dict[str, Any], now: float, active_only: bool,
                       session: Optional[str], summaries: Dict[str, Dict[str, Any]], cache: Dict[str, Any],
                       memo: Dict[str, Tuple[float, str]]) -> Optional[Dict[str, Any]]:
@@ -3111,6 +3123,7 @@ def host_status_entry(repo: str, task: str, cfg: Cfg, tdir: str, meta: Dict[str,
         state, code = "failed", 1
     else:
         state = "running"
+    state = run_status_state(state, meta)
     active = state == "running"
     if active_only and not active:
         return None
@@ -3139,6 +3152,33 @@ def host_status_entry(repo: str, task: str, cfg: Cfg, tdir: str, meta: Dict[str,
 # ---------------------------------------------------------------- cli
 
 RUN_MARKERS = ("RETIRED", "STOPPED")
+
+
+def cmd_cancel(a: argparse.Namespace) -> None:
+    cfg, tdir, _ = task_paths(a.repo, a.task)
+    meta = load_meta(tdir)
+    pid, host = meta.get("pid"), meta.get("host")
+    if not (type(pid) is int and pid > 0):
+        die("task %s has no started run to cancel; next: check the task name" % a.task)
+    if host:
+        h = host_cfg(host)
+        script = "\n".join(["set -u", "d=%s" % shlex.quote(meta.get("remote_dir") or ""),
+                            '[ "$(cat "$d/pid" 2>/dev/null)" = %d ] && ps -p %d -o command= 2>/dev/null | grep -qF "$d/run.sh" || { echo NOT_RUNNING; exit 0; }' % (pid, pid),
+                            "kill -TERM -- -%d" % pid,
+                            "for i in 1 2 3 4 5 6 7 8 9 10; do ps -p %d >/dev/null 2>&1 || break; sleep 0.5; done" % pid,
+                            "ps -p %d >/dev/null 2>&1 && kill -KILL -- -%d" % (pid, pid), "echo STOPPED", ""])
+        r = ssh_run(h, "bash -s", script.encode(), timeout=60)
+        if r.returncode:
+            die("cannot stop %s on %s: %s; next: check the host with ssh %s true" % (a.task, host, ssh_err(r), h["ssh"]))
+        if "STOPPED" not in ssh_text(r):
+            die("task %s is not running on %s; next: report it" % (a.task, host))
+    else:
+        if not runs_for(a.repo, a.task):
+            die("task %s is not running; next: report it" % a.task)
+        os.kill(pid, signal.SIGTERM)
+    meta["cancelled"] = True
+    save_meta(tdir, meta)
+    print("cancelled %s" % a.task)
 
 
 def write_retired(tdir: str, reason: str) -> None:
@@ -3367,6 +3407,9 @@ def main() -> None:
     p.add_argument("--seed-patch", help="with --host: patch applied to the checkout before Codex starts (repair rounds)")
     p.add_argument("--item", help="queue item id the run carries; recorded with --wave")
     p.set_defaults(fn=cmd_run)
+
+    p = add("cancel", "Stop a running run and mark it cancelled in run-meta.")
+    p.set_defaults(fn=cmd_cancel)
 
     p = add("report", "Print a compact (about 40 lines) summary of a run; reads only.")
     p.add_argument("--wt", help="worktree path when the run predates run-meta.json")
