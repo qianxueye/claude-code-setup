@@ -974,6 +974,7 @@ class CodexProvider(Provider):
         cl = self.cl
         hosts = {n: h for n, h in registry.items()
                  if (not allow or n in allow) and h.get("enabled", True) and not h.get("reverted") and not h.get("cloud")
+                 and not h.get("local_shell")  # codex-local refuses --verify-file there, and every launch carries one
                  and (not flag or h.get(flag)) and (self.engine == "codex" or h.get(self.engine))}
         out: Dict[str, int] = {}
 
