@@ -54,6 +54,7 @@ def drive(nc, monkeypatch, argv=("test", "--clean", "pytest", "tests/x.py"), inf
 
     monkeypatch.setattr(nc, "acquire", acquire)
     monkeypatch.setattr(nc, "node_sync", node_sync)
+    monkeypatch.setattr(nc, "prune_wt", lambda *a, **k: None)
     monkeypatch.setattr(nc, "run_remote", lambda *a, **k: (0, list(tail), dict(info)))
     monkeypatch.setattr(sys, "argv", ["node-check", argv[0], "--worktree", str(nc.repo)] + list(argv[1:]))
     return nc.entry()
@@ -211,7 +212,10 @@ NONE_SELECTED = {"marker": ("exit", 0), "summary": "no tests ran in 0.1s", "juni
     (("test", "--clean", "pytest", "-k", "nothing"), NONE_SELECTED, ()),
     (("test", "--clean", "pytest", "-k", "nothing"), dict(NONE_SELECTED, summary=None, junit=(0, 0, 0, 0)), ()),
     (("test", "--clean", "vitest", "src/none"), dict(NONE_SELECTED, marker=("exit", 1), summary=None), ("No test files found, exiting with code 1\n",)),
-], ids=["collect-only", "exit-5", "none-selected-summary", "none-selected-junit", "vitest-no-file"])
+    (("test", "--clean", "vitest", "--passWithNoTests", "src/none"), dict(NONE_SELECTED, summary=None), ("No test files found, exiting with code 0\n",)),
+    (("test", "--clean", "pytest", "tests/x.py"), dict(NONE_SELECTED, marker=None, ssh_rc=255), ()),
+], ids=["collect-only", "exit-5", "none-selected-summary", "none-selected-junit", "vitest-no-file", "vitest-pass-with-no-tests",
+        "connection-lost"])
 def test_a_run_that_ran_no_test_writes_neither_marker(nc, monkeypatch, capsys, argv, info, tail):
     drive(nc, monkeypatch, argv, info, tail)
     assert markers(nc) == ([], [])
@@ -232,6 +236,31 @@ def test_red_selection_withholds_the_pass_until_it_turns_green(nc, monkeypatch, 
     assert len(markers(nc)[0]) == 1 and markers(nc)[1] == []
 
 
+def test_a_failure_recorded_while_a_pass_is_written_removes_the_pass(nc, tmp_path, monkeypatch):
+    real = os.listdir
+    calls = []
+
+    def listdir(path):
+        calls.append(path)
+        if len(calls) == 1:  # the failing run writes its key right after the passing run's check
+            os.makedirs(path, exist_ok=True)
+            open(os.path.join(path, "other"), "w").close()
+            return []
+        return real(path)
+
+    os.makedirs(tmp_path / "targeted-fail" / "abc")
+    monkeypatch.setattr(nc.os, "listdir", listdir)
+    lines = nc.record_targeted(str(tmp_path), "abc", "k1", "PASS", "1 passed")
+    assert not (tmp_path / "targeted-ok" / "abc").exists() and "still red: other" in lines[0]
+
+
+def test_vitest_selection_key_ignores_the_webadmin_prefix(nc, monkeypatch):
+    vfail = dict(PASS_INFO, marker=("exit", 1), summary=None)
+    drive(nc, monkeypatch, ("test", "--clean", "vitest", "webadmin/src/a.test.ts"), vfail)
+    drive(nc, monkeypatch, ("test", "--clean", "vitest", "src/a.test.ts"), dict(PASS_INFO, summary=None))
+    assert len(markers(nc)[0]) == 1 and markers(nc)[1] == []
+
+
 def test_a_run_stopped_with_no_failure_is_not_red(nc, monkeypatch, capsys):
     mark = ("stalled", 0) if "stalled" in nc.RUNNER_MARK_RE.pattern else ("timeout", None)
     stopped = {"marker": mark, "summary": None, "junit": None, "ssh_rc": 124, "stall_sec": 5}
@@ -247,10 +276,34 @@ def preflight_ok(nc):
 
 @pytest.mark.parametrize("extra,recorded", [((), True), (("checkout changed during checks\n",), False)], ids=["over-cap", "drift"])
 def test_preflight_refused_only_by_the_push_test_cap_records_the_head(nc, monkeypatch, extra, recorded):
+    monkeypatch.setattr(nc, "preflight_phase", lambda top: "push")
     subprocess.run(["git", "-C", str(nc.repo), "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
     failed = {"marker": ("exit", 1), "summary": None, "junit": None, "ssh_rc": 1}
     drive(nc, monkeypatch, ("preflight",), failed, ("error: %s\n" % nc.OVER_CAP,) + extra)
     assert bool(preflight_ok(nc)) is recorded
+
+
+def test_cap_message_outside_the_push_phase_records_nothing(nc, monkeypatch):
+    subprocess.run(["git", "-C", str(nc.repo), "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
+    failed = {"marker": ("exit", 1), "summary": None, "junit": None, "ssh_rc": 1}
+    drive(nc, monkeypatch, ("preflight",), failed, ("error: %s\n" % nc.OVER_CAP,))
+    assert preflight_ok(nc) == []
+
+
+def test_post_merge_trap_keeps_the_scratch_postgres_cleanup(nc):
+    trap = [l for l in nc.script_postmerge(["a.py"], ["b.py"]).splitlines() if "trap" in l]
+    assert trap and all("pgstop" in l for l in trap)
+
+
+def test_pg_ctl_socket_dir_is_quoted_for_its_inner_shell(nc):
+    assert "-k '$pgd'" in nc.PG_SCRATCH
+
+
+def test_dsn_variable_must_be_a_shell_name(nc, monkeypatch):
+    monkeypatch.setattr(nc, "PG_DSN_VAR", "X;touch /tmp/p")
+    with pytest.raises(SystemExit) as e:
+        nc.script_preflight(str(nc.repo), ("true", "true", "false"), "abc")
+    assert e.value.code == 2
 
 
 def test_preflight_starts_a_scratch_postgres_under_the_configured_dsn_variable(nc):

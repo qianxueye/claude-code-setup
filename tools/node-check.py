@@ -468,7 +468,7 @@ pgstart() {
   local port; pgd=$(mktemp -d "${TMPDIR:-/tmp}/nc-pg.XXXXXX") || return 1
   port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])') || return 1
   env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 initdb -D "$pgd/data" -U postgres --auth=trust -E UTF8 >/dev/null 2>&1 \
-    && env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 pg_ctl -D "$pgd/data" -w -l "$pgd/log" -o "-p $port -k $pgd -c listen_addresses=127.0.0.1 -c fsync=off -c full_page_writes=off -c synchronous_commit=off" start >/dev/null 2>&1 \
+    && env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 pg_ctl -D "$pgd/data" -w -l "$pgd/log" -o "-p $port -k '$pgd' -c listen_addresses=127.0.0.1 -c fsync=off -c full_page_writes=off -c synchronous_commit=off" start >/dev/null 2>&1 \
     && createdb -h 127.0.0.1 -p "$port" -U postgres app_test >/dev/null 2>&1 || { echo "node-check: scratch postgres failed to start"; pgstop; return 1; }
   export @DSN@="postgresql+asyncpg://postgres@127.0.0.1:$port/app_test" DATABASE_URL="postgresql+asyncpg://postgres@127.0.0.1:$port/app_test"
 }
@@ -477,6 +477,8 @@ pgstart || exit 1""".replace("@DSN@", PG_DSN_VAR)
 
 
 def script_preflight(top, flags, sha, phase="cheap"):
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", PG_DSN_VAR):
+        fail("NODE_CHECK_PG_DSN_VAR must be a shell variable name, got %r" % PG_DSN_VAR, 2)
     py, docs, web = flags
     lines = ["ensure_py"]
     if web == "true":
@@ -538,7 +540,7 @@ def script_postmerge(main_files, branch_files):
     q = shlex.quote
     return "\n".join([
         "echo '== post-merge: %d main-side, %d branch-side changed files'" % (len(main_files), len(branch_files)),
-        "PM=\"$TMPDIR/nc-pm-$$\"; mkdir -p \"$PM\"; trap 'rm -rf \"$PM\"' EXIT",
+        "PM=\"$TMPDIR/nc-pm-$$\"; mkdir -p \"$PM\"; trap 'rm -rf \"$PM\"; ! declare -F pgstop >/dev/null || pgstop' EXIT",
         "printf '%s\\n' " + " ".join(map(q, main_files)) + " > \"$PM/main\"",
         "printf '%s\\n' " + " ".join(map(q, branch_files)) + " > \"$PM/branch\"",
         "cat > \"$PM/sel.py\" <<'NCSEL'", PM_SELECT.rstrip("\n"), "NCSEL",
@@ -709,6 +711,8 @@ def unproven_selection(args, rest, status, why, info, tail):
     """Why this run proves nothing either way (collect mode, no test selected, no test file matched), else None."""
     if why.endswith(("pytest exit 4", "pytest exit 5")):
         return why
+    if info.get("marker") is None or info["marker"][0] == "lost-stdin":
+        return "no result from the node runner"
     if args.cmd != "test":
         return None
     if args.kind == "pytest" and any(a in ("--collect-only", "--co") for a in rest):
@@ -718,7 +722,7 @@ def unproven_selection(args, rest, status, why, info, tail):
         ran = re.search(r"\d+ (passed|skipped|xfailed|xpassed)", info.get("summary") or "")
         if (junit and junit[0] == 0) or (not junit and not ran):
             return "no test selected, exit 0"
-    if args.kind == "vitest" and status == "FAIL" and any("No test files found" in l for l in tail):
+    if args.kind == "vitest" and any("No test files found" in l for l in tail):
         return "no test file matched the filter"
     return None
 
@@ -753,6 +757,10 @@ def record_targeted(common_dir, sha, key, status, summary):
     os.makedirs(os.path.dirname(ok), exist_ok=True)
     with open(ok, "w") as fh:
         fh.write(summary + "\n")
+    red = sorted(os.listdir(fdir)) if os.path.isdir(fdir) else []
+    if red:  # a concurrent failure recorded after the check above; it may have found no marker to remove
+        os.remove(ok)
+        return ["targeted-pass: withheld for %s, still red: %s" % (sha, ", ".join(red))]
     return ["targeted-pass: recorded %s" % sha]
 
 
@@ -853,7 +861,7 @@ def main():
     secs = int(time.time() - start)
     kind = args.kind if args.cmd == "test" else None
     status, why = verdict(kind, info)
-    over_cap = (args.cmd == "preflight" and not sides and status == "FAIL" and why == "exit 1"
+    over_cap = (args.cmd == "preflight" and phase == "push" and not sides and status == "FAIL" and why == "exit 1"
                 and any(OVER_CAP in l for l in tail) and not any(m in l for l in tail for m in DRIFT))
     if over_cap:  # every earlier phase passed; only the related-test set is too large, and the batch gate runs the full suite
         phase += ", over-cap: push tests left to the batch gate"
@@ -866,7 +874,8 @@ def main():
         print("preflight-head: passed %s (%s phase)" % (sha, phase))
     elif args.cmd in ("test", "web") and not dirty_tree and not (args.cmd == "test" and not args.clean):
         # A targeted-test pass on a clean committed HEAD lets that head be pushed; the full preflight runs in CI.
-        sel = [args.kind] + rest if args.cmd == "test" else sorted(files)
+        sel = [args.kind] + [x[len("webadmin/"):] if args.kind != "pytest" and x.startswith("webadmin/") else x for x in rest] \
+            if args.cmd == "test" else sorted(files)
         unproven = unproven_selection(args, rest if args.cmd == "test" else [], status, why, info, tail)
         if unproven:  # a selection that ran no test proves nothing about the code, so it is neither red nor a pass
             print("targeted-pass: not recorded for %s, %s (unverified, not red)" % (sha, unproven))
