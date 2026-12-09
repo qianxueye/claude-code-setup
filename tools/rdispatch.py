@@ -45,6 +45,17 @@ def run_flags() -> frozenset:
         _RUN_FLAGS.append(frozenset(re.findall(r"(?<![\w-])--[a-z][a-z0-9-]*", out)))
     return _RUN_FLAGS[0]
 
+LOAD_FRACTION = 0.8  # plain configuration: a node with node_slots runs its max slots below this share of its CPUs in 1-minute load
+
+
+def ranged_slots(pcfg: Dict[str, Any], node: str) -> Optional[int]:
+    """Slot count from providers.<name>.node_slots [min, max]: max below LOAD_FRACTION x CPUs of 1-minute load, else min."""
+    rng = (pcfg.get("node_slots") or {}).get(node)
+    if not rng:
+        return None
+    return int(rng[1] if os.getloadavg()[0] < LOAD_FRACTION * (os.cpu_count() or 1) else rng[0])
+
+
 # Plain configuration; rdispatch.json "limits" overrides each.
 LIMITS = {
     "timeout_sec": None, "max_turns": 150, "repair_rounds": 2, "max_rungs": 3, "max_diff_lines": 800,
@@ -939,8 +950,9 @@ class CodexProvider(Provider):
 
     slot_class = "codex"
 
-    def slot_limit(self, h: Dict[str, Any]) -> int:
-        return h["max_runs"]
+    def slot_limit(self, h: Dict[str, Any], node: str = "") -> int:
+        n = ranged_slots(self.cfg["providers"].get(self.name) or {}, node)
+        return h["max_runs"] if n is None else n
 
     def nodes(self, repo: str) -> List[Tuple[str, int]]:
         pc = self.cfg["providers"].get(self.name, {})
@@ -965,7 +977,7 @@ class CodexProvider(Provider):
             other = cl.foreign_codex(info["ps"], cl.remote_path(h["work_root"], info["home"]))
             classes = cl.live_slot_classes(name, live)
             mine = [d for d in live if classes[d] == self.slot_class]
-            out[name] = self.slot_limit(h) - len(mine) - (0 if self.engine != "codex" else len(other))
+            out[name] = self.slot_limit(h, name) - len(mine) - (0 if self.engine != "codex" else len(other))
         threads = [threading.Thread(target=probe, args=(n, h)) for n, h in hosts.items()]
         for t in threads:
             t.start()
@@ -1366,10 +1378,13 @@ class Dispatcher:
                     if n_left >= 0 and res.get("retry_node", True):
                         continue
                     nxt = next((j for j in range(i + 1, len(ladder)) if ladder[j]["tier"] == rung["tier"]), None)
-                    if nxt is None:
-                        return self.final(st, "handback", "infra: %s (no healthy node or alternate model left)" % res["reason"], start)
+                    if nxt is None:  # no same-tier peer: an infra failure moves up a level, counted as a rung
+                        nxt = self.next_level(ladder, i)
+                        if nxt >= len(ladder):
+                            return self.final(st, "handback", "infra: %s (no healthy node or alternate model left)" % res["reason"], start)
+                    else:
+                        rungs -= 1
                     i, lateral = nxt, True
-                    rungs -= 1
                     break
                 if res["outcome"] == "accepted":
                     if str(res.get("applied", "")).startswith("apply failed"):
@@ -1783,8 +1798,9 @@ class PiProvider(CodexProvider):
         self.tunnels: Dict[str, subprocess.Popen] = {}
         atexit.register(lambda: [self.close_tunnel(t) for t in list(self.tunnels)])
 
-    def slot_limit(self, h: Dict[str, Any]) -> int:
-        return int(self.pcfg.get("slots_per_node") or h["max_runs"])
+    def slot_limit(self, h: Dict[str, Any], node: str = "") -> int:
+        n = ranged_slots(self.pcfg, node)
+        return n if n is not None else int(self.pcfg.get("slots_per_node") or h["max_runs"])
 
     def available(self, model: str, now: float) -> Tuple[bool, str]:
         if not self.pcfg.get("enabled"):
@@ -1852,6 +1868,17 @@ class PiProvider(CodexProvider):
                 cl.ssh_run(host, "rm -f %s" % gfile, timeout=30)
                 raise
         cl, task = self.cl, att["task"]
+        if host.get("local_shell"):  # the endpoint is reachable from this host directly, so no reverse tunnel
+            gfile = cl.dq(cl.remote_path(host["work_root"], "$HOME").rstrip("/") + "/.rdispatch/" + task + ".pi-models.json")
+            models = {"providers": {self.name: dict(self.pcfg["pi_models"], baseUrl="http://%s/v1" % t["target"])}}
+            try:
+                r = cl.ssh_run(host, "mkdir -p \"$(dirname %s)\" && cat > %s" % (gfile, gfile), json.dumps(models).encode(), timeout=30)
+                if r.returncode:
+                    raise InfraError("down", node, "cannot write the models file: %s" % cl.ssh_err(r))
+                return super().launch(att, node, body, verify_cmd, seed)
+            except BaseException:
+                cl.ssh_run(host, "rm -f %s" % gfile, timeout=30)
+                raise
         cap = att.get("timeout_sec") or self.lim["timeout_sec"]  # null: no run time limit, so the tunnel lives until the run closes it
         life = 2147483647 if cap is None else self.lim["launch_timeout_sec"] + int(cap) + self.lim["tunnel_margin_sec"]
         tlog = os.path.join(self.logdir_of(att), "tunnel.log")

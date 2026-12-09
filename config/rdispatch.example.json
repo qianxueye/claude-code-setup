@@ -217,7 +217,8 @@
      }
     ]
    },
-   "slots_per_node": 3
+   "slots_per_node": 3,
+   "node_slots": {"node-1": [1, 3]}
   },
   "local-llm-2": {
    "enabled": false,

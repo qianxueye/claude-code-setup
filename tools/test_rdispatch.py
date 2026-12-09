@@ -852,3 +852,23 @@ def test_level_one_model_failure_continues_with_the_level_two_primary_not_sol_me
     d, prov, cfg = routed(tmp_path, [{"patch": OUTSIDE}, {"verify_rc": 0}], levels)
     st = d.run(spec(cfg, difficulty=1), resolve)
     assert [a["model"] for a in st["attempts"]] == ["q1", "ds"] and st["status"] == "accepted"
+
+
+def test_node_slots_range_follows_load(monkeypatch):
+    pc = {"slots_per_node": 3, "node_slots": {"m": [1, 2]}}
+    monkeypatch.setattr(rd.os, "cpu_count", lambda: 10)
+    monkeypatch.setattr(rd.os, "getloadavg", lambda: (7.9, 0, 0))
+    assert rd.ranged_slots(pc, "m") == 2
+    monkeypatch.setattr(rd.os, "getloadavg", lambda: (8.0, 0, 0))
+    assert rd.ranged_slots(pc, "m") == 1
+    assert rd.ranged_slots(pc, "other") is None
+    prov = rd.PiProvider.__new__(rd.PiProvider)
+    prov.pcfg = pc
+    assert prov.slot_limit({"max_runs": 9}, "m") == 1 and prov.slot_limit({"max_runs": 9}, "other") == 3
+
+
+def test_infra_with_no_same_tier_peer_moves_up_a_level(tmp_path):
+    levels = {"L3": lv(("fake", "ds", "high", "primary")), "L4": lv(("fake", "sol", "xhigh", "primary"))}
+    d, prov, cfg = routed(tmp_path, [{"launch_infra": "down"}, {"verify_rc": 0}], levels, infra_retries=0)
+    st = d.run(spec(cfg), resolve)
+    assert [(a["model"], a["tier"]) for a in st["attempts"]] == [("ds", "L3"), ("sol", "L4")] and st["status"] == "accepted"
