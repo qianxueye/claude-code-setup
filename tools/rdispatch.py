@@ -90,7 +90,7 @@ DEFAULT_CONFIG = {
 FINAL = {"accepted", "handback", "refused", "orphaned"}
 LAUNCH_GRACE_SEC = 360  # above codex-local's 300 s ssh cap for the start step
 STEP_RE = r'^\{"type":"item\.completed","item":\{"id":"[^"]*","type":"(command_execution|file_change|mcp_tool_call|web_search)"'
-SPEC_KEYS = {"repo", "task", "difficulty", "difficulty_reason", "review_round", "provider", "fallback_provider", "red_test", "must_not_change", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
+SPEC_KEYS = {"repo", "task", "difficulty", "difficulty_reason", "review_round", "design_record", "provider", "fallback_provider", "red_test", "must_not_change", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
              "base", "branch", "context", "rulings", "max_diff_lines", "repair_rounds", "max_rungs", "apply", "kind", "wave", "seed_dispatch",
              "item", "dest", "package", "artifacts", "allow_duplicate", "run_checks"}
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$")
@@ -385,8 +385,11 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
         if rule.get("require_steps") and not steps:
             raise Refuse("package %s needs its checked requirements in spec.steps" % spec["package"])
         level = max(level, int(rule.get("min_difficulty") or 1))
-    if rr is not None and rr >= 2:
-        level = max(level, 5 if rr >= 4 else 4)
+    design = spec.get("design_record")
+    if design is not None and (not isinstance(design, str) or not re.fullmatch(r"task-[A-Za-z0-9._-]{1,80}", design)):
+        raise Refuse("spec.design_record must name the design task record (task-...)")
+    if rr is not None and rr >= 2 and design is None:  # a round with a recorded design runs as specified
+        level = max(level, 5 if rr >= 3 else 4)
     if spec.get("timeout_sec") is not None:
         raise Refuse("runs have no time limit (rul-directive-2026-12-08-no-run-time-limits); drop spec.timeout_sec")
     for k in ("timeout_sec", "max_turns", "max_diff_lines", "repair_rounds", "max_rungs"):

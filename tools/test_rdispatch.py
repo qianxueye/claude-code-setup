@@ -811,10 +811,18 @@ def test_review_round_lifts_the_level(tmp_path):
     assert spec(cfg, difficulty=2, review_round=4)["effective_level"] == 5
     assert spec(cfg, difficulty=2, review_round=2)["effective_level"] == 4
     assert spec(cfg, difficulty=5, review_round=3)["effective_level"] == 5
+    assert spec(cfg, difficulty=2, review_round=3)["effective_level"] == 5
+    assert spec(cfg, difficulty=3, review_round=43, design_record="task-atc-x-design")["effective_level"] == 3
     assert spec(cfg, difficulty=2, review_round=1)["effective_level"] == 2
     d = make(tmp_path, [{"verify_rc": 0}], levels=sol_levels())[0]
     out, _ = d.ladder(spec(cfg, difficulty=2, review_round=4), 0.0)
     assert [(e["model"], e["tier"]) for e in out] == [("astra", "L5")]
+
+
+def test_design_record_must_name_a_task_record(tmp_path):
+    cfg = make(tmp_path, [], levels=sol_levels())[2]
+    with pytest.raises(rd.Refuse):
+        spec(cfg, difficulty=3, review_round=5, design_record="see the brief")
 
 
 def test_level_four_share_depends_on_the_task_name_hash(tmp_path):
