@@ -59,20 +59,17 @@ DEFAULT_CONFIG = {
     "state_dir": "~/.claude/tools/remote-dispatch",
     "default_repo": "",
     "limits": {},
-    "pools": {
-        "fast": [{"provider": "deepseek", "model": "deepseek-flash", "effort": "none"},
-                 {"provider": "codex", "model": "gpt-6-luna", "effort": "medium"}],
-        "standard": [{"provider": "deepseek", "model": "deepseek-flash", "effort": "high"},
-                     {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}],
-        "astra": [{"provider": "codex", "model": "gpt-6.2-astra", "effort": "xhigh"}],
-        "slim": [{"provider": "codex", "model": "gpt-6.2-sol", "effort": "xhigh"},
-                 {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}],
-        "refactor": [{"provider": "codex", "model": "gpt-6.2-sol", "effort": "xhigh"},
-                     {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}],
+    "levels": {
+        "L1": {"entries": [{"provider": "deepseek", "model": "deepseek-flash", "effort": "none", "role": "primary"}]},
+        "L2": {"entries": [{"provider": "deepseek", "model": "deepseek-flash", "effort": "none", "role": "primary"}]},
+        "L3": {"entries": [{"provider": "deepseek", "model": "deepseek-flash", "effort": "high", "role": "primary"},
+                           {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high", "role": "fallback"}]},
+        "L4": {"entries": [{"provider": "codex", "model": "gpt-6.2-sol", "effort": "xhigh", "role": "primary"},
+                           {"provider": "codex", "model": "gpt-6.2-astra", "effort": "high", "role": "fallback"}]},
+        "L5": {"entries": [{"provider": "codex", "model": "gpt-6.2-astra", "effort": "high", "role": "primary"}]},
     },
-    "escalate_to": "astra",
     "pytest": ["python3", "-m", "pytest", "-p", "no:cacheprovider", "-q"],
-    "packages": {"refactor": {"pool": "refactor", "escalate": False, "require_steps": True}, "slim": {"pool": "slim", "escalate": False, "require_steps": True}},
+    "packages": {"refactor": {"min_difficulty": 4, "require_steps": True}, "slim": {"min_difficulty": 3, "require_steps": True}},
     "providers": {"codex": {"nodes": []}, "deepseek": {"enabled": False, "peak_utc": {"weekdays": [0, 1, 2, 3, 4],
                                                                                         "ranges": ["01:00-04:00", "06:00-10:00"]}}},
     "api_error_patterns": [r"\b429\b", r"rate.?limit", r"\b5\d\d\b.*(error|status)", r"stream (error|disconnected)",
@@ -81,7 +78,7 @@ DEFAULT_CONFIG = {
 FINAL = {"accepted", "handback", "refused", "orphaned"}
 LAUNCH_GRACE_SEC = 360  # above codex-local's 300 s ssh cap for the start step
 STEP_RE = r'^\{"type":"item\.completed","item":\{"id":"[^"]*","type":"(command_execution|file_change|mcp_tool_call|web_search)"'
-SPEC_KEYS = {"repo", "task", "pool", "provider", "fallback_provider", "red_test", "must_not_change", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
+SPEC_KEYS = {"repo", "task", "difficulty", "difficulty_reason", "review_round", "provider", "fallback_provider", "red_test", "must_not_change", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
              "base", "branch", "context", "rulings", "max_diff_lines", "repair_rounds", "max_rungs", "apply", "kind", "wave", "seed_dispatch",
              "item", "dest", "package", "allow_duplicate", "run_checks"}
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$")
@@ -120,7 +117,7 @@ def load_config(path: str = CONFIG_PATH) -> Dict[str, Any]:
     for k, v in user.items():
         if k == "packages" and isinstance(v, dict) and isinstance(cfg.get(k), dict):
             cfg[k] = dict(cfg[k], **{n: dict(cfg[k].get(n) or {}, **r) if isinstance(r, dict) else r for n, r in v.items()})
-        elif isinstance(v, dict) and isinstance(cfg.get(k), dict) and k != "pools":
+        elif isinstance(v, dict) and isinstance(cfg.get(k), dict) and k != "levels":
             cfg[k] = dict(cfg[k], **v)
         else:
             cfg[k] = v
@@ -129,6 +126,23 @@ def load_config(path: str = CONFIG_PATH) -> Dict[str, Any]:
     if not os.path.isabs(cfg["state_dir"]):
         cfg["state_dir"] = os.path.join(os.path.dirname(os.path.abspath(path)), cfg["state_dir"])
     return cfg
+
+
+def level_entries(cfg: Dict[str, Any], n: int) -> List[Dict[str, Any]]:
+    """The entries of level n in rdispatch.json, primary first."""
+    return list((cfg["levels"].get("L%d" % n) or {}).get("entries") or [])
+
+
+def share_applies(cfg: Dict[str, Any], level: int, task: str) -> bool:
+    """True when the level's share names this task by the sha256 prefix of its name."""
+    share = (cfg["levels"].get("L%d" % level) or {}).get("share")
+    return bool(share and task and int(hashlib.sha256(task.encode()).hexdigest()[:8], 16) / 0xffffffff < share["fraction"])
+
+
+def level_label(st: Dict[str, Any]) -> str:
+    """The effective level of a run for display, such as L3 or L4+share; - for a state written before levels."""
+    lv = st.get("level") or {}
+    return "-" if not lv else "L%s%s" % (lv["effective"], "+share" if lv.get("share") else "")
 
 
 def rung_spec(cfg: Dict[str, Any], provider: str, spec: Dict[str, Any]) -> Dict[str, Any]:
@@ -269,6 +283,8 @@ def wave_end(spec: Dict[str, Any]) -> str:
 def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(spec, dict):
         raise Refuse("spec must be one JSON object on stdin")
+    if "pool" in spec:
+        raise Refuse("spec.pool is no longer accepted; set spec.difficulty (1-5) and spec.difficulty_reason")
     unknown = sorted(set(spec) - SPEC_KEYS)
     if unknown:
         raise Refuse("unknown spec fields: %s" % ", ".join(unknown))
@@ -310,7 +326,15 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
             raise Refuse("spec.%s must be a non-empty string without NUL (codex-local --%s)" % (k, k))
         if k in spec and "--" + k not in run_flags():
             raise Refuse("spec.%s needs `codex-local.py run --%s`, which this codex-local.py does not offer" % (k, k))
-    pool = spec.get("pool", "standard")
+    diff = spec.get("difficulty")
+    if not isinstance(diff, int) or isinstance(diff, bool) or not 1 <= diff <= 5:
+        raise Refuse("spec.difficulty is required: an integer 1-5")
+    if not isinstance(spec.get("difficulty_reason"), str) or not spec["difficulty_reason"].strip():
+        raise Refuse("spec.difficulty_reason is required: one sentence on why spec.difficulty fits")
+    rr = spec.get("review_round")
+    if rr is not None and (not isinstance(rr, int) or isinstance(rr, bool) or rr < 0):
+        raise Refuse("spec.review_round must be a non-negative integer")
+    level = diff
     steps = spec.get("steps", [])
     if not isinstance(steps, list) or not all(isinstance(s, str) and s.strip() for s in steps):
         raise Refuse("spec.steps must be a list of non-blank strings")
@@ -318,13 +342,11 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
         rule = cfg.get("packages", {}).get(spec["package"]) if isinstance(spec["package"], str) else None
         if not rule:
             raise Refuse("spec.package must be one of %s" % ", ".join(sorted(cfg.get("packages", {}))))
-        if "pool" in spec and spec["pool"] != rule["pool"]:
-            raise Refuse("package %s runs on pool %s; drop spec.pool" % (spec["package"], rule["pool"]))
         if rule.get("require_steps") and not steps:
             raise Refuse("package %s needs its checked requirements in spec.steps" % spec["package"])
-        pool = rule["pool"]
-    if pool not in cfg["pools"]:
-        raise Refuse("spec.pool must be one of %s" % ", ".join(sorted(cfg["pools"])))
+        level = max(level, int(rule.get("min_difficulty") or 1))
+    if rr is not None and rr >= 2:
+        level = max(level, 5 if rr >= 4 else 4)
     for k in ("timeout_sec", "max_turns", "max_diff_lines", "repair_rounds", "max_rungs"):
         if k in spec and (not isinstance(spec[k], int) or isinstance(spec[k], bool) or spec[k] < 0):
             raise Refuse("spec.%s must be a non-negative integer" % k)
@@ -339,7 +361,7 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     out["repo"] = out.get("repo") or cfg.get("default_repo") or ""
     if not out["repo"]:
         raise Refuse("spec.repo is required (rdispatch.json sets no default_repo)")
-    out["pool"] = pool
+    out["effective_level"] = level
     if "fallback_provider" in spec:
         fb = spec["fallback_provider"]
         if not (cfg["providers"].get(spec.get("provider") or "") or {}).get("rungs"):
@@ -1172,21 +1194,28 @@ class Dispatcher:
         st["updated"] = now_iso(self.clock())
         atomic_json(os.path.join(self.run_dir(st["id"]), "state.json"), st)
 
-    def ladder(self, spec: Dict[str, Any], now: float) -> Tuple[List[Dict[str, Any]], List[str]]:
-        esc = self.cfg.get("escalate_to")
+    def ladder(self, spec: Dict[str, Any], now: float, task: Optional[str] = None) -> Tuple[List[Dict[str, Any]], List[str]]:
         named = self.cfg["providers"].get(spec.get("provider") or "") or {}
         own = named.get("rungs")
         # spec.fallback_provider: a trial provider whose rungs follow the named one's, so its outage moves the work there
         fb = spec.get("fallback_provider") if own else None
         fb_rungs = (self.cfg["providers"].get(fb or "") or {}).get("rungs")
         trial = {spec.get("provider"), fb} if fb_rungs else {spec.get("provider")}
-        entries = [dict(e, tier="pool") for e in self.cfg["pools"][spec["pool"]]]
-        if esc and esc != spec["pool"] and self.cfg.get("packages", {}).get(spec.get("package") or "", {}).get("escalate", True):
-            entries += [dict(e, tier="heavy") for e in self.cfg["pools"][esc]]
-        if spec["pool"] == esc:
-            entries = [dict(e, tier="heavy") for e in entries]
-        if spec.get("provider") and own:  # a trial provider sits in no pool: its own rungs, then spec.pool's ladder as usual
-            # tier "trial": an infra failure there hands the work back instead of moving sideways into the pool
+        entries, seen = [], {}
+        for n in range(spec["effective_level"], 6):
+            lvl = level_entries(self.cfg, n)
+            if share_applies(self.cfg, n, task or spec.get("task") or ""):
+                sh = self.cfg["levels"]["L%d" % n]["share"]
+                lvl = [dict(sh, role="primary")] + [dict(e, role="fallback") for e in lvl]
+            for e in lvl:
+                key = (e["provider"], e["model"], e["effort"])
+                if key in seen:
+                    seen[key]["levels"].append(n)
+                else:
+                    seen[key] = {k: v for k, v in e.items() if k != "fraction"} | {"tier": "L%d" % n, "levels": [n]}
+                    entries.append(seen[key])
+        if spec.get("provider") and own:  # a trial provider sits in no level: its own rungs, then the level ladder as usual
+            # tier "trial": an infra failure there hands the work back instead of moving sideways into the levels
             entries = ([dict(e, provider=spec["provider"], tier="trial") for e in own] + [dict(e, provider=fb, tier="trial") for e in fb_rungs or []]
                        + [e for e in entries if e["provider"] not in trial])
         elif spec.get("provider"):
@@ -1236,15 +1265,17 @@ class Dispatcher:
         else:
             raise Refuse("cannot reserve a run directory under %s" % self.state_dir)
         task = spec.get("task") or "rd-" + did[1:]
-        ladder, skipped = self.ladder(spec, start)
+        ladder, skipped = self.ladder(spec, start, task)
+        share = share_applies(self.cfg, spec["effective_level"], task)
         st = {"id": did, "task": task, "spec": spec, "status": "running", "pid": os.getpid(),
               "owner": os.environ.get("CLAUDE_CODE_SESSION_ID", ""), "started": now_iso(start), "base_sha": base_sha,
-              "skipped": skipped, "overlap": self.overlap(spec, did), "attempts": [], "acked": False}
+              "skipped": skipped, "overlap": self.overlap(spec, did), "attempts": [], "acked": False,
+              "level": {"requested": spec["difficulty"], "effective": spec["effective_level"], "review_round": spec.get("review_round"), "share": share}}
         if seed_path:
             st["seed"] = seed_path
         self.save(st)
         if not ladder:
-            return self.final(st, "handback", "no available model in pool %s (%s)" % (spec["pool"], "; ".join(skipped)), start)
+            return self.final(st, "handback", "no available model at level %s (%s)" % (spec["effective_level"], "; ".join(skipped)), start)
         if spec.get("wave"):
             try:
                 wave_join(spec, did, st["owner"])
@@ -1320,8 +1351,16 @@ class Dispatcher:
                 hint = negative_hint(rung["model"], res["reason"], res.get("detail", ""), self.lim["hint_chars"])
                 break
             if not lateral:
-                i += 1
+                i = self.next_level(ladder, i)
         return self.final(st, "handback", "ladder exhausted: %s" % (last.get("reason") or "no attempt"), start)
+
+    @staticmethod
+    def next_level(ladder: List[Dict[str, Any]], i: int) -> int:
+        """Index of the first later entry that belongs to a level above ladder[i]'s tier; a trial rung moves to the next entry."""
+        tier = ladder[i]["tier"]
+        if not tier.startswith("L"):
+            return i + 1
+        return next((j for j in range(i + 1, len(ladder)) if max(ladder[j].get("levels") or [0]) > int(tier[1:])), len(ladder))
 
     def attempt(self, spec: Dict[str, Any], att: Dict[str, Any], context: List[str], seed: Optional[bytes],
                 st: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -1559,9 +1598,9 @@ def tokens_of(st: Dict[str, Any]) -> Dict[str, int]:
 
 def telemetry(state_dir: str, st: Dict[str, Any]) -> None:
     last = st["attempts"][-1] if st["attempts"] else {}
-    line = {"ts": now_iso(), "task_id": st["task"], "dispatch": st["id"], "pool": st["spec"]["pool"], "model": last.get("model"),
+    line = {"ts": now_iso(), "task_id": st["task"], "dispatch": st["id"], "level": level_label(st), "model": last.get("model"),
             "effort": last.get("effort"), "node": last.get("node"), "status": st["status"],
-            "escalated": any(a.get("tier") == "heavy" for a in st["attempts"]) and st["spec"]["pool"] != "astra",
+            "escalated": any(a.get("tier", "").startswith("L") and a["tier"] > "L%s" % (st.get("level") or {}).get("effective", 9) for a in st["attempts"]),
             "attempts": len(st["attempts"]), "repairs": sum(1 for a in st["attempts"] if a.get("repair")),
             "infra": sum(1 for a in st["attempts"] if a.get("outcome") == "infra"), "tokens": tokens_of(st), "wall_time": st.get("wall")}
     os.makedirs(state_dir, exist_ok=True)
@@ -1578,8 +1617,8 @@ def receipt(st: Dict[str, Any], res: Optional[Dict[str, Any]], lim: Dict[str, An
     atts = st["attempts"]
     last = res or (atts[-1] if atts else {})
     tok = tokens_of(st)
-    L = ["rdispatch %s %s task=%s pool=%s provider=%s model=%s/%s node=%s attempts=%d (repairs %d, infra %d) wall=%ss tokens in=%s cached=%s out=%s"
-         % (st["id"], st["status"].upper(), st["task"], st["spec"]["pool"], last.get("provider", "-"), last.get("model", "-"), last.get("effort", "-"),
+    L = ["rdispatch %s %s task=%s level=%s provider=%s model=%s/%s node=%s attempts=%d (repairs %d, infra %d) wall=%ss tokens in=%s cached=%s out=%s"
+         % (st["id"], st["status"].upper(), st["task"], level_label(st), last.get("provider", "-"), last.get("model", "-"), last.get("effort", "-"),
             last.get("node") or "-", len(atts), sum(1 for a in atts if a.get("repair")), sum(1 for a in atts if a.get("outcome") == "infra"),
             st.get("wall", "?"), human(tok["input_tokens"]), human(tok["cached_input_tokens"]), human(tok["output_tokens"]))]
     if st.get("reason"):
@@ -1856,7 +1895,7 @@ def cmd_status(a: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         recent = iso_ts(st.get("updated", st["started"])) > cutoff
         if a.all or st.get("status") not in FINAL or (recent and not st.get("acked")):
             last = st.get("current") or (st.get("attempts") or [{}])[-1]
-            print("%s %s task=%s pool=%s attempts=%d last=%s/%s on %s%s" % (st["id"], status, st["task"], st["spec"]["pool"],
+            print("%s %s task=%s level=%s attempts=%d last=%s/%s on %s%s" % (st["id"], status, st["task"], level_label(st),
                   len(st.get("attempts") or []), last.get("model", "-"), last.get("reason") or last.get("outcome") or "-",
                   last.get("node") or "-", "" if st.get("acked") or st.get("status") not in FINAL else " (not acked)"))
     return 0

@@ -116,13 +116,24 @@ class FakeProvider(rd.Provider):
         return "applied to /wt" if accepted and apply else "retired"
 
 
-def make(tmp_path, outcomes, pools=None, unavailable=(), **lim):
+def lv(*entries, share=None):
+    out = {"entries": [dict(zip(("provider", "model", "effort", "role"), e if len(e) == 4 else ("fake",) + e + ("fallback",))) for e in entries]}
+    if share:
+        out["share"] = share
+    return out
+
+
+def fake_levels():
+    return {"L1": lv(("fake", "q1", "none", "primary")), "L2": lv(("fake", "flash", "none", "primary")),
+            "L3": lv(("fake", "flash", "high", "primary"), ("sol", "high")),
+            "L4": lv(("fake", "sol", "xhigh", "primary")), "L5": lv(("fake", "astra", "high", "primary"))}
+
+
+def make(tmp_path, outcomes, levels=None, unavailable=(), **lim):
     clock = Clock()
     cfg = rd.load_config(os.path.join(str(tmp_path), "absent.json"))
     cfg["state_dir"] = str(tmp_path / "state")
-    cfg["pools"] = pools or {"standard": [{"provider": "fake", "model": "flash", "effort": "high"},
-                                          {"provider": "fake", "model": "sol", "effort": "high"}],
-                             "astra": [{"provider": "fake", "model": "astra", "effort": "xhigh"}]}
+    cfg["levels"] = levels or fake_levels()
     cfg["limits"].update(lim)
     prov = FakeProvider(outcomes, clock, unavailable)
     d = rd.Dispatcher(cfg, {"fake": prov}, clock=clock, sleep=clock.sleep)
@@ -132,7 +143,7 @@ def make(tmp_path, outcomes, pools=None, unavailable=(), **lim):
 
 def spec(cfg, **kw):
     s = {"goal": "Add a regression test", "verify_cmd": "pytest -q tests/test_x.py", "allowed_write_paths": ["tests/"],
-         "base": "origin/main", "branch": "test/x", "pool": "standard", "repo": "r"}
+         "base": "origin/main", "branch": "test/x", "difficulty": 3, "difficulty_reason": "plain edit", "repo": "r"}
     s.update(kw)
     return rd.validate_spec(s, cfg)
 
@@ -173,21 +184,24 @@ def test_diff_cap_counts_hunk_lines_only():
 
 # ---------------------------------------------------------------- spec
 
+D = {"difficulty": 3, "difficulty_reason": "plain edit"}
+
+
 def test_spec_without_verify_or_paths_is_refused(tmp_path):
     cfg = rd.load_config(os.path.join(str(tmp_path), "absent.json"))
     with pytest.raises(rd.Refuse, match="verify_cmd"):
-        rd.validate_spec({"goal": "g", "allowed_write_paths": ["a"], "base": "b", "branch": "c"}, cfg)
+        rd.validate_spec(dict(D, **{"goal": "g", "allowed_write_paths": ["a"], "base": "b", "branch": "c"}), cfg)
     with pytest.raises(rd.Refuse, match="allowed_write_paths"):
-        rd.validate_spec({"goal": "g", "verify_cmd": "true", "base": "b", "branch": "c"}, cfg)
+        rd.validate_spec(dict(D, **{"goal": "g", "verify_cmd": "true", "base": "b", "branch": "c"}), cfg)
     with pytest.raises(rd.Refuse, match="allows everything"):
-        rd.validate_spec({"goal": "g", "verify_cmd": "true", "allowed_write_paths": ["**"], "base": "b", "branch": "c"}, cfg)
+        rd.validate_spec(dict(D, **{"goal": "g", "verify_cmd": "true", "allowed_write_paths": ["**"], "base": "b", "branch": "c"}), cfg)
     with pytest.raises(rd.Refuse, match="「」"):
-        rd.validate_spec({"goal": "按「裁决」", "verify_cmd": "true", "allowed_write_paths": ["a"], "base": "b", "branch": "c"}, cfg)
+        rd.validate_spec(dict(D, **{"goal": "按「裁决」", "verify_cmd": "true", "allowed_write_paths": ["a"], "base": "b", "branch": "c"}), cfg)
     with pytest.raises(rd.Refuse, match="spec.apply"):
-        rd.validate_spec({"goal": "g", "verify_cmd": "true", "allowed_write_paths": ["a"], "base": "b", "branch": "c", "repo": "r",
-                          "apply": "false"}, cfg)
+        rd.validate_spec(dict(D, **{"goal": "g", "verify_cmd": "true", "allowed_write_paths": ["a"], "base": "b", "branch": "c", "repo": "r",
+                          "apply": "false"}), cfg)
     with pytest.raises(rd.Refuse, match="spec.repo is required"):
-        rd.validate_spec({"goal": "g", "verify_cmd": "true", "allowed_write_paths": ["a"], "base": "b", "branch": "c"}, cfg)
+        rd.validate_spec(dict(D, **{"goal": "g", "verify_cmd": "true", "allowed_write_paths": ["a"], "base": "b", "branch": "c"}), cfg)
 
 
 # ---------------------------------------------------------------- verify exit codes
@@ -244,19 +258,16 @@ def test_same_fingerprint_twice_stops_repairs_and_moves_up(tmp_path):
     assert st["status"] == "accepted"
 
 
-def test_slim_package_stays_on_sol_and_refactor_runs_on_its_own_pool(tmp_path):
-    d, prov, cfg = make(tmp_path, [{"patch": OUTSIDE}] * 3,
-                        pools={"standard": [{"provider": "fake", "model": "sol", "effort": "high"}],
-                               "slim": [{"provider": "fake", "model": "sol", "effort": "xhigh"},
-                                        {"provider": "fake", "model": "sol", "effort": "high"}],
-                               "refactor": [{"provider": "fake", "model": "terra", "effort": "xhigh"}],
-                               "astra": [{"provider": "fake", "model": "astra", "effort": "xhigh"}]})
-    s = {"goal": "g", "verify_cmd": "true", "allowed_write_paths": ["tests/"], "base": "b", "branch": "c", "repo": "r"}
-    st = d.run(rd.validate_spec(dict(s, package="slim", steps=["drop the duplicate case"]), cfg), resolve)
-    assert [m for m, _ in prov.launches] == ["sol", "sol"] and st["status"] == "handback"
-    assert [a["effort"] for a in st["attempts"]] == ["xhigh", "high"]
-    assert [e["model"] for e in d.ladder(rd.validate_spec(dict(s, package="refactor", steps=["move x"]), cfg), 0.0)[0]] == ["terra"]
-    for bad in (dict(s, package="slim", steps=["x"], pool="astra"), dict(s, package="slim")):
+def test_slim_package_lifts_difficulty_one_to_level_three_and_refactor_to_four(tmp_path):
+    d, prov, cfg = make(tmp_path, [{"patch": OUTSIDE}] * 3)
+    s = {"goal": "g", "verify_cmd": "true", "allowed_write_paths": ["tests/"], "base": "b", "branch": "c", "repo": "r", "difficulty": 1,
+         "difficulty_reason": "mechanical edit"}
+    sl = rd.validate_spec(dict(s, package="slim", steps=["drop the duplicate case"]), cfg)
+    st = d.run(sl, resolve)
+    assert st["level"] == {"requested": 1, "effective": 3, "review_round": None, "share": False}
+    assert [a["tier"] for a in st["attempts"]] == ["L3", "L4", "L5"] and st["status"] == "handback"
+    assert [e["tier"] for e in d.ladder(rd.validate_spec(dict(s, package="refactor", steps=["move x"]), cfg), 0.0)[0]] == ["L4", "L5"]
+    for bad in (dict(s, package="slim"), dict(s, package="nope", steps=["x"])):
         with pytest.raises(rd.Refuse):
             rd.validate_spec(bad, cfg)
 
@@ -271,7 +282,7 @@ def test_ladder_alternate_then_astra_then_handback_with_hint(tmp_path):
     assert len(hint) <= 150 and "path_violation" in hint and "src/core.py" in hint
     t = [json.loads(l) for l in open(os.path.join(cfg["state_dir"], "telemetry.jsonl"))]
     assert t[-1]["status"] == "handback" and t[-1]["escalated"] is True
-    assert {"task_id", "pool", "model", "effort", "node", "status", "escalated", "tokens", "wall_time"} <= set(t[-1])
+    assert {"task_id", "level", "model", "effort", "node", "status", "escalated", "tokens", "wall_time"} <= set(t[-1])
 
 
 def test_max_rungs_caps_the_ladder(tmp_path):
@@ -301,7 +312,7 @@ def test_infra_exhausted_goes_lateral_in_the_same_tier(tmp_path):
     d, prov, cfg = make(tmp_path, [{"launch_infra": "down"}] * 2 + [{"verify_rc": 0}], infra_retries=1)
     st = d.run(spec(cfg), resolve)
     assert [m for m, _ in prov.launches] == ["flash", "flash", "sol"] and st["status"] == "accepted"
-    assert not any(a.get("tier") == "heavy" for a in st["attempts"])
+    assert {a["tier"] for a in st["attempts"]} == {"L3"}
 
 
 def test_max_turns_passed_before_the_gate_is_not_verified(tmp_path):
@@ -487,7 +498,7 @@ def codex_prov(tmp_path, cl):
 
 def test_item_and_dest_need_a_codex_local_that_accepts_them(tmp_path, monkeypatch):
     cfg = rd.load_config(os.path.join(str(tmp_path), "absent.json"))
-    s = {"goal": "g", "verify_cmd": "true", "allowed_write_paths": ["a"], "base": "b", "branch": "c", "repo": "r", "item": "25.1"}
+    s = {"goal": "g", "verify_cmd": "true", "allowed_write_paths": ["a"], "base": "b", "branch": "c", "repo": "r", "item": "25.1", **D}
     monkeypatch.setattr(rd, "_RUN_FLAGS", [frozenset({"--wave"})])
     with pytest.raises(rd.Refuse, match="--item"):
         rd.validate_spec(s, cfg)
@@ -537,7 +548,7 @@ def test_reap_skips_runs_of_other_dispatches_and_keeps_a_failed_reap_open(tmp_pa
     for did, attempts in (("d1", [{"remote": {"rdir": "/r/t-a1", "pid": 5}}]), ("d2", [])):
         os.makedirs(os.path.join(cfg["state_dir"], "runs", did, "a1"))
         rd.atomic_json(os.path.join(cfg["state_dir"], "runs", did, "state.json"),
-                       {"id": did, "task": "t", "spec": {"repo": "r", "pool": "standard"}, "status": "running", "pid": 999999, "attempts": attempts})
+                       {"id": did, "task": "t", "spec": {"repo": "r"}, "status": "running", "pid": 999999, "attempts": attempts})
     rd.cmd_reap(argparse.Namespace(id=None), cfg)
     st = {s["id"]: s for s in rd.states(cfg)}
     assert aborts == ["/r/t-a1"] and st["d1"]["status"] == "running"
@@ -565,12 +576,16 @@ def test_deepseek_rung_is_skipped_and_peak_window(tmp_path):
     assert rd.in_peak(monday_0230, peak)
     assert not rd.in_peak(monday_0230 + 3 * 3600, peak)  # 04:30
     assert not rd.in_peak(monday_0230 - 2 * 86400, peak)  # Saturday
-    d, _, cfg = make(tmp_path, [], pools={"standard": [{"provider": "deepseek", "model": "deepseek-flash", "effort": "high"},
-                                                    {"provider": "fake", "model": "sol", "effort": "high"}],
-                                         "astra": [{"provider": "fake", "model": "astra", "effort": "xhigh"}]})
-    s = {"goal": "g", "verify_cmd": "true", "allowed_write_paths": ["tests/"], "base": "b", "branch": "c", "repo": "r"}
+    cfg = rd.load_config(os.path.join(str(tmp_path), "absent.json"))
+    cfg["state_dir"] = str(tmp_path / "state")
+    cfg["levels"] = {"L3": lv(("deepseek", "deepseek-flash", "high", "primary"), ("codex", "sol", "high", "fallback")),
+                     "L4": lv(("codex", "sol", "xhigh", "primary"))}
+    d = rd.Dispatcher(cfg, {"codex": FakeProvider([], Clock())})
+    d.providers["deepseek"] = rd.PiProvider("deepseek", cfg, d.health, lambda att: str(tmp_path))
+    cfg["providers"]["deepseek"]["enabled"] = True
+    s = dict(D, goal="g", verify_cmd="true", allowed_write_paths=["tests/"], base="b", branch="c", repo="r")
     out, skipped = d.ladder(rd.validate_spec(s, cfg), monday_0230)
-    assert [e["model"] for e in out] == ["sol", "astra"] and skipped == ["deepseek deepseek-flash: provider deepseek not configured"]
+    assert [(e["model"], e["effort"]) for e in out] == [("sol", "high"), ("sol", "xhigh")] and skipped == ["deepseek deepseek-flash: deepseek peak window (UTC)"]
 
 
 def test_overlap_detects_shared_paths():
@@ -605,3 +620,99 @@ def test_codex_local_verify_gate_lines_only_with_the_flag(tmp_path):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+# ---------------------------------------------------------------- difficulty routing
+
+def routed(tmp_path, outcomes, levels, unavailable=(), **lim):
+    d, prov, cfg = make(tmp_path, outcomes, levels=levels, unavailable=unavailable, **lim)
+    return d, prov, cfg
+
+
+def sol_levels(share=None):
+    return {"L1": lv(("fake", "q1", "none", "primary")),
+            "L2": lv(("fake", "ds", "none", "primary"), ("qw", "none"), ("sol", "medium")),
+            "L3": lv(("fake", "ds", "high", "primary"), ("sol", "high")),
+            "L4": lv(("fake", "sol", "xhigh", "primary"), ("astra", "high"), share=share),
+            "L5": lv(("fake", "astra", "high", "primary"))}
+
+
+def test_spec_needs_difficulty_and_refuses_pool(tmp_path):
+    cfg = rd.load_config(os.path.join(str(tmp_path), "absent.json"))
+    base = {"goal": "g", "verify_cmd": "true", "allowed_write_paths": ["tests/"], "base": "b", "branch": "c", "repo": "r"}
+    with pytest.raises(rd.Refuse, match="spec.difficulty"):
+        rd.validate_spec(base, cfg)
+    with pytest.raises(rd.Refuse, match="spec.difficulty"):
+        rd.validate_spec(dict(base, pool="standard", **D), cfg)
+    for bad in (dict(D, difficulty=0), dict(D, difficulty=6), dict(D, difficulty=True), dict(D, difficulty_reason=" "), {"difficulty": 3}):
+        with pytest.raises(rd.Refuse, match="spec.difficulty"):
+            rd.validate_spec(dict(base, **bad), cfg)
+    with pytest.raises(rd.Refuse, match="review_round"):
+        rd.validate_spec(dict(base, review_round=-1, **D), cfg)
+
+
+def test_level_three_in_the_peak_window_starts_on_sol_high(tmp_path):
+    d, prov, cfg = routed(tmp_path, [{"verify_rc": 0}], sol_levels(), unavailable={"ds"})
+    st = d.run(spec(cfg), resolve)
+    assert [m for m, _ in prov.launches] == ["sol"] and st["attempts"][0]["effort"] == "high" and st["attempts"][0]["tier"] == "L3"
+
+
+def test_level_three_model_failure_goes_to_sol_xhigh_not_sol_high(tmp_path):
+    d, prov, cfg = routed(tmp_path, [{"patch": OUTSIDE}, {"verify_rc": 0}], sol_levels())
+    st = d.run(spec(cfg), resolve)
+    assert [(a["model"], a["effort"], a["tier"]) for a in st["attempts"]] == [("ds", "high", "L3"), ("sol", "xhigh", "L4")]
+    assert st["status"] == "accepted"
+
+
+def test_level_two_infra_moves_laterally_to_the_second_entry(tmp_path):
+    d, prov, cfg = routed(tmp_path, [{"launch_infra": "down"}, {"verify_rc": 0}], sol_levels(), infra_retries=0)
+    st = d.run(spec(cfg, difficulty=2), resolve)
+    assert [(a["model"], a["tier"]) for a in st["attempts"]] == [("ds", "L2"), ("qw", "L2")] and st["status"] == "accepted"
+
+
+def test_review_round_lifts_the_level(tmp_path):
+    cfg = make(tmp_path, [], levels=sol_levels())[2]
+    assert spec(cfg, difficulty=2, review_round=4)["effective_level"] == 5
+    assert spec(cfg, difficulty=2, review_round=2)["effective_level"] == 4
+    assert spec(cfg, difficulty=5, review_round=3)["effective_level"] == 5
+    assert spec(cfg, difficulty=2, review_round=1)["effective_level"] == 2
+    d = make(tmp_path, [{"verify_rc": 0}], levels=sol_levels())[0]
+    out, _ = d.ladder(spec(cfg, difficulty=2, review_round=4), 0.0)
+    assert [(e["model"], e["tier"]) for e in out] == [("astra", "L5")]
+
+
+def test_level_four_share_depends_on_the_task_name_hash(tmp_path):
+    share = {"provider": "fake", "model": "ds", "effort": "high", "fraction": 0.2}
+    d, prov, cfg = routed(tmp_path, [], sol_levels(share))
+    h = lambda n: int(__import__("hashlib").sha256(n.encode()).hexdigest()[:8], 16) / 0xffffffff  # noqa: E731
+    inside = next(n for n in ("t%d" % i for i in range(500)) if h(n) < 0.2)
+    outside = next(n for n in ("t%d" % i for i in range(500)) if h(n) >= 0.2)
+    s_in, s_out = spec(cfg, difficulty=4, task=inside), spec(cfg, difficulty=4, task=outside)
+    assert [(e["model"], e["effort"]) for e in d.ladder(s_in, 0.0)[0]] == [("ds", "high"), ("sol", "xhigh"), ("astra", "high")]
+    assert [(e["model"], e["effort"]) for e in d.ladder(s_out, 0.0)[0]] == [("sol", "xhigh"), ("astra", "high")]
+    d2, prov2, _ = routed(tmp_path, [{"verify_rc": 0}], sol_levels(share))
+    assert d2.run(s_in, resolve)["level"]["share"] is True
+
+
+def test_trial_provider_spec_still_runs_its_rungs_first(tmp_path):
+    d, prov, cfg = routed(tmp_path, [{"verify_rc": 0}], sol_levels())
+    cfg["providers"]["trial"] = {"rungs": [{"model": "t1", "effort": "none"}]}
+    d.providers["trial"] = prov
+    s = spec(cfg, provider="trial")
+    out, _ = d.ladder(s, 0.0)
+    assert [(e["model"], e["tier"]) for e in out][:2] == [("t1", "trial"), ("ds", "L3")]
+    assert d.run(s, resolve)["attempts"][0]["model"] == "t1"
+
+
+def test_level_four_model_failure_continues_with_astra_shared_with_level_five(tmp_path):
+    d, prov, cfg = routed(tmp_path, [{"patch": OUTSIDE}, {"verify_rc": 0}], sol_levels())
+    st = d.run(spec(cfg, difficulty=4), resolve)
+    assert [(a["model"], a["effort"]) for a in st["attempts"]] == [("sol", "xhigh"), ("astra", "high")] and st["status"] == "accepted"
+
+
+def test_level_one_model_failure_continues_with_the_level_two_primary_not_sol_medium(tmp_path):
+    levels = dict(sol_levels(), L1=lv(("fake", "q1", "none", "primary"), ("ds", "none"), ("luna", "medium")),
+                  L2=lv(("fake", "ds", "none", "primary"), ("q1", "none"), ("sol", "medium")))
+    d, prov, cfg = routed(tmp_path, [{"patch": OUTSIDE}, {"verify_rc": 0}], levels)
+    st = d.run(spec(cfg, difficulty=1), resolve)
+    assert [a["model"] for a in st["attempts"]] == ["q1", "ds"] and st["status"] == "accepted"
