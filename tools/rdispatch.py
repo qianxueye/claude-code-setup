@@ -291,7 +291,7 @@ def open_wave(spec: Dict[str, Any]) -> Tuple[Any, Dict[str, Any]]:
     if w.get("state") != "open":
         raise Refuse("wave %s is %s; members join only while it is open" % (spec["wave"], w.get("state")))
     if any(m.get("branch") == spec["branch"] for m in w["members"]):
-        raise Refuse("branch %s is already a member of wave %s; its fix round runs as codex-local.py run --wave"
+        raise Refuse("branch %s is already a member of wave %s; its fix round runs as codex-local.py run without --wave"
                      % (spec["branch"], spec["wave"]))
     return mod, w
 
