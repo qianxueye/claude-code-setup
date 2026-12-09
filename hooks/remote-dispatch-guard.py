@@ -6,6 +6,7 @@ Kill switches: REMOTE_DISPATCH_HOOKS_OFF=1, or <state>/hooks-off/all, or <state>
 Log-only checks (missing dispatch fields, bare-ssh coding agents) block only while <state>/ENFORCE exists.
 A direct codex-local.py run or codex-queue.py submit|drain always blocks; its own switch is <state>/hooks-off/direct-launch.
 """
+import calendar
 import importlib.util
 import json
 import os
@@ -424,10 +425,50 @@ def load_rdispatch():
     return mod
 
 
+def _age_min(stamp):
+    try:
+        return (time.time() - calendar.timegm(time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ"))) / 60
+    except (TypeError, ValueError):
+        return None
+
+
+def stuck_notes(sid):
+    """Running dispatches of this session whose state has not changed for `stuck_min`; one reminder per dispatch per `stuck_gap_min`."""
+    lim = config().get("limits") or {}
+    stuck_min, gap_min = float(lim.get("stuck_min", 60)), float(lim.get("stuck_gap_min", 15))
+    path, notes = os.path.join(STATE, "stuck-reminded.json"), []
+    seen = read_json(path, {})
+    for st in states():
+        if st.get("owner") != sid or st.get("status") in FINAL or not pid_alive(st.get("pid")):
+            continue
+        age = _age_min(st.get("updated"))
+        if age is None or age < stuck_min or time.time() - float(seen.get(st["id"], 0)) < gap_min * 60:
+            continue
+        seen[st["id"]] = time.time()
+        node = (st.get("current") or {}).get("node") or "-"
+        notes.append("%s (%s) unchanged for %d min on %s: check the run's worktree for edits and `rdispatch.py status`; "
+                     "abort and re-dispatch if nothing changed" % (st["id"], st.get("task") or "?", age, node))
+    if notes:
+        try:
+            tmp = path + ".tmp.%d" % os.getpid()
+            with open(tmp, "w") as f:
+                json.dump(seen, f)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+    return notes
+
+
 def batch(payload):
+    stuck = [] if off("stuck") else stuck_notes(payload.get("session_id") or "")
+    if stuck:
+        log("stuck reminder %s" % "; ".join(n.split()[0] for n in stuck))
     calls = [c for c in payload.get("tool_calls") or []
              if c.get("tool_name") == "Bash" and is_dispatch(str((c.get("tool_input") or {}).get("command") or ""))]
     if len(calls) < 2:
+        if stuck:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolBatch",
+                                                     "additionalContext": "Stuck dispatches:\n" + "\n".join("- " + n for n in stuck)}}))
         return 0
     rd = load_rdispatch()
     specs, lines = [], []
@@ -447,6 +488,8 @@ def batch(payload):
     ctx = "rdispatch batch of %d:\n%s" % (len(calls), "\n".join(lines))
     if overlaps:
         ctx += "\nWrite-path overlap (integrate these in order, or fold them): " + " | ".join(overlaps)
+    if stuck:
+        ctx += "\nStuck dispatches:\n" + "\n".join("- " + n for n in stuck)
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolBatch", "additionalContext": ctx}}))
     return 0
 
