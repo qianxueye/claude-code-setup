@@ -886,7 +886,7 @@ class Provider:
         return ""
 
 
-LOAD_PROBE = "\necho \"LOADCORES $(python3 -c 'import os;print(os.getloadavg()[0], os.cpu_count())' 2>/dev/null)\"\n"
+LOAD_PROBE = "echo \"LOADCORES $(python3 -c 'import os;print(os.getloadavg()[0], os.cpu_count())' 2>/dev/null)\"\n"
 
 
 def load_full(text: str) -> bool:
@@ -981,7 +981,7 @@ class CodexProvider(Provider):
             if self.health.cooling(name):
                 return
             scan = '"%s"/*/' % cl.remote_path(h["work_root"], "$HOME").rstrip("/")
-            r = cl.ssh_run(h, "bash -s", (cl.probe_script(h, [], scan=scan) + LOAD_PROBE).encode(), timeout=30)
+            r = cl.ssh_run(h, "bash -s", (LOAD_PROBE + cl.probe_script(h, [], scan=scan)).encode(), timeout=30)
             if r.returncode:
                 self.health.fail(name, "down", cl.ssh_err(r))
                 return
