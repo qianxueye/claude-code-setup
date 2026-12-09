@@ -12,14 +12,6 @@ def ns(**kw):
     return argparse.Namespace(**base)
 
 
-def test_a_web_run_installs_webui_and_serves_chromium_outside_the_sandbox(env):
-    script = env.cl.run_script(env.cl.host_cfg("n1"), ns(web=True), "/home/u", "/home/u/runs/t1", "app")
-    codex_at = script.index(" exec --json ")
-    for step in ("npm ci", "playwright install chromium", "pw-browser-server.mjs", "export PW_TEST_CONNECT_WS_ENDPOINT"):
-        assert script.index(step) < codex_at, step
-    assert script.rindex('kill -TERM "$pwpid"') > codex_at
-
-
 def test_a_plain_run_prepares_no_web_environment(env):
     script = env.cl.run_script(env.cl.host_cfg("n1"), ns(), "/home/u", "/home/u/runs/t1", "app")
     assert "npm ci" not in script and "PW_TEST_CONNECT_WS_ENDPOINT" not in script

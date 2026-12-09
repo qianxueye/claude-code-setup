@@ -2399,6 +2399,7 @@ WEB_HOST_PREAMBLE = (
     "`origin/main` in your checkout is this run's base commit; use it for any prove-on-origin/main step. The Python environment "
     "is ready (.venv/bin is first on PATH): run tests with `python -m pytest -q -o addopts= <paths>`. A PostgreSQL server is running "
     "and TEST_PG_DSN points to it (TEST_PG_REQUIRED=1), so PostgreSQL tests are expected to run, not skip. GitHub is not reachable. "
+    "No browser runs here: leave Playwright and other browser checks to the check after collection. "
     "Still forbidden: anything under ~/actions-runner or ~/demo-tests.\n")
 WEB_NC_ROOTS = ("~/node-check/cache",)
 WEB_PY_SYNC = "uv sync --frozen --extra dev --extra structure --extra charts"
@@ -2445,19 +2446,12 @@ def atc_env_lines(task: str, src: str) -> List[str]:
     ]
 
 
-def web_browser_lines(src: str) -> List[str]:
-    """run.sh lines installing webui dependencies and serving Chromium outside the Codex sandbox, which cannot start it."""
+def web_deps_lines(src: str) -> List[str]:
+    """run.sh lines installing webui dependencies; no browser runs during a Codex run, so browser checks run after collection."""
     w = shlex.quote(src + "/webui")
     return [
-        'export npm_config_cache="$NC/cache/npm" PLAYWRIGHT_BROWSERS_PATH="$NC/pw-browsers"',
+        'export npm_config_cache="$NC/cache/npm"',
         '(cd %s && npm ci --ignore-scripts --no-audit --no-fund) >>"$D/sync.log" 2>&1 || envfail "npm ci rc=$?"' % w,
-        '(cd %s && p=$(node -e \'try{process.stdout.write(require("@playwright/test").chromium.executablePath())}catch(e){}\') '
-        '&& { [ -n "$p" ] && [ -e "$p" ] || npx playwright install chromium; }) >>"$D/sync.log" 2>&1 || envfail "playwright install chromium"' % w,
-        'PWEP="$D/tmp/pw-endpoint"; rm -f "$PWEP"',
-        'node "$D/pw-browser-server.mjs" %s "$PWEP" $$ >"$D/tmp/pw-server.log" 2>&1 & pwpid=$!' % shlex.quote(src),
-        'for _ in $(seq 300); do [ -s "$PWEP" ] && break; kill -0 "$pwpid" 2>/dev/null || break; sleep 0.1; done',
-        '[ -s "$PWEP" ] || { kill -TERM "$pwpid" 2>/dev/null; envfail "browser server did not start; see $D/tmp/pw-server.log"; }',
-        'export PW_TEST_CONNECT_WS_ENDPOINT="$(cat "$PWEP")"',
     ]
 
 
@@ -2483,15 +2477,13 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     if webapp:
         L += atc_env_lines(a.task, src)
     if web:
-        L += web_browser_lines(src)
+        L += web_deps_lines(src)
     L.append("python3 %s --events \"$D/events.jsonl\" --stall-sec %d -- %s exec --json -C %s -m %s -s workspace-write "
              "-c sandbox_workspace_write.network_access=true -c %s -c 'approval_policy=\"never\"' -c model_reasoning_effort=%s "
              "-o \"$D/last-message.md\" - < \"$D/prompt.txt\" > \"$D/events.jsonl\" 2> \"$D/stderr.log\""
              % (shlex.quote(watch), a.stall_sec or 1800, shlex.quote(codex), shlex.quote(src), shlex.quote(a.model),
                 shlex.quote("sandbox_workspace_write.writable_roots=" + json.dumps(roots)), shlex.quote(a.effort)))
     L.append("rc=$?")
-    if web:
-        L.append('kill -TERM "$pwpid" 2>/dev/null')
     if webapp:
         L.append('pg_ctl -D "$D/pg" -m fast stop >/dev/null 2>&1')
     L += ["dirty=$(git -C %s status --short | wc -l | tr -d ' ')" % shlex.quote(src),
@@ -2624,9 +2616,6 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
             extra: List[Tuple[str, bytes, int]] = []
             if webapp:
                 shipped_text, extra = ship_inputs(cfg, a.task, text, rdir)
-            if getattr(a, "web", False):
-                with open(os.path.join(os.path.dirname(os.path.realpath(__file__)), "pw-browser-server.mjs"), "rb") as f:
-                    extra.append(("pw-browser-server.mjs", f.read(), 0o644))
             if gate:
                 with open(os.path.join(tdir, STRUCTURE_RULES_LOG), "rb") as f:
                     extra.append((STRUCTURE_RULES_LOG, f.read(), 0o644))
