@@ -258,7 +258,8 @@ def main() -> int:
             if a.path:
                 wts = [w for w in wts if norm(w["path"]) == norm(a.path)]
                 if not wts:
-                    print("keep %s: not a registered worktree" % a.path)
+                    print("%s: path absent, nothing to remove" % a.path if not os.path.exists(a.path)
+                          else "keep %s: not a registered worktree" % a.path)
                     continue
             verdicts = [(w,) + repo.judge(w) for w in wts if not w.get("bare")]
         except Unreadable as e:
