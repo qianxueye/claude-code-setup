@@ -233,10 +233,11 @@ def test_red_selection_withholds_the_pass_until_it_turns_green(nc, monkeypatch, 
 
 
 def test_a_run_stopped_with_no_failure_is_not_red(nc, monkeypatch, capsys):
-    stopped = {"marker": ("timeout", None), "summary": None, "junit": None, "ssh_rc": 124}
+    mark = ("stalled", 0) if "stalled" in nc.RUNNER_MARK_RE.pattern else ("timeout", None)
+    stopped = {"marker": mark, "summary": None, "junit": None, "ssh_rc": 124, "stall_sec": 5}
     assert drive(nc, monkeypatch, info=stopped) == 124
     assert markers(nc) == ([], [])
-    assert "timed out with no failure" in capsys.readouterr().out
+    assert "with no failure (unverified, not red)" in capsys.readouterr().out
 
 
 def preflight_ok(nc):
