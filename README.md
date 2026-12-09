@@ -47,6 +47,10 @@
 - `codex-stall-watch.py`：Codex 卡住时发现并处理。
 - `node-check.py`：在空闲的构建节点上跑定向测试、预检和前端检查。节点名用 `NODE_CHECK_NODES`（逗号分隔）、本机名用 `NODE_CHECK_LOCAL` 设定。
   - 每次运行在同步前清理该节点的工作目录：删除闲置超过 `NODE_CHECK_WT_IDLE_HOURS`（默认 12）小时的目录；剩余空间低于 `NODE_CHECK_WT_MIN_FREE_GB`（默认 100）GB 时，从最久未用的开始删。当前运行和其他运行正在用的目录不删。
+  - 本机只在显式 `--node` 时使用；设 `NODE_CHECK_LOCAL_AUTO=1` 后也参与自动挑选。自动挑选跳过负载达到或超过自身核数的远程节点。
+  - 定向通过标记：干净的已提交 HEAD 上，`test --clean` 或 `web` 通过时写 `.git/targeted-ok/<sha>`；同一 HEAD 的任何一组选择失败时，在 `.git/targeted-fail/<sha>/<组>` 记红并撤掉通过标记，该组之后通过时才清除。没有跑任何测试的运行（`--collect-only`、pytest 退出码 4 或 5、选中 0 个测试且退出码 0、vitest 找不到测试文件）既不记红也不记通过。
+  - 预检前启动一个临时 PostgreSQL，DSN 写入 `NODE_CHECK_PG_DSN_VAR`（默认 `TEST_PG_DSN`）和 `DATABASE_URL`。
+  - 测试：`python3 -m pytest -q tools/test_node_check_runs.py`（需关闭提交签名，并在 `tools/` 放一个 `codex-local.repos.json`）。
 - `codex-sandbox-deny.py`、`codex-sandbox-deny.txt`：Codex 沙箱不许读的路径清单。
 - `skills/codex-local`：告诉 Claude 什么时候、怎么用上面这个工具。
 - `skills/board-coordinator`：协调者循环：每轮填满空闲 worker、并行清理积压，直到看板清空。
