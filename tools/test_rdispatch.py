@@ -74,7 +74,7 @@ class FakeProvider(rd.Provider):
         if h["aborted"]:
             return {"phase": "exited", "steps": steps, "exit_code": 143, "exit_line": "exit=143"}
         if o.get("hang") or h["polls"] < o.get("running_polls", 2):
-            return {"phase": "running", "steps": steps}
+            return {"phase": "running", "steps": steps, "idle_s": o.get("idle_s")}
         if o.get("exit_code", 0) != 0:
             return {"phase": "exited", "steps": steps, "exit_code": o["exit_code"], "exit_line": "exit=%s" % o["exit_code"]}
         if h["gated"] is None:
@@ -320,6 +320,12 @@ def test_max_turns_passed_before_the_gate_is_not_verified(tmp_path):
     d, prov, cfg = make(tmp_path, [{"steps": 40}], max_rungs=1)
     st = d.run(spec(cfg, max_turns=15), resolve)
     assert prov.aborts == ["max_turns"] and st["attempts"][0]["reason"] == "max_turns" and st["status"] == "handback"
+
+
+def test_a_silent_worker_is_aborted_as_a_stall_and_resent(tmp_path):
+    d, prov, cfg = make(tmp_path, [{"hang": True, "steps": 3, "idle_s": 2701}, {"verify_rc": 0}])
+    st = d.run(spec(cfg), resolve)
+    assert prov.aborts == ["idle"] and len(prov.launches) == 2 and st["status"] == "accepted"
 
 
 def test_apply_failure_after_verify_is_a_handback_that_keeps_the_patch(tmp_path):
@@ -882,3 +888,8 @@ def test_infra_with_no_same_tier_peer_moves_up_a_level(tmp_path):
     d, prov, cfg = routed(tmp_path, [{"launch_infra": "down"}, {"verify_rc": 0}], levels, infra_retries=0)
     st = d.run(spec(cfg), resolve)
     assert [(a["model"], a["tier"]) for a in st["attempts"]] == [("ds", "L3"), ("sol", "L4")] and st["status"] == "accepted"
+
+
+def test_a_node_at_or_above_its_core_count_is_skipped():
+    assert rd.load_full("HOME /x\nLOADCORES 58.1 10\nPS\n") and rd.load_full("LOADCORES 10.0 10")
+    assert not rd.load_full("LOADCORES 0.12 16") and not rd.load_full("LOADCORES  \n") and not rd.load_full("")

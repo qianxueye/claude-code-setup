@@ -64,7 +64,7 @@ LIMITS = {
     "verify_timeout_sec": 1200, "verify_gate_sec": 900, "receipt_lines": 40, "hunk_lines": 20, "verify_tail_lines": 8,
     "stat_lines": 12, "context_lines": 400, "line_chars": 200, "no_capacity_wait_sec": 1800,
     "slot_check_sec": 10, "tunnel_wait_sec": 30, "tunnel_margin_sec": 600,
-    "check_repairs": 1, "goal_sentences": 2,
+    "check_repairs": 1, "goal_sentences": 2, "idle_sec": 2700,
 }
 RUNG_CAPS = ("timeout_sec", "max_turns", "repair_rounds")  # rdispatch.json providers.<name>.limits may lower these for its rungs
 DEFAULT_CONFIG = {
@@ -89,6 +89,7 @@ DEFAULT_CONFIG = {
 }
 FINAL = {"accepted", "handback", "refused", "orphaned"}
 LAUNCH_GRACE_SEC = 360  # above codex-local's 300 s ssh cap for the start step
+IDLE_PY = "import os,sys,time;m=[os.path.getmtime(p) for p in sys.argv[1:] if os.path.exists(p)];print(int(time.time()-max(m)) if m else '')"
 STEP_RE = r'^\{"type":"item\.completed","item":\{"id":"[^"]*","type":"(command_execution|file_change|mcp_tool_call|web_search)"'
 SPEC_KEYS = {"repo", "task", "difficulty", "difficulty_reason", "review_round", "design_record", "provider", "fallback_provider", "red_test", "must_not_change", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
              "base", "branch", "context", "rulings", "max_diff_lines", "repair_rounds", "max_rungs", "apply", "kind", "wave", "seed_dispatch",
@@ -885,6 +886,15 @@ class Provider:
         return ""
 
 
+LOAD_PROBE = "\necho \"LOADCORES $(python3 -c 'import os;print(os.getloadavg()[0], os.cpu_count())' 2>/dev/null)\"\n"
+
+
+def load_full(text: str) -> bool:
+    """True when the probe's 1-minute load is at or above the node's core count."""
+    m = re.search(r"^LOADCORES ([\d.]+) (\d+)\s*$", text, re.M)
+    return bool(m) and float(m.group(1)) >= int(m.group(2))
+
+
 def launch_failure_kind(rc: int, text: str) -> Optional[str]:
     """Infra kind of a failed codex-local launch, or None for a refusal; a timeout without ssh errors is local queueing, not a down node."""
     if re.search(r"runs active on \S+ \(limit|runs active \(limit|Codex runs active on|at or above its \d+ cores|another `codex-local.py run` held", text):
@@ -971,9 +981,11 @@ class CodexProvider(Provider):
             if self.health.cooling(name):
                 return
             scan = '"%s"/*/' % cl.remote_path(h["work_root"], "$HOME").rstrip("/")
-            r = cl.ssh_run(h, "bash -s", cl.probe_script(h, [], scan=scan).encode(), timeout=30)
+            r = cl.ssh_run(h, "bash -s", (cl.probe_script(h, [], scan=scan) + LOAD_PROBE).encode(), timeout=30)
             if r.returncode:
                 self.health.fail(name, "down", cl.ssh_err(r))
+                return
+            if load_full(cl.ssh_text(r)):  # codex-local refuses a launch at this load, so skip the node rather than spend an attempt
                 return
             info = cl.parse_probe(cl.ssh_text(r))
             live = [d for d, x in info["runs"].items() if x["alive"] and not x["exit"]]
@@ -1100,6 +1112,7 @@ class CodexProvider(Provider):
             "[ -e %s.wait ] && echo WAIT" % g,
             "[ -e %s.go ] && echo GO" % g,
             "echo \"STEPS $(grep -cE %s %s/events.jsonl 2>/dev/null)\"" % (shlex.quote(STEP_RE), d),
+            "echo \"IDLE $(python3 -c %s %s/events.jsonl %s/pi-events.jsonl 2>/dev/null)\"" % (shlex.quote(IDLE_PY), d, d),
         ]) + "\n"
         r = self._ssh(h, script, timeout=30)
         if r.returncode:
@@ -1109,6 +1122,8 @@ class CodexProvider(Provider):
         out = self.cl.ssh_text(r)
         m = re.search(r"^STEPS (\d+)", out, re.M)
         h["steps"] = int(m.group(1)) if m else h.get("steps", 0)
+        m = re.search(r"^IDLE (\d+)", out, re.M)
+        h["idle_s"] = int(m.group(1)) if m else None
         ex = re.search(r"^EXIT (.*)$", out, re.M)
         line = ex.group(1).strip() if ex else ""
         if "MISSING" in out.split():
@@ -1123,7 +1138,7 @@ class CodexProvider(Provider):
             h["dead"] += 1
             if h["dead"] >= 2:
                 return {"phase": "exited", "steps": h["steps"], "exit_code": None, "exit_line": "ended without an exit-status file"}
-        return {"phase": "running", "steps": h["steps"]}
+        return {"phase": "running", "steps": h["steps"], "idle_s": h.get("idle_s")}
 
     def abort(self, h: Dict[str, Any], reason: str) -> None:
         d, g = h["rdir"], h["gate"]
@@ -1476,6 +1491,9 @@ class Dispatcher:
                 p = prov.poll(h)
                 if p["phase"] == "lost":
                     raise InfraError("lost", res["node"], "lost contact for %d polls" % self.lim["lost_polls"])
+                if p["phase"] == "running" and (p.get("idle_s") or 0) > self.lim["idle_sec"]:  # a worker whose model call never returns
+                    prov.abort(h, "idle")
+                    raise InfraError("stall", res["node"], "no worker event for %d s" % p["idle_s"])
                 if not aborted:
                     if spec["max_turns"] is not None and p.get("steps", 0) > spec["max_turns"]:
                         aborted = "max_turns"
