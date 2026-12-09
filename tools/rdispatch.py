@@ -887,7 +887,7 @@ class Provider:
 
 def launch_failure_kind(rc: int, text: str) -> Optional[str]:
     """Infra kind of a failed codex-local launch, or None for a refusal; a timeout without ssh errors is local queueing, not a down node."""
-    if re.search(r"Codex runs active on|at or above its \d+ cores|another `codex-local.py run` held", text):
+    if re.search(r"runs active on \S+ \(limit|runs active \(limit|Codex runs active on|at or above its \d+ cores|another `codex-local.py run` held", text):
         return "busy"
     if re.search(r"cannot reach host|shipping to|starting the run on|returned no home|ssh timed out", text):
         return "down"
@@ -1037,7 +1037,11 @@ class CodexProvider(Provider):
             except subprocess.TimeoutExpired:
                 raise InfraError("busy", node, "codex-local run --gate-only timed out after %ss" % self.lim["launch_timeout_sec"], reusable=True)
             if g.returncode:
-                raise Refuse("codex-local refused the launch: %s" % ((g.stderr + g.stdout).strip().splitlines() or ["rc=%d" % g.returncode])[-1][:300])
+                glast = ((g.stderr + g.stdout).strip().splitlines() or ["rc=%d" % g.returncode])[-1][:300]
+                gkind = launch_failure_kind(g.returncode, g.stderr + g.stdout)
+                if gkind:
+                    raise InfraError(gkind, node, glast, reusable=True)
+                raise Refuse("codex-local refused the launch: %s" % glast)
         if rec:  # an earlier attempt of this dispatch wrote it, then its launch started no run
             try:
                 r = subprocess.run([PY, cl.RECORDS_PY, "task-update", rid, "--body-file", "-", "--reason", "rdispatch %s retry" % att["dispatch"]],

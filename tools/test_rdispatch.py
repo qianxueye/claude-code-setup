@@ -358,6 +358,8 @@ def test_launch_timeout_without_ssh_errors_is_busy_not_down():
     assert rd.launch_failure_kind(124, "item-gate: missing --item\nhost n1 has 2 of 2 Codex runs; waiting") == "busy"
     assert rd.launch_failure_kind(124, "cannot reach host n1") == "down"
     assert rd.launch_failure_kind(2, "error: another `codex-local.py run` held /t/.slots.lock.n1 for 1050 s") == "busy"
+    assert rd.launch_failure_kind(2, "error: 3 deepinfra runs active on n1 (limit 3) after waiting 1200s: a, b, c; next: retry later") == "busy"
+    assert rd.launch_failure_kind(2, "error: 3 local Codex runs active (limit 3): a; next: wait") == "busy"
     assert rd.launch_failure_kind(2, "unknown model x") is None
 
 
