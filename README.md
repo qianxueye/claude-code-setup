@@ -45,7 +45,7 @@
 - `work-owed-watch.py`、`work_sources/gh_queue.py`：欠账守卫的报告生成器和一个示例工作来源（`gh` 加队列文件）。
 - `wave.py`：wave 的分拣、集成、验证和状态，见下文「Wave」。`codex-local.py run --wave <id>` 把运行登记为成员。
 - `codex-stall-watch.py`：Codex 卡住时发现并处理。
-- `node-check.py`：在空闲的构建节点上跑定向测试、预检和前端检查。节点名用 `NODE_CHECK_NODES`（逗号分隔）、本机名用 `NODE_CHECK_LOCAL` 设定。
+- `node-check.py`：在空闲的构建节点上跑定向测试、预检和前端检查。节点名用 `NODE_CHECK_NODES`（逗号分隔）、本机名用 `NODE_CHECK_LOCAL` 设定；本机只在显式 `--node` 时使用，设 `NODE_CHECK_LOCAL_AUTO=1` 后也参与自动挑选。
   - 每次运行在同步前清理该节点的工作目录：删除闲置超过 `NODE_CHECK_WT_IDLE_HOURS`（默认 12）小时的目录；剩余空间低于 `NODE_CHECK_WT_MIN_FREE_GB`（默认 100）GB 时，从最久未用的开始删。当前运行和其他运行正在用的目录不删。
 - `codex-sandbox-deny.py`、`codex-sandbox-deny.txt`：Codex 沙箱不许读的路径清单。
 - `skills/codex-local`：告诉 Claude 什么时候、怎么用上面这个工具。
