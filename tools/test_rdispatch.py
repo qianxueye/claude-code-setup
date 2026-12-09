@@ -3,6 +3,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import shutil
 import sys
 
@@ -53,6 +54,10 @@ class FakeProvider(rd.Provider):
     def nodes(self, repo):
         return [(n, 1) for n in ("n1", "n2", "n3") if n not in self.busy and not (self.health and self.health.cooling(n))]
 
+    def run_files(self, h, names):
+        report = '{"changed": [], "red": [], "green": {"cmd": "", "passed": 0, "failed": 0}, "pins_to_rerecord": [], "not_done": []}'
+        return {n: h["o"].get("report", report) if n == "report.json" else None for n in names}
+
     def launch(self, att, node, body, verify_cmd, seed):
         o = self.outcomes.pop(0)
         self.launches.append((att["model"], node))
@@ -88,10 +93,6 @@ class FakeProvider(rd.Provider):
 
     def gate(self, h, go):
         h["gated"] = go
-
-    def run_files(self, h, names):
-        report = '{"changed": [], "red": [], "green": {"cmd": "", "passed": 0, "failed": 0}, "pins_to_rerecord": [], "not_done": []}'
-        return {n: h["o"].get("report", report) if n == "report.json" else None for n in names}
 
     def verify_result(self, h):
         h["verified"] = True
@@ -327,11 +328,12 @@ def test_apply_failure_after_verify_is_a_handback_that_keeps_the_patch(tmp_path)
     assert st["status"] == "handback" and "apply failed" in st["reason"] and st["reason"].endswith("accepted.patch")
 
 
-def test_timeout_and_max_turns_abort_the_worker(tmp_path):
-    d, prov, cfg = make(tmp_path, [{"hang": True, "steps": 5}, {"hang": True, "steps": 999}], max_rungs=2)
-    st = d.run(spec(cfg, timeout_sec=100, max_turns=50), resolve)
-    assert prov.aborts == ["timeout", "max_turns"]
-    assert [a["reason"] for a in st["attempts"]] == ["timeout", "max_turns"]
+def test_max_turns_aborts_the_worker_and_a_spec_time_limit_is_refused(tmp_path):
+    d, prov, cfg = make(tmp_path, [{"hang": True, "steps": 999}], max_rungs=1)
+    st = d.run(spec(cfg, max_turns=50), resolve)
+    assert prov.aborts == ["max_turns"] and [a["reason"] for a in st["attempts"]] == ["max_turns"]
+    with pytest.raises(rd.Refuse):
+        d.run(spec(cfg, timeout_sec=100), resolve)
 
 
 # ---------------------------------------------------------------- receipt and errors
@@ -528,8 +530,33 @@ def test_nodes_lists_only_hosts_with_a_free_slot(tmp_path):
         remote_path=lambda root, home: "/w", probe_script=lambda h, specs, scan=None: "",
         ssh_run=lambda h, *a, **k: argparse.Namespace(returncode=0), ssh_text=lambda r: "",
         parse_probe=lambda text: {"runs": {"/w/a": {"alive": True, "exit": ""}}, "ps": [], "home": "/h"},
-        foreign_codex=lambda ps, root: [])
+        foreign_codex=lambda ps, root: [], live_slot_classes=lambda name, live: {d: "codex" for d in live})
     assert codex_prov(tmp_path, cl).nodes("r") == [("free", 1)]
+
+
+def test_pi_slots_are_counted_per_provider_apart_from_codex(tmp_path):
+    runs = {"/w/c1": {"alive": True, "exit": ""}, "/w/c2": {"alive": True, "exit": ""}}
+    runs.update({"/w/d%d" % i: {"alive": True, "exit": ""} for i in range(3)})
+    cls = {d: "deepseek" if "/d" in d else "codex" for d in runs}
+    cl = argparse.Namespace(
+        enabled_hosts=lambda: {"n": {"max_runs": 2, "work_root": "w", "pi": "pi"}}, remote_path=lambda root, home: "/w",
+        probe_script=lambda h, specs, scan=None: "", ssh_run=lambda h, *a, **k: argparse.Namespace(returncode=0), ssh_text=lambda r: "",
+        parse_probe=lambda text: {"runs": runs, "ps": [], "home": "/h"}, foreign_codex=lambda ps, root: [],
+        live_slot_classes=lambda name, live: {d: cls[d] for d in live})
+    cfg = rd.load_config(os.path.join(str(tmp_path), "absent.json"))
+    for name in ("deepseek", "p03qwen"):
+        cfg["providers"][name] = dict(cfg["providers"].get(name) or {}, slots_per_node=3, nodes=["n"], host_flag_by_repo={})
+    health = rd.Health(str(tmp_path / "h.json"), cfg["limits"], lambda: 0.0)
+
+    def prov(name):
+        p = rd.PiProvider(name, cfg, health, lambda att: str(tmp_path))
+        p._cl = cl
+        return p
+    assert prov("deepseek").nodes("r") == []
+    assert prov("p03qwen").nodes("r") == [("n", 3)]
+    assert codex_prov(tmp_path, cl).nodes("r") == []
+    runs.pop("/w/c2")
+    assert codex_prov(tmp_path, cl).nodes("r") == [("n", 1)]
 
 
 def test_reap_skips_runs_of_other_dispatches_and_keeps_a_failed_reap_open(tmp_path, monkeypatch):
@@ -586,6 +613,101 @@ def test_deepseek_rung_is_skipped_and_peak_window(tmp_path):
     s = dict(D, goal="g", verify_cmd="true", allowed_write_paths=["tests/"], base="b", branch="c", repo="r")
     out, skipped = d.ladder(rd.validate_spec(s, cfg), monday_0230)
     assert [(e["model"], e["effort"]) for e in out] == [("sol", "high"), ("sol", "xhigh")] and skipped == ["deepseek deepseek-flash: deepseek peak window (UTC)"]
+
+
+def routing_cfg(tmp_path):
+    """A config file with the providers and levels these routing tests need."""
+    e = lambda p, m, ef, r: {"provider": p, "model": m, "effort": ef, "role": r}
+    peak = {"weekdays": [0, 1, 2, 3, 4], "ranges": ["01:00-04:00", "06:00-10:00"]}
+    tun = {"enabled": True, "nodes": ["n"], "slots_per_node": 3, "tunnel": {"target": "127.0.0.1:9"}, "pi_models": {"models": []}}
+    conf = {"levels": {"L1": {"entries": [e("p03qwen", "q", "none", "primary"), e("winqwen", "q", "none", "fallback"), e("codex", "c", "medium", "fallback")]},
+                       "L3": {"entries": [e("deepinfra", "d", "high", "primary"), e("deepseek", "ds", "high", "fallback"), e("codex", "c", "high", "fallback")]}},
+            "providers": {"codex": {"nodes": ["n"]}, "deepseek": {"enabled": True, "nodes": ["n"], "peak_utc": peak, "pi_models": {"models": []}},
+                          "deepinfra": {"enabled": True, "nodes": ["n"], "pi_models": {"baseUrl": "https://api.deepinfra.com/v1/openai", "models": []}},
+                          "p03qwen": dict(tun), "winqwen": dict(tun)}}
+    path = tmp_path / "routing.json"
+    path.write_text(json.dumps(conf))
+    return rd.load_config(str(path))
+
+
+def real_level_three(tmp_path, now, monkeypatch, deepinfra=True):
+    monkeypatch.setattr(rd, "run_flags", lambda: frozenset({"--engine", "--slot-limit"}))
+    cfg = routing_cfg(tmp_path)
+    cfg["state_dir"] = str(tmp_path / "state")
+    d = rd.Dispatcher(cfg, {"codex": FakeProvider([], Clock())})
+    for n in ("deepinfra", "deepseek"):
+        d.providers[n] = rd.PiProvider(n, cfg, d.health, lambda att: str(tmp_path))
+        cfg["providers"][n]["enabled"] = n != "deepinfra" or deepinfra
+    out, skipped = d.ladder(spec(cfg, difficulty=3), now)
+    return [(e["provider"], e["effort"]) for e in out], skipped
+
+
+def test_deepinfra_leads_level_three_and_has_no_peak_window(tmp_path, monkeypatch):
+    monday_0230 = 1765157400  # inside the DeepSeek peak window
+    off_peak = monday_0230 + 3 * 3600
+    assert real_level_three(tmp_path, off_peak, monkeypatch)[0][:2] == [("deepinfra", "high"), ("deepseek", "high")]
+    out, skipped = real_level_three(tmp_path, monday_0230, monkeypatch)
+    assert out[0] == ("deepinfra", "high") and ("deepseek", "high") not in out and any("deepseek" in s and "peak" in s for s in skipped)
+
+
+def test_level_three_falls_to_deepseek_when_deepinfra_is_unavailable(tmp_path, monkeypatch):
+    out, skipped = real_level_three(tmp_path, 1765157400 + 3 * 3600, monkeypatch, deepinfra=False)
+    assert out[0] == ("deepseek", "high") and any("deepinfra" in s for s in skipped)
+
+
+def test_tunnel_less_pi_provider_ships_its_models_file_at_launch_and_removes_it_at_finish(tmp_path, monkeypatch):
+    sent = []
+    cl = argparse.Namespace(
+        host_cfg=lambda node: {"work_root": "w", "ssh": "n"}, remote_path=lambda root, home: "/w", dq=lambda x: x, ssh_err=lambda r: "",
+        ssh_run=lambda h, cmd, data=b"", timeout=0: sent.append((cmd, data)) or argparse.Namespace(returncode=0))
+    cfg = rd.load_config(os.path.join(str(tmp_path), "absent.json"))
+    models = {"api": "openai-completions", "baseUrl": "https://api.deepinfra.com/v1/openai", "apiKey": "none", "models": []}
+    cfg["providers"]["x"] = {"enabled": True, "pi_models": models}
+    p = rd.PiProvider("x", cfg, rd.Health(str(tmp_path / "h.json"), cfg["limits"], lambda: 0.0), lambda att: str(tmp_path))
+    p._cl = cl
+    monkeypatch.setattr(rd.CodexProvider, "launch", lambda self, *a: {"launched": True})
+    monkeypatch.setattr(rd.CodexProvider, "finish", lambda self, *a: "done")
+    assert p.launch({"task": "t1", "repo": "r"}, "n", "b", "v", None) == {"launched": True}
+    assert "/w/.rdispatch/t1.pi-models.json" in sent[0][0] and json.loads(sent[0][1]) == {"providers": {"x": models}}
+    assert p.finish({"task": "t1", "gate": "/g/t1", "host": {"ssh": "n"}}, True, True, "ok") == "done"
+    assert sent[1][0] == "bash -s" and b"rm -f /g/t1.pi-models.json" in sent[1][1]
+
+
+def test_concurrent_tunnel_launches_each_use_their_own_remote_port(tmp_path, monkeypatch):
+    sent, ports = [], iter(range(40100, 40200))
+
+    class FakeSsh:
+        def __init__(self, argv, stdout=None, **kw):
+            self.argv = argv
+            stdout.write(("Allocated port %d for remote forward to x\n" % next(ports)).encode() if "127.0.0.1:0:127.0.0.1:9" in argv[argv.index("-R") + 1] else b"")
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self, t=None):
+            pass
+    cl = argparse.Namespace(
+        SSH_OPTS=[], host_cfg=lambda node: {"work_root": "w", "ssh": "n"}, remote_path=lambda root, home: "/w", dq=lambda x: x, ssh_err=lambda r: "",
+        ssh_text=lambda r: r.stdout,
+        ssh_run=lambda h, cmd, data=b"", timeout=0: sent.append((cmd, data)) or argparse.Namespace(returncode=0, stdout="200"))
+    cfg = rd.load_config(os.path.join(str(tmp_path), "absent.json"))
+    cfg["providers"]["x"] = {"enabled": True, "tunnel": {"target": "127.0.0.1:9"}, "pi_models": {"models": []}}
+
+    def logdir(att):
+        os.makedirs(str(tmp_path / att["task"]), exist_ok=True)
+        return str(tmp_path / att["task"])
+    p = rd.PiProvider("x", cfg, rd.Health(str(tmp_path / "h.json"), cfg["limits"], lambda: 0.0), logdir)
+    p._cl = cl
+    monkeypatch.setattr(rd.subprocess, "Popen", FakeSsh)
+    monkeypatch.setattr(rd.CodexProvider, "launch", lambda self, *a: {})
+    for task in ("t1", "t2"):
+        p.launch({"task": task, "repo": "r"}, "n", "b", "v", None)
+    probes = [re.search(r":(\d+)/slots", c).group(1) for c, _ in sent if "/slots" in c]
+    urls = [json.loads(d)["providers"]["x"]["baseUrl"] for c, d in sent if d]
+    assert probes == ["40100", "40101"] and urls == ["http://127.0.0.1:40100/v1", "http://127.0.0.1:40101/v1"]
 
 
 def test_overlap_detects_shared_paths():
@@ -668,6 +790,20 @@ def test_level_two_infra_moves_laterally_to_the_second_entry(tmp_path):
     d, prov, cfg = routed(tmp_path, [{"launch_infra": "down"}, {"verify_rc": 0}], sol_levels(), infra_retries=0)
     st = d.run(spec(cfg, difficulty=2), resolve)
     assert [(a["model"], a["tier"]) for a in st["attempts"]] == [("ds", "L2"), ("qw", "L2")] and st["status"] == "accepted"
+
+
+def test_level_one_starts_on_winqwen_when_p03qwen_is_at_capacity(tmp_path):
+    cfg = routing_cfg(tmp_path)
+    cfg["state_dir"] = str(tmp_path / "state")
+    cfg["limits"].update(no_capacity_wait_sec=0, infra_retries=0)
+    clock = Clock()
+    p03, win = FakeProvider([], clock), FakeProvider([{"verify_rc": 0}], clock)
+    p03.busy = {"n1", "n2", "n3"}
+    d = rd.Dispatcher(cfg, {"p03qwen": p03, "winqwen": win}, clock=clock, sleep=clock.sleep)
+    p03.health = win.health = d.health
+    st = d.run(spec(cfg, difficulty=1), resolve)
+    assert [(a["provider"], a["tier"]) for a in st["attempts"]] == [("p03qwen", "L1"), ("winqwen", "L1")]
+    assert st["attempts"][0]["reason"] == "no_capacity" and st["status"] == "accepted" and not p03.launches and len(win.launches) == 1
 
 
 def test_review_round_lifts_the_level(tmp_path):

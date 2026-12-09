@@ -13,6 +13,7 @@ import fnmatch
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import secrets
@@ -46,7 +47,7 @@ def run_flags() -> frozenset:
 
 # Plain configuration; rdispatch.json "limits" overrides each.
 LIMITS = {
-    "timeout_sec": 2700, "max_turns": 150, "repair_rounds": 2, "max_rungs": 3, "max_diff_lines": 800,
+    "timeout_sec": None, "max_turns": 150, "repair_rounds": 2, "max_rungs": 3, "max_diff_lines": 800,
     "hint_chars": 150, "error_chars": 600, "infra_retries": 3, "cooldown_sec": 300, "cooldown_max_sec": 3600,
     "busy_cooldown_sec": 120, "launch_wait_sec": 90, "launch_timeout_sec": 1200, "poll_sec": 20, "lost_polls": 8,
     "verify_timeout_sec": 1200, "verify_gate_sec": 900, "receipt_lines": 40, "hunk_lines": 20, "verify_tail_lines": 8,
@@ -80,7 +81,7 @@ LAUNCH_GRACE_SEC = 360  # above codex-local's 300 s ssh cap for the start step
 STEP_RE = r'^\{"type":"item\.completed","item":\{"id":"[^"]*","type":"(command_execution|file_change|mcp_tool_call|web_search)"'
 SPEC_KEYS = {"repo", "task", "difficulty", "difficulty_reason", "review_round", "provider", "fallback_provider", "red_test", "must_not_change", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
              "base", "branch", "context", "rulings", "max_diff_lines", "repair_rounds", "max_rungs", "apply", "kind", "wave", "seed_dispatch",
-             "item", "dest", "package", "allow_duplicate", "run_checks"}
+             "item", "dest", "package", "artifacts", "allow_duplicate", "run_checks"}
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$")
 # The red-test check's files on the node, below the run directory; $TMPDIR is the run's tmp directory there.
 RED_DIR = "tmp/rdispatch-red"
@@ -128,9 +129,30 @@ def load_config(path: str = CONFIG_PATH) -> Dict[str, Any]:
     return cfg
 
 
+def limit_clause(spec: Dict[str, Any]) -> str:
+    """The brief's time and step limit sentence; a null cap is not mentioned."""
+    t, m = spec["timeout_sec"], spec["max_turns"]
+    if t is None and m is None:
+        return ""
+    if t is None:
+        return "Finish within %d tool steps; the run is stopped past that. " % m
+    return "Finish within %d minutes%s; the run is stopped past %s. " % (t // 60, "" if m is None else " and %d tool steps" % m, "that" if m is None else "either")
+
+
 def level_entries(cfg: Dict[str, Any], n: int) -> List[Dict[str, Any]]:
     """The entries of level n in rdispatch.json, primary first."""
     return list((cfg["levels"].get("L%d" % n) or {}).get("entries") or [])
+
+
+def provider_rungs(cfg: Dict[str, Any], name: str, level: int) -> List[Dict[str, Any]]:
+    """A provider's own rungs; for a level provider without rungs, its entries in `level`, else its first entry in any level."""
+    own = (cfg["providers"].get(name) or {}).get("rungs")
+    if own:
+        return own
+    picked = [{"model": e["model"], "effort": e["effort"]} for e in level_entries(cfg, level) if e["provider"] == name]
+    if not picked:
+        picked = [{"model": e["model"], "effort": e["effort"]} for n in range(1, 6) for e in level_entries(cfg, n) if e["provider"] == name][:1]
+    return picked
 
 
 def share_applies(cfg: Dict[str, Any], level: int, task: str) -> bool:
@@ -146,11 +168,13 @@ def level_label(st: Dict[str, Any]) -> str:
 
 
 def rung_spec(cfg: Dict[str, Any], provider: str, spec: Dict[str, Any]) -> Dict[str, Any]:
-    """The spec a rung of `provider` runs under: its limits lower the caps, and a null limits.max_turns removes the tool-step cap."""
+    """The spec a rung of `provider` runs under: its limits lower the caps, and a null limits.max_turns or limits.timeout_sec removes that cap."""
     caps = (cfg["providers"].get(provider) or {}).get("limits") or {}
     rs = dict(spec, **{k: min(spec[k], int(caps[k])) for k in RUNG_CAPS if caps.get(k) is not None})
     if "max_turns" in caps and caps["max_turns"] is None:
         rs["max_turns"] = None
+    if "timeout_sec" in caps and caps["timeout_sec"] is None:
+        rs["timeout_sec"] = None
     return rs
 
 
@@ -326,6 +350,11 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
             raise Refuse("spec.%s must be a non-empty string without NUL (codex-local --%s)" % (k, k))
         if k in spec and "--" + k not in run_flags():
             raise Refuse("spec.%s needs `codex-local.py run --%s`, which this codex-local.py does not offer" % (k, k))
+    arts = spec.get("artifacts", [])
+    if not isinstance(arts, list) or not all(isinstance(p, str) and p.strip() and not p.startswith("/") and ".." not in p.split("/") for p in arts):
+        raise Refuse("spec.artifacts must be a list of relative paths without .. (codex-local --artifact)")
+    if arts and "--artifact" not in run_flags():
+        raise Refuse("spec.artifacts needs `codex-local.py run --artifact`, which this codex-local.py does not offer")
     diff = spec.get("difficulty")
     if not isinstance(diff, int) or isinstance(diff, bool) or not 1 <= diff <= 5:
         raise Refuse("spec.difficulty is required: an integer 1-5")
@@ -347,6 +376,8 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
         level = max(level, int(rule.get("min_difficulty") or 1))
     if rr is not None and rr >= 2:
         level = max(level, 5 if rr >= 4 else 4)
+    if spec.get("timeout_sec") is not None:
+        raise Refuse("runs have no time limit (rul-directive-2026-12-08-no-run-time-limits); drop spec.timeout_sec")
     for k in ("timeout_sec", "max_turns", "max_diff_lines", "repair_rounds", "max_rungs"):
         if k in spec and (not isinstance(spec[k], int) or isinstance(spec[k], bool) or spec[k] < 0):
             raise Refuse("spec.%s must be a non-negative integer" % k)
@@ -366,8 +397,8 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
         fb = spec["fallback_provider"]
         if not (cfg["providers"].get(spec.get("provider") or "") or {}).get("rungs"):
             raise Refuse("spec.fallback_provider needs spec.provider to name a provider that has rungs")
-        if not isinstance(fb, str) or fb == spec["provider"] or not (cfg["providers"].get(fb) or {}).get("rungs"):
-            raise Refuse("spec.fallback_provider must name another provider that has rungs in rdispatch.json")
+        if not isinstance(fb, str) or fb == spec["provider"] or not provider_rungs(cfg, fb, level):
+            raise Refuse("spec.fallback_provider must name another provider that has rungs or a level entry in rdispatch.json")
     lim = cfg["limits"]
     for k in ("timeout_sec", "max_turns", "max_diff_lines", "repair_rounds", "max_rungs"):
         out.setdefault(k, lim[k])
@@ -766,9 +797,8 @@ def task_body(spec: Dict[str, Any], att: Dict[str, Any], context: List[str]) -> 
             ["Run no tests and no checks: no test suites, linters or structure checks, even where the repository's own instructions ask for them. "
              "The dispatcher runs the acceptance command after you exit."]), "",
           "## Limits",
-          "Finish within %d minutes%s; the run is stopped past %s. The diff may have at most %d changed lines. "
-          "Leave the changes uncommitted in the working tree." % (spec["timeout_sec"] // 60, "" if spec["max_turns"] is None else " and %d tool steps" % spec["max_turns"],
-                                                                  "that" if spec["max_turns"] is None else "either", spec["max_diff_lines"]), ""]
+          "%sThe diff may have at most %d changed lines. Leave the changes uncommitted in the working tree." % (
+              limit_clause(spec), spec["max_diff_lines"]), ""]
     L += context
     if spec.get("seed_dispatch") and not att.get("error"):
         L += ["## Starting point", "This checkout already holds the change that dispatch %s made for this goal. Run the acceptance command first; "
@@ -907,6 +937,11 @@ class CodexProvider(Provider):
             return False, "model %s not in the Codex models cache" % model
         return True, ""
 
+    slot_class = "codex"
+
+    def slot_limit(self, h: Dict[str, Any]) -> int:
+        return h["max_runs"]
+
     def nodes(self, repo: str) -> List[Tuple[str, int]]:
         pc = self.cfg["providers"].get(self.name, {})
         allow, flag = pc.get("nodes") or [], (pc.get("host_flag_by_repo") or {}).get(repo)
@@ -928,7 +963,9 @@ class CodexProvider(Provider):
             info = cl.parse_probe(cl.ssh_text(r))
             live = [d for d, x in info["runs"].items() if x["alive"] and not x["exit"]]
             other = cl.foreign_codex(info["ps"], cl.remote_path(h["work_root"], info["home"]))
-            out[name] = h["max_runs"] - len(live) - len(other)
+            classes = cl.live_slot_classes(name, live)
+            mine = [d for d in live if classes[d] == self.slot_class]
+            out[name] = self.slot_limit(h) - len(mine) - (0 if self.engine != "codex" else len(other))
         threads = [threading.Thread(target=probe, args=(n, h)) for n, h in hosts.items()]
         for t in threads:
             t.start()
@@ -964,6 +1001,8 @@ class CodexProvider(Provider):
         for k in ("item", "dest", "allow_duplicate"):
             if att.get(k):
                 cmd += ["--" + k.replace("_", "-"), att[k]]
+        for rel in att.get("artifacts") or []:
+            cmd += ["--artifact", rel]
         wt = branch_worktree(cfg_repo["repo"], att["branch"])
         if wt:
             cmd += ["--wt", wt]
@@ -973,6 +1012,8 @@ class CodexProvider(Provider):
                 f.write(seed)
             cmd += ["--seed-patch", sfile]
         env = dict(os.environ, CODEX_HOST_LOAD_WAIT_S=str(self.lim["launch_wait_sec"]), RDISPATCH_ID=att["dispatch"])
+        if self.engine == "pi" and self.pcfg.get("slots_per_node") and "--slot-limit" in run_flags():
+            cmd += ["--slot-limit", str(self.pcfg["slots_per_node"])]
         if "--quotes-checked" in run_flags():  # rdispatch checked its own text for 「」; context slices and logs may quote UI text
             cmd += ["--quotes-checked"]
         if "--gate-only" in run_flags():  # the launch gates refuse before the task record is written, so a refusal leaves none behind
@@ -1199,7 +1240,7 @@ class Dispatcher:
         own = named.get("rungs")
         # spec.fallback_provider: a trial provider whose rungs follow the named one's, so its outage moves the work there
         fb = spec.get("fallback_provider") if own else None
-        fb_rungs = (self.cfg["providers"].get(fb or "") or {}).get("rungs")
+        fb_rungs = provider_rungs(self.cfg, fb, spec["effective_level"]) if fb else None
         trial = {spec.get("provider"), fb} if fb_rungs else {spec.get("provider")}
         entries, seen = [], {}
         for n in range(spec["effective_level"], 6):
@@ -1307,7 +1348,8 @@ class Dispatcher:
                 if os.path.exists(os.path.join(self.run_dir(did), "ABORT")):
                     return self.final(st, "handback", "aborted by request", start)
                 att = {"dispatch": did, "n": n, "task": reuse or "%s-a%d" % (task, n), "reuse": bool(reuse), "repo": spec["repo"], "branch": spec["branch"],
-                       "item": spec.get("item"), "dest": spec.get("dest"), "allow_duplicate": spec.get("allow_duplicate"),
+                       "item": spec.get("item"), "dest": spec.get("dest"), "artifacts": spec.get("artifacts"),
+                       "allow_duplicate": spec.get("allow_duplicate"),
                        "base_sha": base_sha, "provider": rung["provider"], "model": rung["model"], "effort": rung["effort"], "warmup": rung.pop("warmup", None),
                        "tier": rung["tier"], "repair": repairs + checks, "repair_kind": kind, "error": error, "hint": hint, "started": now_iso(self.clock()),
                        "timeout_sec": rs["timeout_sec"]}
@@ -1398,7 +1440,7 @@ class Dispatcher:
             st["current"] = {"n": att["n"], "task": att["task"], "provider": att["provider"], "model": att["model"], "effort": att["effort"],
                              "tier": att["tier"], "repair": att["repair"], "node": node, "since": now_iso(self.clock()), "remote": res["remote"]}
             self.save(st)
-        return self.follow(prov, spec, h, res, t0, self.clock() + spec["timeout_sec"], st)
+        return self.follow(prov, spec, h, res, t0, self.clock() + (math.inf if spec["timeout_sec"] is None else spec["timeout_sec"]), st)
 
     def follow(self, prov: Provider, spec: Dict[str, Any], h: Dict[str, Any], res: Dict[str, Any], t0: float, deadline: float,
                st: Optional[Dict[str, Any]] = None, digest: str = "") -> Dict[str, Any]:
@@ -1737,8 +1779,12 @@ class PiProvider(CodexProvider):
     def __init__(self, name: str, cfg: Dict[str, Any], health: Health, logdir_of: Callable[[Dict[str, Any]], str]):
         super().__init__(cfg, health, logdir_of)
         self.name, self.pcfg = name, cfg["providers"].get(name) or {}
+        self.slot_class = name
         self.tunnels: Dict[str, subprocess.Popen] = {}
         atexit.register(lambda: [self.close_tunnel(t) for t in list(self.tunnels)])
+
+    def slot_limit(self, h: Dict[str, Any]) -> int:
+        return int(self.pcfg.get("slots_per_node") or h["max_runs"])
 
     def available(self, model: str, now: float) -> Tuple[bool, str]:
         if not self.pcfg.get("enabled"):
@@ -1748,13 +1794,13 @@ class PiProvider(CodexProvider):
         if "--engine" not in run_flags():
             return False, "codex-local.py run offers no --engine"
         if self.pcfg.get("tunnel"):
-            why = self.slot_state()
+            why = self.endpoint_state()
             if why:
                 return False, "%s: %s" % (self.name, why)
         return True, ""
 
-    def slot_state(self) -> str:
-        """'' when the tunnel target has an idle slot, else why not; an endpoint failure gets tunnel.warmup_cmd and one more check, noted in self.warmup."""
+    def endpoint_state(self) -> str:
+        """'' when the tunnel target answers, else why not; a failure gets tunnel.warmup_cmd and one more check, noted in self.warmup."""
         self.warmup = ""
         first = self.slots()
         warm = self.pcfg["tunnel"].get("warmup_cmd")
@@ -1766,11 +1812,11 @@ class PiProvider(CodexProvider):
         except (OSError, subprocess.SubprocessError) as e:
             rc = type(e).__name__
         why = self.slots()
-        self.warmup = "warm-up rc=%s in %.1fs, then %s" % (rc, time.monotonic() - t0, why or "an idle slot")
+        self.warmup = "warm-up rc=%s in %.1fs, then %s" % (rc, time.monotonic() - t0, why or "reachable")
         return "%s; %s" % (first, self.warmup) if why else ""
 
     def slots(self) -> str:
-        """'' when the tunnel target answers /slots with an idle slot, else why not; asked directly, never through a proxy."""
+        """'' when the tunnel target answers /slots, else why not; asked directly, never through a proxy."""
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
             with opener.open("http://%s/slots" % self.pcfg["tunnel"]["target"], timeout=self.lim["slot_check_sec"]) as r:
@@ -1779,9 +1825,7 @@ class PiProvider(CodexProvider):
             return "endpoint answered HTTP %d" % e.code
         except (OSError, ValueError) as e:
             return "endpoint unreachable: %s" % e
-        if not isinstance(slots, list) or not any(isinstance(x, dict) and x.get("is_processing") is False for x in slots):
-            return "no idle slot"
-        return ""
+        return "" if isinstance(slots, list) else "endpoint answered a non-list"
 
     def worker_model(self, att: Dict[str, Any]) -> str:
         return "%s/%s" % (self.name, att["model"])
@@ -1792,21 +1836,40 @@ class PiProvider(CodexProvider):
 
     def launch(self, att: Dict[str, Any], node: str, body: str, verify_cmd: str, seed: Optional[bytes]) -> Dict[str, Any]:
         t = self.pcfg.get("tunnel")
-        if not t:
+        if not t and not self.pcfg.get("pi_models"):
             return super().launch(att, node, body, verify_cmd, seed)
         host = self.fresh("host_cfg", node)
-        cl, task, port = self.cl, att["task"], int(t["port"])
-        life = self.lim["launch_timeout_sec"] + int(att.get("timeout_sec") or self.lim["timeout_sec"]) + self.lim["tunnel_margin_sec"]
-        log = open(os.path.join(self.logdir_of(att), "tunnel.log"), "wb")
-        self.tunnels[task] = subprocess.Popen(
-            ["ssh"] + cl.SSH_OPTS + ["-o", "ExitOnForwardFailure=yes", "-R", "127.0.0.1:%d:%s" % (port, t["target"]), host["ssh"], "sleep %d" % life],
+        if not t:
+            cl = self.cl
+            gfile = cl.dq(cl.remote_path(host["work_root"], "$HOME").rstrip("/") + "/.rdispatch/" + att["task"] + ".pi-models.json")
+            try:
+                r = cl.ssh_run(host, "mkdir -p \"$(dirname %s)\" && cat > %s" % (gfile, gfile),
+                               json.dumps({"providers": {self.name: self.pcfg["pi_models"]}}).encode(), timeout=30)
+                if r.returncode:
+                    raise InfraError("down", node, "cannot write the models file: %s" % cl.ssh_err(r))
+                return super().launch(att, node, body, verify_cmd, seed)
+            except BaseException:
+                cl.ssh_run(host, "rm -f %s" % gfile, timeout=30)
+                raise
+        cl, task = self.cl, att["task"]
+        cap = att.get("timeout_sec") or self.lim["timeout_sec"]  # null: no run time limit, so the tunnel lives until the run closes it
+        life = 2147483647 if cap is None else self.lim["launch_timeout_sec"] + int(cap) + self.lim["tunnel_margin_sec"]
+        tlog = os.path.join(self.logdir_of(att), "tunnel.log")
+        log = open(tlog, "wb")
+        self.tunnels[task] = subprocess.Popen(  # remote port 0: sshd picks a free port per run and ssh logs it to tunnel.log
+            ["ssh"] + cl.SSH_OPTS + ["-o", "ExitOnForwardFailure=yes", "-R", "127.0.0.1:0:%s" % t["target"], host["ssh"], "sleep %d" % life],
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         log.close()
         gfile = cl.dq(cl.remote_path(host["work_root"], "$HOME").rstrip("/") + "/.rdispatch/" + task + ".pi-models.json")
         try:
+            deadline, code, port = time.monotonic() + self.lim["tunnel_wait_sec"], "", 0
+            while not port and time.monotonic() < deadline and self.tunnels[task].poll() is None:
+                m = re.search(rb"Allocated port (\d+) for remote forward", open(tlog, "rb").read())
+                port = int(m.group(1)) if m else 0
+                if not port:
+                    time.sleep(0.2)
             probe = "curl -s --noproxy '*' -m 5 -o /dev/null -w '%%{http_code}' http://127.0.0.1:%d/slots" % port
-            deadline, code = time.monotonic() + self.lim["tunnel_wait_sec"], ""
-            while time.monotonic() < deadline and self.tunnels[task].poll() is None:
+            while port and time.monotonic() < deadline and self.tunnels[task].poll() is None:
                 code = cl.ssh_text(cl.ssh_run(host, probe, timeout=20)).strip()
                 if code == "200":
                     break
@@ -1830,6 +1893,7 @@ class PiProvider(CodexProvider):
         finally:
             if self.pcfg.get("tunnel"):
                 self.close_tunnel(h["task"])
+            if self.pcfg.get("tunnel") or self.pcfg.get("pi_models"):
                 self._ssh(h, "rm -f %s.pi-models.json\n" % shlex.quote(h["gate"]))
 
     def close_tunnel(self, task: str) -> None:
@@ -2034,7 +2098,7 @@ def cmd_collect(a: argparse.Namespace, cfg: Dict[str, Any]) -> int:
            "tier": cur.get("tier") or "-", "repair": cur.get("repair") or 0, "node": meta["host"], "outcome": "", "reason": "", "detail": "",
            "logdir": logdir, "remote": cur["remote"], "collected": True}
     since = iso_ts(cur["since"])
-    res = d.follow(prov, rs, h, res, since, since + rs["timeout_sec"], st, cur.get("digest") or "")
+    res = d.follow(prov, rs, h, res, since, since + (math.inf if rs["timeout_sec"] is None else rs["timeout_sec"]), st, cur.get("digest") or "")
     st.pop("current", None)
     st["attempts"].append({k: v for k, v in res.items() if k not in ("patch_bytes", "patch_text")})
     d.save(st)

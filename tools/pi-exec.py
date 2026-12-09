@@ -70,10 +70,23 @@ def text_of(result) -> str:
     return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
 
 
-def upstream_of(provider: str) -> str:
-    """The provider's https base URL from pi's bundled model data, which sandboxed runs cannot write."""
+UNBUNDLED_HOSTS = {"api.deepinfra.com"}  # plain configuration: hosts a models file may name as the upstream of a provider with no bundled data
+
+
+def upstream_of(provider: str, models: str = "") -> str:
+    """The provider's https base URL from pi's bundled model data, else from the run's models file for an allow-listed host."""
     data = os.path.join(os.path.dirname(os.path.realpath(__file__)), "node_modules", "@earendil-works", "pi-ai", "dist", "providers", "data",
                         provider + ".json")
+    if not os.path.exists(data):
+        try:
+            with open(models, encoding="utf-8") as f:
+                url = json.load(f)["providers"][provider]["baseUrl"]
+            u = urllib.parse.urlsplit(url)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            die_env("no pi model data for %s and no baseUrl in the models file: %s" % (provider, e.__class__.__name__))
+        if u.scheme != "https" or u.hostname not in UNBUNDLED_HOSTS:
+            die_env("the models file base URL for %s is not an https URL on an allowed host" % provider)
+        return url
     try:
         with open(data, encoding="utf-8") as f:
             urls = {m.get("baseUrl") for api in json.load(f).values() for m in api.values() if m.get("provider") == provider}
@@ -183,7 +196,7 @@ def main() -> int:
     if key:
         token = secrets.token_hex(32)  # hex: pi reads a leading $ or ! in apiKey as an env name or a command
         try:
-            proxy = start_proxy(upstream_of(provider), key, token, open(os.path.join(rdir, "pi-proxy.log"), "a", encoding="utf-8"))
+            proxy = start_proxy(upstream_of(provider, models), key, token, open(os.path.join(rdir, "pi-proxy.log"), "a", encoding="utf-8"))
         except OSError as e:
             die_env("cannot start the key proxy: %s" % e.__class__.__name__)
         doc = {"providers": {}}

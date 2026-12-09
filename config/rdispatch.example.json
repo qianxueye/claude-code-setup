@@ -126,6 +126,49 @@
     "repair_rounds": 1
    }
   },
+  "deepinfra": {
+   "enabled": false,
+   "nodes": [
+    "node-1"
+   ],
+   "slots_per_node": 3,
+   "host_flag_by_repo": {},
+   "limits": {
+    "max_turns": 150,
+    "timeout_sec": null,
+    "repair_rounds": 1
+   },
+   "pi_models": {
+    "api": "openai-completions",
+    "baseUrl": "https://api.deepinfra.com/v1/openai",
+    "apiKey": "none",
+    "compat": {
+     "thinkingFormat": "deepseek",
+     "requiresReasoningContentOnAssistantMessages": true,
+     "maxTokensField": "max_tokens",
+     "supportsStore": false,
+     "supportsReasoningEffort": true
+    },
+    "models": [
+     {
+      "id": "provider-model-id",
+      "name": "Provider model",
+      "reasoning": true,
+      "input": [
+       "text"
+      ],
+      "contextWindow": 1000000,
+      "maxTokens": 65536,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0
+      }
+     }
+    ]
+   }
+  },
   "local-llm": {
    "enabled": false,
    "nodes": [
@@ -133,8 +176,7 @@
    ],
    "host_flag_by_repo": {},
    "tunnel": {
-    "target": "llm-host:8080",
-    "port": 18080
+    "target": "llm-host:8080"
    },
    "limits": {
     "max_turns": null,
@@ -174,7 +216,58 @@
       }
      }
     ]
-   }
+   },
+   "slots_per_node": 3
+  },
+  "local-llm-2": {
+   "enabled": false,
+   "nodes": [
+    "node-1"
+   ],
+   "host_flag_by_repo": {},
+   "tunnel": {
+    "target": "llm-host-2:8080"
+   },
+   "limits": {
+    "max_turns": null,
+    "timeout_sec": 1800,
+    "repair_rounds": 1
+   },
+   "rungs": [
+    {
+     "model": "local-model",
+     "effort": "none"
+    }
+   ],
+   "pi_models": {
+    "api": "openai-completions",
+    "apiKey": "none",
+    "compat": {
+     "thinkingFormat": "qwen-chat-template",
+     "supportsDeveloperRole": false,
+     "supportsReasoningEffort": false,
+     "supportsStore": false,
+     "maxTokensField": "max_tokens"
+    },
+    "models": [
+     {
+      "id": "local-model",
+      "reasoning": true,
+      "input": [
+       "text"
+      ],
+      "contextWindow": 131072,
+      "maxTokens": 32768,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0
+      }
+     }
+    ]
+   },
+   "slots_per_node": 1
   }
  },
  "hooks": {
@@ -191,6 +284,9 @@
   "slim": {
    "min_difficulty": 3,
    "require_steps": true
+  },
+  "wiki": {
+   "min_difficulty": 1
   }
  },
  "value_classes": {
