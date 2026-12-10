@@ -70,7 +70,7 @@
 
 - 开：已结束的运行在同一个 lane 等了超过 10 分钟且不少于 2 个；互相独立的只读检查（文案审查、对照 Fix scope 看 diff）；lane 在本轮就要结果的调查。
 - 不开：写同一个 worktree 的第二个写入者；推送和开 PR；收尾归档。
-- 数量：同时开的 subagent 不超过工作区对本地 Claude subagent 并发数的限制（数字只在项目的 overlay 里设，这里不写），用带类型的 subagent，努力等级取自 agent 定义。
+- 数量：不设固定上限，由机器负载限制一个 lane 同时开几个（`rul-directive-2026-12-10-no-workspace-subagent-cap`）；用带类型的 subagent，努力等级取自 agent 定义。
 - 归属：lane 仍是负责人。subagent 向它汇报，提交、推送和归档都由它做。
 - 数字 2 和 10 分钟是纯配置值。执行：人工。
 
