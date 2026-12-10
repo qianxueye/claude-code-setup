@@ -144,8 +144,10 @@ def register_role(name, now=None):
 
 
 def _run_dir(item):
+    """Run directory of a run item, or of the Codex run a branch item carries in task."""
     base = cfg()["runs_dir"]
-    return os.path.join(base, item.get("task") or item.get("id", "").split(":", 1)[-1]) if base and item.get("kind") == "run" else ""
+    job = item.get("task") or (item.get("id", "").split(":", 1)[-1] if item.get("kind") == "run" else "")
+    return os.path.join(base, job) if base and job and item.get("kind") in ("run", "branch") else ""
 
 
 def _started_since(path, at):

@@ -306,18 +306,20 @@ def read_queue():
         kv = dict(KV_RE.findall(m.group(4) or ""))
         pr = kv.get("pr", "")
         items.append({"id": m.group(1), "mark": m.group(2), "targets": m.group(3).split(), "hold": kv.get("hold", ""),
-                      "pr": int(pr[1:]) if re.fullmatch(r"#\d+", pr) else None, "text": m.group(5), "line": line})
+                      "pr": int(pr[1:]) if re.fullmatch(r"#\d+", pr) else None, "text": m.group(5), "line": line,
+                      "lane": (mod.NOTE_OWNER.search(m.group(5) or "") or [None, ""])[1]})  # the newest note comes first
     return (src, lines), items
 
 
-def triage(src, lines, items, extra=(), exclude=()):
-    """Ready items (ready marks, named ones, waits already resolved) plus waits whose every target is inside the selection; hold excluded."""
+def triage(src, lines, items, extra=(), exclude=(), lane=""):
+    """Named items and the opening lane's own ready items (ready marks, waits already resolved), plus waits whose every target is
+    inside the selection; hold excluded."""
     open_prs = src.open_prs()
     open_nums = None if open_prs is None else [p["number"] for p in open_prs]
     if open_nums is None:
         print("wave: open PRs unreadable; waits on PRs count as not delivered", file=sys.stderr)
     every = items
-    items = [i for i in items if i["id"] not in exclude]
+    items = [i for i in items if i["id"] not in exclude and (i["id"] in extra or (lane and i.get("lane") == lane))]
     held = [i["id"] for i in items if i.get("hold")]
     items = [i for i in items if not i.get("hold")]
     sel = {}
@@ -448,7 +450,8 @@ def cmd_open(a):
         raise Refuse('no repo_key: set the codex-local repo key in %s' % CONFIG_PATH, 2)
     got, items = read_queue()
     src, lines = got if got else (None, [])
-    sel = triage(src, lines, items, extra=a.item or [], exclude=a.exclude or []) if src else []
+    named = list(a.item or []) + [i["id"] for i in items if i.get("pr") in set(a.pr or [])]
+    sel = triage(src, lines, items, extra=named, exclude=a.exclude or [], lane=a.lane or "") if src else []
     if not src:
         print("wave: no queue_file configured; triage skipped (members join with codex-local run --wave or wave.py add)")
     open_list = src.open_prs() if src else []
@@ -994,6 +997,8 @@ def main(argv=None):
     p.add_argument("--id")
     p.add_argument("--base", help="base ref or sha (default <remote>/<main> after a fetch)")
     p.add_argument("--item", action="append", help="also take this queue item (repeatable)")
+    p.add_argument("--pr", type=int, action="append", help="also take the queue item carrying this PR number (repeatable)")
+    p.add_argument("--lane", help="also take ready queue items whose newest note names this lane")
     p.add_argument("--exclude", action="append", help="leave this queue item out (repeatable)")
     p.add_argument("--force", action="store_true", help="open although another wave is still open or closed")
     p.add_argument("--dry-run", action="store_true")

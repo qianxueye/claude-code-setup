@@ -13,6 +13,7 @@ import time
 
 LINE = re.compile(r"^\s*-?\s*(\S+)\. \[(\w+)([^\]]*)\]\s*(\{[^}]*\})?\s*(.*)$")
 NOTE_OWNER = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\dZ \(([a-z][a-z0-9-]*)\)")
+OWNER_FIELD = re.compile(r"\bowner=([a-z][a-z0-9-]*)")
 RULING = re.compile(r"\bruling:([\w.-]+)")
 DEFAULTS = {
     "repo": "your-account/your-repo",  # gh -R value
@@ -182,11 +183,11 @@ class Source:
                                 "a queue note or a ledger line is no progress" % (n, last[n][1])})
         return sorted(out, key=lambda x: -(x["minutes"] if x["minutes"] is not None else 10 ** 9))
 
-    def unpushed_branches(self, now, lines, open_nums):
+    def unpushed_branches(self, now, lines, open_nums, pr_numbers=None):
         """Committed local branches with commits on no remote, older than unpushed_min.
 
-        Named by a live queue line: a branch item. Named by none: a leftover. Held: stacked on another unpushed branch or an open PR,
-        an unresolved [wait], a ruling that resolves."""
+        Named by a live queue line, or its open PR (pr_numbers: branch -> PR number) is: a branch item. Named by none: a leftover.
+        Held: stacked on another unpushed branch or an open PR, an unresolved [wait], a ruling that resolves."""
         r = self._git("for-each-ref", "refs/heads", "--format=%(refname:short)|%(objectname)|%(committerdate:unix)", slow=True)
         if r is None or r.returncode != 0:
             raise RuntimeError("git for-each-ref failed")
@@ -204,6 +205,7 @@ class Source:
                 mine[b] = (sha, int(ts), own)
         out = []
         live = [x for x in lines if (m := LINE.match(x)) and m.group(2) != "done"]
+        runs = {b: job for b, job, _ in sorted(self.run_starts(), key=lambda r: r[2]) if b}  # newest run of each branch
         for b, (sha, ts, own) in mine.items():
             age = int((now.timestamp() - ts) / 60)
             if age <= self.c["unpushed_min"]:
@@ -213,15 +215,20 @@ class Source:
                 self.sup.append(("built on unpushed branch %s" % parent, "branch:" + b))
                 continue
             named = [x for x in live if _names(x, [b])]
+            pr = (pr_numbers or {}).get(b)
+            if not named and pr:
+                named = [x for x in live if re.search(r"\bpr=#%d\b" % pr, LINE.match(x).group(4) or "")]
             deferred = self.deferred_by(named, [b])
             stacked = {int(x) for line in named for x in re.findall(r"stacked on #(\d+)", line)} & set(open_nums or ())
             held = [LINE.match(x).group(1) for x in named if self.wait_holds(x, lines, open_nums)]
             if deferred or stacked or held:
                 self.sup.append((deferred or ("stacked on open #%d" % min(stacked) if stacked else "wait %s unresolved" % held[0]), "branch:" + b))
                 continue
-            owner = next((o.group(1) for x in named if (o := NOTE_OWNER.search(x))), "")
+            field = next((o.group(1) for x in named if (o := OWNER_FIELD.search(LINE.match(x).group(4) or ""))), "")
+            owner = field or next((o.group(1) for x in named if (o := NOTE_OWNER.search(x))), "")
             if named:
                 out.append({"id": "branch:" + b, "kind": "branch", "branch": b, "sha": sha, "minutes": age, "owner_hint": owner,
+                            "task": runs.get(b, ""),
                             "next": "branch %s is committed but on no remote: push it as a PR (stacked if needed) or fold it" % b})
             else:
                 out.append({"id": "branch:" + b, "kind": "leftover", "leftover": "no-line", "branch": b, "sha": sha, "minutes": age,
@@ -263,7 +270,8 @@ class Source:
         if prs is None:
             failed.append("stale PR check: open PR list unreadable or truncated")
         for name, fn in (("stale PR check", lambda: self.stale_prs(now, prs, lines) if prs is not None else []),
-                         ("unpushed branch check", lambda: self.unpushed_branches(now, lines, open_nums)),
+                         ("unpushed branch check", lambda: self.unpushed_branches(
+                             now, lines, open_nums, None if prs is None else {p["headRefName"]: p["number"] for p in prs})),
                          ("uncollected run check", lambda: self.uncollected_runs(now)),
                          ("coordinator wait check", lambda: self.coordinator_waits(lines))):
             try:

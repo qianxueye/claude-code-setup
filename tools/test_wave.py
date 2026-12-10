@@ -347,7 +347,7 @@ def test_open_triage_reads_the_queue_file_and_takes_open_prs_as_members(env, mon
     commit(env.repo, {"seven.txt": "7\n"}, "seven")
     sh("git", "checkout", "-q", "main", cwd=env.repo)
     queue = env.tmp / "queue.txt"
-    queue.write_text("\n".join([
+    queue.write_text("\n".join(line + " 2026-12-01T00:00Z (dev): queued" for line in [
         "1. [next] add a thing",
         "2. [wait #11] after the PR of item 7",
         "3. [wait #99] after a merged PR",
@@ -365,7 +365,7 @@ def test_open_triage_reads_the_queue_file_and_takes_open_prs_as_members(env, mon
     gh.chmod(0o755)
     monkeypatch.setenv("PATH", "%s%s%s" % (bin_dir, os.pathsep, os.environ["PATH"]))
     configure(env, queue_file=str(queue), gh_repo="your-account/your-repo")
-    assert env.wave.cmd_open(argparse.Namespace(id="w2", base=None, item=None, exclude=None, force=False, dry_run=False)) == 0
+    assert env.wave.cmd_open(argparse.Namespace(id="w2", base=None, item=None, pr=None, lane="dev", exclude=None, force=False, dry_run=False)) == 0
     w = env.wave.load("w2")
     assert (w["repo"], w["base"], w["state"]) == ("project-a", env.base, "open")
     assert [(m["branch"], m["pr"], m["items"], m["note"]) for m in w["members"]] == [("fix/seven", 11, ["7"], "existing PR, draft")]
@@ -392,7 +392,7 @@ def test_open_refuses_when_open_prs_are_unreadable(env, monkeypatch):
     monkeypatch.setenv("PATH", "%s%s%s" % (bin_dir, os.pathsep, os.environ["PATH"]))
     configure(env, queue_file=str(queue), gh_repo="your-account/your-repo")
     with pytest.raises(env.wave.Refuse, match="open PRs of your-account/your-repo unreadable"):
-        env.wave.cmd_open(argparse.Namespace(id="w3", base=None, item=None, exclude=None, force=False, dry_run=False))
+        env.wave.cmd_open(argparse.Namespace(id="w3", base=None, item=None, pr=None, lane=None, exclude=None, force=False, dry_run=False))
     assert not os.path.exists(env.wave.wave_path("w3"))
 
 
