@@ -166,7 +166,7 @@ class Source:
             except (OSError, ValueError):
                 continue
             started = self._epoch(m.get("started")) if isinstance(m, dict) else None
-            if started is not None:
+            if started is not None and isinstance(m.get("branch") or "", str):
                 out.append((m.get("branch") or "", n, started))
         return out
 
@@ -200,27 +200,37 @@ class Source:
             if ahead is None or ahead.stdout.strip() in ("", "0"):
                 continue
             anc = head and self._git("merge-base", "--is-ancestor", b, head)
-            if b == p["headRefName"] or _names("\n".join(marked), [b]) or (anc is not None and anc and getattr(anc, "returncode", 1) == 0):
+            if (b == p["headRefName"] and not p.get("isCrossRepository")) or _names("\n".join(marked), [b]) or (anc is not None and anc and getattr(anc, "returncode", 1) == 0):
                 out.append((b, age))
         return out
 
+    def _cgit(self, *args):
+        """One git call capped at what is left of contained_budget_s; None once the budget is spent."""
+        left = self.c["contained_budget_s"] - (time.monotonic() - self._cstart)
+        return self._run(["git", "-C", self.c["clone"] or ".", *args], min(self.c["git_budget_s"], left)) if left > 0 else None
+
     def _contain_ctx(self, prs):
-        """(base tip, [(label, head oid)]) for the pass, computed once; None when the base ref is unreadable."""
+        """(base tip, [(label, head oid)]) for the pass, computed once; None when the base ref or a PR object is unreadable."""
         if self._ctx is None:
-            base = self._git("rev-parse", "--verify", "-q", self.c["base_ref"])
+            base = self._cgit("rev-parse", "--verify", "-q", self.c["base_ref"])
             targets = []
             for p in prs:
                 oid = p.get("headRefOid") or ""
-                have = self._git("cat-file", "-e", oid + "^{commit}") if oid else None
+                have = self._cgit("cat-file", "-e", oid + "^{commit}") if oid else None
+                if oid and have is None:
+                    targets = None
+                    break
                 if have is not None and have.returncode == 0:
                     targets.append(("PR #%d" % p["number"], oid))
-            self._ctx = (base.stdout.strip(), targets) if base is not None and base.returncode == 0 else False
+            self._ctx = (base.stdout.strip(), targets) if base is not None and base.returncode == 0 and targets is not None else False
         return self._ctx or None
 
     def contained_in(self, sha, prs):
         """Where every commit of the branch already is (base_ref or an open PR head, by ancestry or patch), "" when not, None when unchecked.
 
         Needs a git result for every comparison; a failed call or an exhausted contained_budget_s leaves the branch owed."""
+        if self._cstart is None:
+            self._cstart = time.monotonic()
         ctx = self._contain_ctx(prs)
         if ctx is None:
             return None
@@ -230,10 +240,6 @@ class Source:
         if key in cache:
             self._cused[key] = cache[key]
             return cache[key]
-        if self._cstart is None:
-            self._cstart = time.monotonic()
-        if time.monotonic() - self._cstart > self.c["contained_budget_s"]:
-            return None
         found = self._contained_where(sha, targets)
         if found is not None:
             self._cused[key] = cache[key] = found
@@ -241,17 +247,23 @@ class Source:
 
     def _contained_where(self, sha, targets):
         base = self.c["base_ref"]
-        merges = self._git("rev-list", "--merges", "%s..%s" % (base, sha))
-        cherry = self._git("cherry", base, sha)
+        merges = self._cgit("rev-list", "--merges", "%s..%s" % (base, sha))
+        cherry = self._cgit("cherry", base, sha)
         if merges is None or cherry is None or merges.returncode != 0 or cherry.returncode != 0:
             return None
         if merges.stdout.strip():
+            for where, oid in targets:
+                anc = self._cgit("merge-base", "--is-ancestor", sha, oid)
+                if anc is None or anc.returncode not in (0, 1):
+                    return None
+                if anc.returncode == 0:
+                    return where
             return ""  # a merge commit has no patch id to compare
         plus = {row[2:] for row in cherry.stdout.splitlines() if row.startswith("+ ")}
         if not plus:
             return base
         for where, oid in targets:
-            ch = self._git("cherry", oid, sha)
+            ch = self._cgit("cherry", oid, sha)
             if ch is None or ch.returncode != 0:
                 return None
             if not plus & {row[2:] for row in ch.stdout.splitlines() if row.startswith("+ ")}:
@@ -370,11 +382,10 @@ class Source:
             if parent:
                 self.sup.append(("built on unpushed branch %s" % parent, "branch:" + b))
                 continue
-            named = [x for x in live if _names(x, [b])]
             pr = (pr_numbers or {}).get(b)
-            if not named and pr:
-                named = [x for x in live if re.search(r"\bpr=#%d\b" % pr, LINE.match(x).group(4) or "")]
-            deferred = self.deferred_by(named, [b] + (["#%d" % pr] if pr else []))
+            pr_rows = [x for x in live if re.search(r"\bpr=#%d\b" % pr, LINE.match(x).group(4) or "")] if pr else []
+            named = [x for x in live if _names(x, [b])] or pr_rows
+            deferred = self.deferred_by(named + pr_rows, [b] + (["#%d" % pr] if pr else []))
             stacked = {int(x) for line in named for x in re.findall(r"stacked on #(\d+)", line)} & set(open_nums or ())
             held = [LINE.match(x).group(1) for x in named if self.wait_holds(x, lines, open_nums)]
             if deferred or stacked or held:
