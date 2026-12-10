@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 import re
+import socket
 import sys
 import time
 
@@ -30,6 +31,11 @@ DEFAULTS = {
     "report_stale_min": 40,  # an older report is not judged
     "branch_min_age_min": 60,  # a branch or leftover item younger than this (since first seen) is not owed yet
     "seen_keep_min": 45,  # an item absent this long, with every collector healthy, loses its first-seen time
+    "wake_repeat_min": 20,  # the same owner is woken for the same item set at most this often
+    "message_prefix": "[work-owed] ",  # starts every message the waker posts
+    "week_stop_pct": 99,  # weekly usage at or above this sends the fallback-role session a notice
+    "rate_limits_file": "",  # JSON with seven_day.used_percentage (optionally under rate_limits); empty disables the notice
+    "error_refusal": True,  # a gate exception refuses once per turn for an armed registered session instead of releasing
 }
 SESSION_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _SOURCE = []
@@ -138,22 +144,51 @@ def register_role(name, now=None):
             return msg
         doc = _load(path("roles.json"), {}) or {}
         roles = doc.get("roles") if isinstance(doc.get("roles"), dict) else {}
-        roles[name] = {"session": sid, "at": now or time.time()}
+        roles[name] = {"session": sid, "socket": os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET", ""), "at": now or time.time()}
         _save(path("roles.json"), {"roles": roles})
+    remember_socket(sid)
     return "role %s -> session %s" % (name, sid)
 
 
+def remember_socket(sid):
+    """Record the session's inbox socket path (CLAUDE_CODE_MESSAGING_SOCKET) for the waker; a failed write is ignored."""
+    sock = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET", "")
+    socks = _load(path("sockets.json"), {}) or {}
+    if not sid or not sock or socks.get(sid) == sock:
+        return
+    socks[sid] = sock
+    try:
+        _save(path("sockets.json"), socks)
+    except OSError:
+        pass
+
+
+def _socket_of(sid):
+    """Existing inbox socket of a session: the recorded one, else the one its role entry names; "" when none exists."""
+    cands = [(_load(path("sockets.json"), {}) or {}).get(sid)]
+    cands += [e.get("socket") for e in _roles().values() if isinstance(e, dict) and e.get("session") == sid]
+    return next((p for p in cands if isinstance(p, str) and p and os.path.exists(p)), "")
+
+
 def _run_dir(item):
+    """Run directory of a run item, or of the Codex run a branch item carries in task."""
     base = cfg()["runs_dir"]
-    return os.path.join(base, item.get("task") or item.get("id", "").split(":", 1)[-1]) if base and item.get("kind") == "run" else ""
+    job = item.get("task") or (item.get("id", "").split(":", 1)[-1] if item.get("kind") == "run" else "")
+    return os.path.join(base, job) if base and job and item.get("kind") in ("run", "branch") else ""
 
 
 def _started_since(path, at):
-    """True when the run's run-meta.json records a start at or after at; the file's mtime is not read."""
+    """True when the run's run-meta.json records a start (epoch or codex-local's ISO-8601 UTC) at or after at; mtime is not read."""
+    meta = _load(path, {})
+    v = meta.get("started") if isinstance(meta, dict) else None
     try:
-        return float((_load(path, {}) or {}).get("started") or 0) >= at
+        t = float(v or 0)
     except (TypeError, ValueError):
-        return False
+        try:
+            t = datetime.datetime.strptime(v, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()
+        except (TypeError, ValueError):
+            return False
+    return t >= at
 
 
 def _claim(item):
@@ -193,12 +228,12 @@ def owner_of(item):
     if item.get("kind") == "wait":
         return fallback
     meta = _run_meta(item)
-    key = item.get("route_key") or meta.get("host") or item.get("branch") or ""
+    key = item.get("route_key") or (meta.get("host") if item.get("kind") == "run" else "") or item.get("branch") or ""
     raw = meta.get("owner") if isinstance(meta.get("owner"), str) else ""
     entry = roles.get(raw)   # one registry snapshot: a registered role keeps its exact spelling (names may hold spaces), anything else is trimmed
     recorded = raw if isinstance(entry, dict) and entry.get("session") else raw.strip()
     # A claim is the recorded hand-off and stands alone (a gone recipient takes the fallback); without one the run-meta owner is next.
-    for label in (_claim(item) or recorded, item.get("owner_hint"), _route(item.get("kind"), key)):
+    for label in (_claim(item) or recorded, item.get("owner_hint"), item.get("owner_fallback"), _route(item.get("kind"), key)):
         sid = _session_of(label, roles)
         if label and sid and sid in live:
             return label
@@ -379,14 +414,106 @@ def enforce_reason(payload, now):
             % (_items_text(items), c["refusal_cap"]))
 
 
-def stop_reason(payload, now=None):
-    """Reason to refuse this stop, or None; an exception fails open and is recorded for the watch's suppressed list."""
+def _error_refusal(payload, err):
+    """One refusal per turn for an armed, registered session when the gate failed, so a failure never releases owed work."""
     try:
+        sid = payload.get("session_id") or ""
+        if (not cfg()["error_refusal"] or payload.get("stop_hook_active") or not sid or sid not in live_sessions()
+                or not os.path.exists(path("ENFORCE-ON")) or os.path.exists(path("HOLD"))):
+            return None
+    except Exception:
+        return None
+    return "could not check owed work (%s: %s; see guard-errors.log)" % (type(err).__name__, str(err)[:150])
+
+
+def stop_reason(payload, now=None):
+    """Reason to refuse this stop, or None; an exception is recorded and refuses once per turn when armed (error_refusal)."""
+    try:
+        remember_socket(payload.get("session_id") or "")
         return enforce_reason(payload, now or time.time())
     except Exception as e:
         _log("enforce error %s" % str(e)[:150])
         record_error("enforce", e)
-        return None
+        return _error_refusal(payload, e)
+
+
+POST_TIMEOUT_S = 5  # plain configuration: socket timeout of one wake message
+
+
+def _post(sock, text):
+    """Write one user message to a session's inbox socket; True when written."""
+    try:
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        c.settimeout(POST_TIMEOUT_S)
+        c.connect(sock)
+        c.sendall((json.dumps({"type": "user", "message": {"role": "user", "content": text}}, ensure_ascii=False) + "\n").encode())
+        c.close()
+        return True
+    except OSError:
+        return False
+
+
+def global_notices(rep=None):
+    """{key: text} of conditions that concern every session: HOLD, weekly usage, and the notices the work source reported."""
+    c, out = cfg(), {}
+    if os.path.exists(path("HOLD")):
+        out["hold"] = "stop file %s is present: start no new work" % path("HOLD")
+    doc = _load(os.path.expanduser(c["rate_limits_file"]), {}) if c["rate_limits_file"] else {}
+    doc = doc if isinstance(doc, dict) else {}
+    week = doc.get("rate_limits") if isinstance(doc.get("rate_limits"), dict) else doc
+    pct = (week.get("seven_day") or {}).get("used_percentage") if isinstance(week.get("seven_day"), dict) else None
+    if isinstance(pct, (int, float)) and pct >= c["week_stop_pct"]:
+        out["week"] = "weekly usage %s%%: bring work in hand to a coherent stop and halt" % pct
+    for n in (rep or {}).get("notices") or []:
+        if isinstance(n, dict) and n.get("key") and n.get("text"):
+            out["src:%s" % n["key"]] = str(n["text"])
+    return out
+
+
+def wake(now=None):
+    """Post a wake message to each owner of overdue items and the fallback-role session once per global notice; returns log lines."""
+    now, c, out = now or time.time(), cfg(), []
+    ws, on = _load(path("wake-state.json"), {}) or {}, os.path.exists(path("ENFORCE-ON"))
+
+    def send(sid, key, text, kind):
+        if not on:
+            _log("would-wake%s session=%s items=%s" % (kind, sid, key))
+            return False
+        sock = _socket_of(sid)
+        ok = bool(sock) and _post(sock, c["message_prefix"] + text)
+        _log("wake%s session=%s ok=%s items=%s" % (kind, sid, ok, key))
+        out.append("woke %s (%s)" % (sid, key) if ok else "could not wake %s: no live inbox socket recorded (%s)" % (sid, key))
+        return ok
+
+    rep, _at = _fresh_report(now)
+    notices, gseen = global_notices(rep), ws.setdefault("global_woken", {})
+    fb = _session_of(c["fallback_role"], _roles())
+    if fb:
+        done = [k for k in gseen.get(fb) or [] if k in notices]  # a notice that clears is sent again when it returns
+        new = [k for k in sorted(notices) if k not in done]
+        if new and send(fb, ",".join(new), "; ".join(notices[k] for k in new), "-global"):
+            done += new
+        gseen[fb] = done
+    by_sid = {}
+    if rep and not os.path.exists(path("HOLD")):
+        for i in rep.get("items") or []:
+            if _owed_item(i):
+                by_sid.setdefault(owner_session(i), []).append(i)
+    if by_sid.pop("", None):
+        _log("wake unresolved owners: no session registered for the owner role (register with --role)")
+    woken = ws.setdefault("woken", {})
+    for sid, items in sorted(by_sid.items()):
+        key = ",".join(sorted(i["id"] for i in items))
+        last = woken.get(sid) or {}
+        if last.get("key") == key and now - last.get("at", 0) < c["wake_repeat_min"] * 60:
+            continue
+        woken[sid] = {"key": key, "at": now}
+        send(sid, key, "Work owed by this session: %s. Act on each now." % _items_text(items), "")
+    try:
+        _save(path("wake-state.json"), ws)
+    except OSError:
+        pass
+    return out
 
 
 if __name__ == "__main__":
