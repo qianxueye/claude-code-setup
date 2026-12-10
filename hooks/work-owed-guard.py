@@ -6,6 +6,7 @@ Paths, roles, routing and thresholds come from one JSON config (WORK_OWED_CONFIG
 """
 from __future__ import annotations
 
+import contextlib
 import datetime
 import fcntl
 import hashlib
@@ -130,14 +131,33 @@ def _lock_within(fh, seconds):
             time.sleep(0.05)
 
 
+@contextlib.contextmanager
+def _locked(name):
+    """Hold <state_dir>/<name>.lock for one read-modify-write; yields False when it stays busy past ROLE_LOCK_WAIT_S."""
+    os.makedirs(cfg()["state_dir"], exist_ok=True)
+    with open(path(name + ".lock"), "a") as fh:
+        yield _lock_within(fh, ROLE_LOCK_WAIT_S)
+
+
+def _read_state(p):
+    """State file as a dict: {} when absent or unparsable, None when it exists but cannot be read."""
+    try:
+        with open(p) as fh:
+            doc = json.load(fh)
+    except (FileNotFoundError, ValueError):
+        return {}
+    except OSError:
+        return None
+    return doc if isinstance(doc, dict) else {}
+
+
 def register_role(name, now=None):
     """Record the calling session (CLAUDE_CODE_SESSION_ID) as the holder of a role."""
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
     if not sid:
         return "no CLAUDE_CODE_SESSION_ID: run this from inside the session that takes the role"
-    os.makedirs(cfg()["state_dir"], exist_ok=True)
-    with open(path("roles.lock"), "a") as lock:
-        if not _lock_within(lock, ROLE_LOCK_WAIT_S):
+    with _locked("roles") as got:
+        if not got:
             msg = "roles lock busy for %ss; role %s was not registered" % (ROLE_LOCK_WAIT_S, name)
             print("register_role: " + msg, file=sys.stderr)
             _log(msg)
@@ -153,12 +173,14 @@ def register_role(name, now=None):
 def remember_socket(sid):
     """Record the session's inbox socket path (CLAUDE_CODE_MESSAGING_SOCKET) for the waker; a failed write is ignored."""
     sock = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET", "")
-    socks = _load(path("sockets.json"), {}) or {}
-    if not sid or not sock or socks.get(sid) == sock:
+    if not sid or not sock or (_load(path("sockets.json"), {}) or {}).get(sid) == sock:
         return
-    socks[sid] = sock
     try:
-        _save(path("sockets.json"), socks)
+        with _locked("sockets") as got:
+            socks = _read_state(path("sockets.json")) if got else None
+            if socks is not None:
+                socks[sid] = sock
+                _save(path("sockets.json"), socks)
     except OSError:
         pass
 
@@ -454,8 +476,10 @@ def _post(sock, text):
 
 
 def global_notices(rep=None):
-    """{key: text} of conditions that concern every session: HOLD, weekly usage, and the notices the work source reported."""
-    c, out = cfg(), {}
+    """({key: text}, unknown keys) for conditions that concern every session: HOLD, weekly usage, the source's notices.
+
+    "week" is unknown when rate_limits_file is set but holds no numeric reading."""
+    c, out, unknown = cfg(), {}, set()
     if os.path.exists(path("HOLD")):
         out["hold"] = "stop file %s is present: start no new work" % path("HOLD")
     doc = _load(os.path.expanduser(c["rate_limits_file"]), {}) if c["rate_limits_file"] else {}
@@ -464,16 +488,28 @@ def global_notices(rep=None):
     pct = (week.get("seven_day") or {}).get("used_percentage") if isinstance(week.get("seven_day"), dict) else None
     if isinstance(pct, (int, float)) and pct >= c["week_stop_pct"]:
         out["week"] = "weekly usage %s%%: bring work in hand to a coherent stop and halt" % pct
+    elif c["rate_limits_file"] and not isinstance(pct, (int, float)):
+        unknown.add("week")
     for n in (rep or {}).get("notices") or []:
         if isinstance(n, dict) and n.get("key") and n.get("text"):
             out["src:%s" % n["key"]] = str(n["text"])
-    return out
+    return out, unknown
 
 
 def wake(now=None):
-    """Post a wake message to each owner of overdue items and the fallback-role session once per global notice; returns log lines."""
-    now, c, out = now or time.time(), cfg(), []
-    ws, on = _load(path("wake-state.json"), {}) or {}, os.path.exists(path("ENFORCE-ON"))
+    """Post a wake message to each owner of overdue items and the fallback-role session once per global notice; returns log lines.
+
+    One pass at a time: the wake-state read, the sends and the save run under wake.lock; a busy lock skips the pass."""
+    with _locked("wake") as got:
+        ws = _read_state(path("wake-state.json")) if got else None
+        if ws is None:
+            _log("wake skipped: wake.lock busy or wake-state.json unreadable")
+            return ["wake skipped: another wake pass holds the lock or the wake state is unreadable"]
+        return _wake(now or time.time(), ws)
+
+
+def _wake(now, ws):
+    c, out, on = cfg(), [], os.path.exists(path("ENFORCE-ON"))
 
     def send(sid, key, text, kind):
         if not on:
@@ -486,10 +522,11 @@ def wake(now=None):
         return ok
 
     rep, _at = _fresh_report(now)
-    notices, gseen = global_notices(rep), ws.setdefault("global_woken", {})
+    (notices, unknown), gseen = global_notices(rep), ws.setdefault("global_woken", {})
     fb = _session_of(c["fallback_role"], _roles())
     if fb:
-        done = [k for k in gseen.get(fb) or [] if k in notices]  # a notice that clears is sent again when it returns
+        # A notice that clears is sent again when it returns; an unreadable input (or no fresh report) keeps its key.
+        done = [k for k in gseen.get(fb) or [] if k in notices or k in unknown or (rep is None and k.startswith("src:"))]
         new = [k for k in sorted(notices) if k not in done]
         if new and send(fb, ",".join(new), "; ".join(notices[k] for k in new), "-global"):
             done += new
@@ -507,8 +544,8 @@ def wake(now=None):
         last = woken.get(sid) or {}
         if last.get("key") == key and now - last.get("at", 0) < c["wake_repeat_min"] * 60:
             continue
-        woken[sid] = {"key": key, "at": now}
-        send(sid, key, "Work owed by this session: %s. Act on each now." % _items_text(items), "")
+        if send(sid, key, "Work owed by this session: %s. Act on each now." % _items_text(items), ""):
+            woken[sid] = {"key": key, "at": now}
     try:
         _save(path("wake-state.json"), ws)
     except OSError:

@@ -189,9 +189,9 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 
 ### 唤醒与全局通知
 
-报告写出后，`work-owed-watch.py` 调用守卫的 `wake`：向每个逾期项负责人会话的收件 socket 发一条 JSON 用户消息（socket 路径取自环境变量 `CLAUDE_CODE_MESSAGING_SOCKET`，在 `--role` 登记时和每次 Stop 时记入 `sockets.json`；socket 文件必须存在）。同一负责人、同一批项每 `wake_repeat_min` 分钟最多发一次；没有 `ENFORCE-ON` 时只在 `guard.log` 写 `would-wake`。
+报告写出后，`work-owed-watch.py` 调用守卫的 `wake`：向每个逾期项负责人会话的收件 socket 发一条 JSON 用户消息（socket 路径取自环境变量 `CLAUDE_CODE_MESSAGING_SOCKET`，在 `--role` 登记时和每次 Stop 时记入 `sockets.json`；socket 文件必须存在）。同一负责人、同一批项每 `wake_repeat_min` 分钟最多发一次，只有发送成功才计入；没有 `ENFORCE-ON` 时只在 `guard.log` 写 `would-wake`。多个报告生成器同时运行时，唤醒状态的读取、发送和写回在 `wake.lock` 下进行，锁被占用时本次跳过唤醒；`sockets.json` 的更新同样加锁（`sockets.lock`）。
 
-全局通知只发给 `fallback_role` 的会话，条件成立期间每个 key 只发一次，条件消失后再出现会再发：`HOLD` 文件存在；`rate_limits_file` 里的周用量达到 `week_stop_pct`；来源 `collect()` 返回的 `notices`。
+全局通知只发给 `fallback_role` 的会话，条件成立期间每个 key 只发一次，条件确认消失后再出现会再发（输入读不到时不算消失：`rate_limits_file` 没有可读的数值，或没有新鲜报告时的来源通知）：`HOLD` 文件存在；`rate_limits_file` 里的周用量达到 `week_stop_pct`；来源 `collect()` 返回的 `notices`。
 
 `state_dir` 下的开关文件：`ENFORCE-ON` 存在时才真正拒绝（缺失时只写日志 `would-refuse`）；`HOLD` 存在时暂停全部拒绝。
 
@@ -208,7 +208,7 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 
 没推送的分支按下列顺序确定负责人：分支上最近一次 Codex 运行的负责人（`CLAIMED`，其次 `run-meta.json` 的 `owner`）；点名该分支的队列行，或点名该分支开放 PR（`pr=#N`）的队列行上的 `owner=`；该行最新备注里的角色（`owner=` 的角色没有在线会话时也会试它）；`routing`。PR 关联只认同一仓库的 PR，来自 fork 的同名分支不算；`[later]` 裁定写在 `pr=#N` 队列行上时同样作用于该分支。开放 PR 列表读不到时，没推送分支的检查记为失败，沿用上一次的项。所以给 PR 分支的队列行写上 `owner=<角色>`，否则这个分支上没推送的提交（例如合并基础分支）被拦下时，按 `routing` 分派。
 
-示例来源还做这几件事：没推送的分支若与某个开放 PR 的 head 是同一提交（即使远端跟踪引用没拉取）则搁置；分支的提交全部已在 `base_ref` 或某个开放 PR 的 head 里（用 `git cherry` 判断补丁等价，结果按各 tip 的 sha 缓存在 `state_dir/contained-cache.json`）则不列为没推送或遗留项；停滞 PR 的负责人先取队列行 `{pr=#N}` 花括号里的 `owner=`，再取备注里的角色；最近 `run_start_grace_min` 分钟内有提交、并流入该 PR 的本地分支（PR 的 head 分支、`pr=#N` 队列行点名的分支、PR head 的祖先）使该 PR 被搁置。示例来源没有做的事：不设置 `busy`（守卫支持，来源可自行设置）；`[wait]` 只搁置分支，不搁置 PR；没有心跳、合并队列搁置和运行事件上报。
+示例来源还做这几件事：没推送的分支若与某个开放 PR 的 head 是同一提交（即使远端跟踪引用没拉取）则搁置；分支的提交全部已在 `base_ref` 或某个开放 PR 的 head 里（先看祖先关系；含合并提交的分支只认祖先关系；其余用 `git cherry` 判断补丁等价，结果按各 tip 的 sha 缓存在 `state_dir/contained-cache.json`）则不列为没推送或遗留项；停滞 PR 的负责人先取队列行 `{pr=#N}` 花括号里的 `owner=`，再取备注里的角色；最近 `run_start_grace_min` 分钟内有提交、并流入该 PR 的本地分支（PR 的 head 分支、`pr=#N` 队列行点名的分支、PR head 的祖先）使该 PR 被搁置。示例来源没有做的事：不设置 `busy`（守卫支持，来源可自行设置）；`[wait]` 只搁置分支，不搁置 PR；没有心跳、合并队列搁置和运行事件上报。
 
 ### 运行前必须具备
 
