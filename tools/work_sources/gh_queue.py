@@ -294,13 +294,14 @@ class Source:
     def stale_prs(self, now, prs, lines, runs_started=None):
         """Open PRs with no head commit or push for stale_pr_min minutes, as pr items; held PRs are listed as suppressed."""
         starts = self.run_starts() if runs_started is None else runs_started
-        by_head = {p["headRefName"]: p for p in prs}
+        by_head = {p["headRefName"]: p for p in prs if not p.get("isCrossRepository")}
         last = {}
         for p in prs:
             n, br = p["number"], p["headRefName"]
+            local = not p.get("isCrossRepository")  # a fork's head name says nothing about the local branch of that name
             named = [x for x in lines if (m := LINE.match(x)) and m.group(2) != "done" and (_names(x, [br]) or re.search(r"\bpr=#%d\b" % n, m.group(4) or ""))]
             deferred = self.deferred_by(named, [br] + ["#%d" % n])
-            grace = [job for b, job, t in starts if (b == br or job.startswith("%d-" % n)) and (now.timestamp() - t) / 60 < self.c["run_start_grace_min"]]
+            grace = [job for b, job, t in starts if ((local and b == br) or job.startswith("%d-" % n)) and (now.timestamp() - t) / 60 < self.c["run_start_grace_min"]]
             if deferred or grace:
                 self.sup.append((deferred or "run-start grace (%s, %d min)" % (grace[0], self.c["run_start_grace_min"]), "pr:%d" % n))
                 continue
@@ -310,7 +311,7 @@ class Source:
                 created = dt.datetime.strptime(p["createdAt"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc).timestamp()
             except (KeyError, ValueError):
                 created = 0
-            t = max(head, self.branch_activity(br), created)
+            t = max(head, self.branch_activity(br) if local else 0, created)
             last[n] = (int((now.timestamp() - t) / 60), "head commit or push" if t > created else "PR opened") if t else (None, "no readable progress")
         stale = {n for n, (m, _) in last.items() if m is None or m > self.c["stale_pr_min"]}
         out = []
