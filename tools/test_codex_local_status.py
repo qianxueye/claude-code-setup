@@ -265,7 +265,7 @@ def test_git_missing_wt_and_error(cl, tmp_path, monkeypatch):
 def write_check(cl, name, **over):
     now = time.time()
     rec = {"v": 1, "claude_session": "sess-1", "pid": os.getpid(), "cmd": "pytest", "worktree": "/w/x", "head": "a" * 40,
-           "uncommitted": False, "state": "running", "node": "mac-p01", "started_at": now - 90, "node_at": now - 60,
+           "uncommitted": False, "state": "running", "node": "node-1", "started_at": now - 90, "node_at": now - 60,
            "finished_at": None, "deadline": now + 3000, "exit_code": None, "summary": "", "log": "/l"}
     rec.update(over)
     d = cl.NODE_RUNS_DIR
@@ -286,7 +286,7 @@ def test_node_checks_lists_only_live_records_of_this_session(cl, tmp_path, monke
     (tmp_path / "nc-runs" / "bad.json").write_text("{nope")
     (tmp_path / "nc-runs" / "list.json").write_text("[1]")
     got = cl.status_snapshot(session="sess-1")["node_checks"]
-    assert sorted((c["cmd"], c["node"]) for c in got) == [("pytest", "mac-p01"), ("vitest", None)]
+    assert sorted((c["cmd"], c["node"]) for c in got) == [("pytest", "node-1"), ("vitest", None)]
     assert all(85 <= c["elapsed_s"] <= 95 for c in got)
     both = cl.status_snapshot()["node_checks"]
     assert len(both) == 3 and {c["claude_session"] for c in both} == {"sess-1", "sess-2"}

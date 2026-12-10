@@ -1,6 +1,6 @@
 ---
 name: codex-local
-description: Dispatch a fix or read-only triage task to Codex running on this Mac (project-a or project-b) through ~/.claude/tools/codex-local.py, then review and commit its uncommitted diff. Use when the user says 本地codex, 本机codex, local codex or 派给本地codex, or names a model (gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra, gpt-6-luna; the older gpt-6.1-sol and gpt-6-astra map to them) together with 本地/本机/local. Not for sp1 remote Codex or the remote reviewer, which use the same model ids.
+description: Dispatch a fix or read-only triage task to Codex running on this Mac (project-a or project-b) through ~/.claude/tools/codex-local.py, then review and commit its uncommitted diff. Use when the user says 本地codex, 本机codex, local codex or 派给本地codex, or names a model (gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra, gpt-6-luna; the older gpt-6.1-sol and gpt-6-astra map to them) together with 本地/本机/local. Not for remote Codex on a review server or the remote reviewer, which use the same model ids.
 ---
 
 # Local Codex dispatch
@@ -33,7 +33,7 @@ Every Codex CLI run, any project or host, goes through `codex-stall-watch.py`; t
 At most 2 local runs at once. Under a lock held until the launcher starts, `run` counts `codex exec` processes and launchers still in setup; it refuses a third unless `--force`, and refuses a worktree where a run is active.
 
 ## Node hosts
-Work that needs a toolchain this Mac lacks (demo Swift, xcodebuild for a simulator destination, cargo, go) runs on a build node from `~/.claude/tools/codex-local.hosts.json` (currently `mac-p02`; adding a host is a config-only change).
+Work that needs a toolchain this Mac lacks (demo Swift, xcodebuild for a simulator destination, cargo, go) runs on a build node from `~/.claude/tools/codex-local.hosts.json` (adding a host is a config-only change).
 - `run <task> --repo R --host <name> --base <ref> --branch <br> [--sibling <dir>@<sha>]… [--no-wait]`: same validation and prompt as a local run, plus a node paragraph in the preamble. The base and each sibling (a repo under the GitHub root, e.g. `demo-core`, `demo-readers` for `demo-macos`) go to the node as git bundles and are cloned side by side under `<work root>/<task>/src/`; the base is checked out on `--branch`. Siblings are read-only reference: only the base repo's changes come back.
 - `--wait` is the default: `run` blocks and prints the `local codex <task> exit=` line like a local run, so use Bash `run_in_background: true`. `--no-wait` returns once the node run has started; `status` and `report` follow it.
 - Slots are per host (`max_runs`, default 2): tool runs plus any other `codex exec` on the node; `--force` overrides.
