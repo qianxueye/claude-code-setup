@@ -16,10 +16,12 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from pathlib import PurePosixPath
@@ -30,6 +32,7 @@ REGISTRY_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "codex
 STRUCTURE_RULES_LOG = "structure-rules.log"
 MODELS_CACHE = os.path.expanduser("~/.codex/models_cache.json")
 SLOTS = 2
+RETENTION_H = float(os.environ.get("CODEX_LOCAL_RETENTION_H") or 24)  # plain configuration: hours an ended, collected run keeps its work
 SLOT_LOCK = os.path.join(os.path.dirname(os.path.realpath(__file__)), ".codex-local-slots.lock")
 RECORDS_PY = os.path.join(os.path.dirname(os.path.realpath(__file__)), "records.py")
 FILL = "<<FILL"
@@ -1411,7 +1414,12 @@ def cmd_report(a: argparse.Namespace) -> None:
     triage = cfg["repo"] is None and meta.get("kind") == "triage"
     cfg = task_config(a, cfg, meta, "triage" if triage else "fix")
     running = runs_for(a.repo, a.task)
-    if meta.get("host"):
+    if meta.get("remote_cleaned"):
+        if not meta.get("patch_applied"):
+            die("the retired node directory was removed before its patch was collected")
+        if getattr(a, "wt", None) and os.path.abspath(a.wt) != meta.get("wt"):
+            die("the node patch was already collected in %s; saved patch: %s" % (meta.get("wt"), os.path.join(tdir, "node.patch")))
+    elif meta.get("host"):
         if getattr(a, "wt", None):
             meta = dict(meta, wt=os.path.abspath(a.wt))
             save_meta(tdir, meta)
@@ -1450,6 +1458,164 @@ def cmd_report(a: argparse.Namespace) -> None:
     out += output_lines(tdir)
     out += events_line(tdir)
     print("\n".join(out))
+    if meta and not running:
+        if not meta.get("host") and exit_code_of(line) is not None and not meta.get("reported"):
+            meta["reported"] = True
+            save_meta(tdir, meta)
+        clean_run_work(a.repo, a.task)
+
+
+def run_work_disposable(meta: Cfg, now: Optional[float]) -> Tuple[bool, str]:
+    """Judge observed run state; a sweep supplies its clock to enforce retention."""
+    if not meta.get("reported") and not meta.get("retired"):
+        return False, "uncollected"
+    if not meta.get("ended"):
+        return False, "no end evidence"
+    if meta.get("alive") is not False:
+        return False, "process alive or unknown"
+    if now is not None and now - meta["ended"] <= RETENTION_H * 3600:
+        return False, "within retention"
+    return True, "ended and collected"
+
+
+def run_marker(tdir: str) -> str:
+    """RETIRED or STOPPED for a run ended on purpose, else an empty string."""
+    return next((m for m in RUN_MARKERS if os.path.exists(os.path.join(tdir, m))), "")
+
+
+def clean_run_work(repo: str, task: str, now: Optional[float] = None) -> None:
+    """Remove the local PostgreSQL directory or the node run directory of an ended, collected run older than RETENTION_H."""
+    cfg, tdir, _ = task_paths(repo, task)
+    meta = load_meta(tdir)
+    if meta.get("repo") != repo or meta.get("task") != task or os.path.islink(tdir):
+        return
+    host = meta.get("host")
+    pg = os.path.join(tdir, "pg")
+    if meta.get("remote_cleaned") or (not host and (not os.path.isdir(pg) or os.path.islink(pg))):
+        return
+    if host and (not isinstance(host, str) or not TASK_RE.fullmatch(host)):
+        return
+    lock = SLOT_LOCK + "." + host if host else SLOT_LOCK
+    try:
+        with slot_lock(path=lock):
+            if load_meta(tdir) == meta and not os.path.islink(tdir):
+                _clean_ended_work(cfg, tdir, meta, now)
+    except (OSError, subprocess.SubprocessError, SystemExit) as e:
+        print("cleanup deferred for %s: %s" % (tdir, e), file=sys.stderr)
+
+
+def _clean_ended_work(cfg: Cfg, tdir: str, meta: Cfg, now: Optional[float]) -> None:
+    repo, task = meta["repo"], meta["task"]
+    host, pid = meta.get("host"), meta.get("pid")
+    pg = os.path.join(tdir, "pg")
+    marker = run_marker(tdir)
+    digest = meta.get("patch_applied")
+    reported = bool(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)) if host else meta.get("reported") is True
+    if not (reported or marker) or (host and not reported and os.path.lexists(os.path.join(tdir, "node.patch"))):
+        return
+    if pid is not None and (type(pid) is not int or pid <= 0):
+        return
+
+    line = exit_line(cfg, task, tdir)
+    end = exit_of_line(line)[1] if line else None
+    if host:
+        h = load_hosts().get(host)
+        rdir = meta.get("remote_dir")
+        if not h or not pid or not isinstance(rdir, str) or os.path.basename(rdir) != task:
+            return
+        probe = ssh_run(h, "bash -s", probe_script(h, [(rdir, "")]).encode())
+        if probe.returncode:
+            print("cleanup deferred on %s: %s" % (host, ssh_err(probe)), file=sys.stderr)
+            return
+        info = parse_probe(ssh_text(probe))
+        root = remote_path(h["work_root"], info["home"]).rstrip("/")
+        if not info["home"] or not os.path.isabs(root) or os.path.normpath(root) != root or rdir != root + "/" + task:
+            return
+        st = info["runs"].get(rdir)
+        if not st or st["missing"] or st["pid"] != str(pid):
+            return
+        alive = st["alive"]
+        if st["exit"]:
+            end = exit_of_line(st["exit"])[1] or end
+    else:
+        if os.path.islink(pg) or not os.path.isdir(pg):
+            return
+        alive = bool((pid and pid_alive(pid)) or runs_for(repo, task, active_runs()))
+
+    if not end and marker:
+        if host and now is not None:
+            # A retire marker can predate the detached process's death.
+            if not alive and not meta.get("observed_end"):
+                meta["observed_end"] = now
+                save_meta(tdir, meta)
+            end = meta.get("observed_end")
+        else:
+            end = os.path.getmtime(os.path.join(tdir, marker))
+    started = meta.get("started")
+    if started is not None and (not isinstance(started, str) or not _parse_iso(started)):
+        return
+    if end is not None and (type(end) not in (int, float) or not end >= _parse_iso(started or "")):
+        return
+    allowed, _ = run_work_disposable(dict(ended=end, alive=alive, reported=reported, retired=bool(marker)), now)
+    if not allowed:
+        return
+    if host:
+        if not keep_node_files(h, rdir, tdir):
+            return
+        quoted = shlex.quote(rdir)  # the deleting shell rechecks the directory owner and the process table
+        cmd = f"""set -efu
+d={quoted}
+[ ! -L "$d" ] && [ "$(cat "$d/pid")" = {pid} ] || exit 1
+pids=$(ps -A -o pid=)
+set -- $pids
+[ "$#" -gt 0 ] || exit 1
+for p; do
+    [[ $p =~ ^[0-9]+$ && $p != {pid} ]] || exit 1
+done
+rm -rf {quoted}
+"""
+        result = ssh_run(h, "bash -s", cmd.encode(), timeout=60)
+        if result.returncode:
+            print("cleanup deferred for %s on %s: %s" % (task, host, ssh_err(result)), file=sys.stderr)
+            return
+        current = load_meta(tdir)
+        if current.get("pid") == pid and current.get("remote_dir") == rdir:
+            current["remote_cleaned"] = True
+            save_meta(tdir, current)
+    else:
+        if os.path.lexists(os.path.join(pg, "postmaster.pid")):
+            stop = sh(["pg_ctl", "-D", pg, "-m", "fast", "stop"])
+            if stop.returncode and sh(["pg_ctl", "-D", pg, "status"]).returncode != 3:
+                print("cleanup deferred for %s: %s" % (pg, trunc(stop.stderr)), file=sys.stderr)
+                return
+        shutil.rmtree(pg)
+
+
+def keep_node_files(h: Cfg, rdir: str, tdir: str) -> bool:
+    """Copy the top-level files of a node run directory into tdir/node-files before it is deleted."""
+    cmd = "cd %s && find . -maxdepth 1 -type f ! -name pid -size -20000k -print0 | tar --null -T - -cf -" % shlex.quote(rdir)
+    got = ssh_run(h, "bash -c %s" % shlex.quote(cmd), timeout=120)
+    if got.returncode or not isinstance(got.stdout, bytes):
+        print("cleanup deferred: node files of %s not copied: %s" % (rdir, ssh_err(got)), file=sys.stderr)
+        return False
+    if not got.stdout:
+        return True
+    dest = os.path.join(tdir, "node-files")
+    os.makedirs(dest, exist_ok=True)
+    try:
+        with tarfile.open(fileobj=io.BytesIO(got.stdout)) as tf:
+            for m in tf.getmembers():
+                name = os.path.basename(m.name)
+                if not m.isfile() or not name or name != m.name.lstrip("./"):
+                    continue
+                src = tf.extractfile(m)
+                if src is not None:
+                    with open(os.path.join(dest, name), "wb") as out:
+                        shutil.copyfileobj(src, out)
+    except (tarfile.TarError, OSError) as e:
+        print("cleanup deferred: node files of %s not saved: %s" % (rdir, e), file=sys.stderr)
+        return False
+    return True
 
 
 # ---------------------------------------------------------------- status
@@ -3092,7 +3258,7 @@ def host_runs_local() -> Dict[str, List[Dict[str, Any]]]:
             if not TASK_RE.match(task) or ".prev-" in task or not os.path.isfile(os.path.join(tdir, "run-meta.json")):
                 continue
             meta = load_meta(tdir)
-            if not meta.get("host") or not meta.get("remote_dir"):
+            if not meta.get("host") or not meta.get("remote_dir") or meta.get("remote_cleaned"):
                 continue
             try:
                 age = now - calendar.timegm(time.strptime(meta.get("started", ""), "%Y-%m-%dT%H:%M:%SZ"))
@@ -3267,7 +3433,7 @@ def host_status_entry(repo: str, task: str, cfg: Cfg, tdir: str, meta: Dict[str,
             state = "failed"
     elif missing_run:
         state = "lost"
-    elif rs and not rs.get("alive") and not rs.get("missing") and summ["state"] == "ok":
+    elif meta.get("remote_cleaned") or (rs and not rs.get("alive") and not rs.get("missing") and summ["state"] == "ok"):
         state, code = "failed", 1
     else:
         state = "running"
@@ -3318,6 +3484,8 @@ def cmd_retire(a: argparse.Namespace) -> None:
         die("task %s is still running; next: stop it first, then retire it" % a.task)
     name = "STOPPED" if getattr(a, "stopped", False) else "RETIRED"
     write_retired(tdir, a.reason, name)
+    if load_meta(tdir):
+        clean_run_work(a.repo, a.task)
     print("%s %s: %s" % (name.lower(), a.task, a.reason))
 
 
