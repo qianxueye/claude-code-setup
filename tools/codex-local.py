@@ -915,7 +915,7 @@ def cmd_run(a: argparse.Namespace) -> None:
                 f.write("".join("%s %s\n" % (k, v) for k, v in sorted(hs.items())))
         meta = {"task": a.task, "repo": a.repo, "base": a.base or "", "branch": a.branch or "", "wt": wt, "model": a.model,
                 "engine": getattr(a, "engine", "codex"), "effort": a.effort, "mode": mode, "stall_sec": a.stall_sec or 1800, "cmd": shown,
-                "claude_session": os.environ.get("CLAUDE_CODE_SESSION_ID", ""),
+                "claude_session": os.environ.get("CLAUDE_CODE_SESSION_ID", ""), "owner": run_owner(a),
                 "started": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
         if cfg.get("_generic"):
             meta.update(repo_path=cfg["repo"], kind=kind)
@@ -1339,12 +1339,75 @@ def launcher_failure_lines(task: str, tdir: str, wt: str) -> List[str]:
     return out
 
 
+def _work_owed_state_dir() -> str:
+    """State directory of the work-owed guard: state_dir of WORK_OWED_CONFIG, else ~/.claude/work-owed."""
+    path = os.environ.get("WORK_OWED_CONFIG") or os.path.expanduser("~/.claude/work-owed/config.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return os.path.expanduser(json.load(f).get("state_dir") or "~/.claude/work-owed")
+    except (OSError, ValueError, AttributeError):
+        return os.path.expanduser("~/.claude/work-owed")
+
+
+def roles_path() -> str:
+    return os.environ.get("CODEX_LOCAL_ROLES_FILE") or os.path.join(_work_owed_state_dir(), "roles.json")
+
+
+def enforce_path() -> str:
+    """Absent file: a foreign collect only warns."""
+    return os.environ.get("CODEX_LOCAL_ENFORCE_FILE") or os.path.join(_work_owed_state_dir(), "ENFORCE-ON")
+
+
+def run_owner(a: argparse.Namespace) -> str:
+    """Owner recorded at dispatch: --owner (a session id or a registered role), else this Claude session."""
+    return getattr(a, "owner", None) or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+
+
+def owner_session(owner: str) -> str:
+    """Session id behind an owner: a role in the work-owed roles registry, else the owner itself."""
+    try:
+        with open(roles_path(), encoding="utf-8") as f:
+            ent = (json.load(f).get("roles") or {}).get(owner)
+    except (OSError, ValueError, AttributeError):
+        ent = None
+    return (ent.get("session") if isinstance(ent, dict) else None) or owner
+
+
+def cmd_handoff(a: argparse.Namespace) -> None:
+    _cfg, tdir, _ = task_paths(a.repo, a.task)
+    meta = load_meta(tdir)
+    if not meta:
+        die("%s has no run-meta.json; next: check the task name" % tdir)
+    prev = meta.get("owner") or meta.get("claude_session") or ""
+    at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    meta["owner"] = a.to
+    save_meta(tdir, meta)
+    with open(os.path.join(tdir, "HANDOFFS.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps({"at": at, "from": prev, "to": a.to, "by": os.environ.get("CLAUDE_CODE_SESSION_ID", ""),
+                            "reason": a.reason}, ensure_ascii=False) + "\n")
+    with open(os.path.join(tdir, "CLAIMED"), "w", encoding="utf-8") as f:
+        f.write(a.to + "\n")
+    print("handoff %s: %s -> %s" % (a.task, prev or "(none)", a.to))
+
+
 def cmd_report(a: argparse.Namespace) -> None:
     cfg, tdir, tfile = task_paths(a.repo, a.task)
     if not os.path.isdir(tdir):
         state = "task file exists, not started" if os.path.exists(tfile) else "no task file either"
         die("%s does not exist (%s); next: codex-local.py run %s --repo %s ..." % (tdir, state, a.task, a.repo))
     meta = load_meta(tdir)
+    me, owner = os.environ.get("CLAUDE_CODE_SESSION_ID", ""), meta.get("owner") or ""
+    try:
+        with open(os.path.join(tdir, "CLAIMED"), encoding="utf-8") as f:
+            claim = (f.read().strip().splitlines() or [""])[0].strip()
+    except OSError:
+        claim = ""
+    owner = "" if claim and owner_session(claim) == me else owner  # the lane that wrote CLAIMED collects
+    if owner and me and owner_session(owner) != me and not os.path.exists(enforce_path()):
+        print("warn: run %s is owned by %s, not this session; once enforcement is on this collect is refused" % (a.task, owner))
+    elif owner and me and owner_session(owner) != me:
+        die("run %s is owned by %s, not this session (%s); next: collect it in that session, or record a hand-off: "
+            "codex-local.py handoff %s --repo %s --to %s --reason TEXT" % (a.task, owner, me, a.task, a.repo, me))
     triage = cfg["repo"] is None and meta.get("kind") == "triage"
     cfg = task_config(a, cfg, meta, "triage" if triage else "fix")
     running = runs_for(a.repo, a.task)
@@ -2753,7 +2816,8 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
         meta = {"task": a.task, "repo": a.repo, "base": a.base, "base_sha": base_sha, "branch": a.branch, "wt": wt, "model": a.model,
                 "engine": getattr(a, "engine", "codex"), "effort": a.effort, "mode": "web" if getattr(a, "web", False) else "", "stall_sec": a.stall_sec or 1800, "host": a.host, "remote_dir": rdir,
                 "repo_dir": repo_dir, "pid": None, "siblings": ["%s@%s" % (n, s) for n, _, s in sibs],
-                "cmd": "run --host %s" % a.host, "claude_session": os.environ.get("CLAUDE_CODE_SESSION_ID", ""), "started": started}
+                "cmd": "run --host %s" % a.host, "claude_session": os.environ.get("CLAUDE_CODE_SESSION_ID", ""),
+                "owner": run_owner(a), "started": started}
         if requested_sha != base_sha:
             meta["requested_base_sha"] = requested_sha
         if gated:
@@ -3233,8 +3297,9 @@ def cmd_retire(a: argparse.Namespace) -> None:
         os.makedirs(tdir)  # a written task that never ran: the marker in its own dir closes it for status and the watchers
     if runs_for(a.repo, a.task):
         die("task %s is still running; next: stop it first, then retire it" % a.task)
-    write_retired(tdir, a.reason)
-    print("retired %s: %s" % (a.task, a.reason))
+    name = "STOPPED" if getattr(a, "stopped", False) else "RETIRED"
+    write_retired(tdir, a.reason, name)
+    print("%s %s: %s" % (name.lower(), a.task, a.reason))
 
 
 def cmd_cancel(a: argparse.Namespace) -> None:
@@ -3264,13 +3329,13 @@ def cmd_cancel(a: argparse.Namespace) -> None:
     print("cancelled %s" % a.task)
 
 
-def write_retired(tdir: str, reason: str) -> None:
-    """Mark a run as handled: write RETIRED through a temp file and a rename."""
+def write_retired(tdir: str, reason: str, name: str = "RETIRED") -> None:
+    """Mark a run as handled: write RETIRED (or STOPPED) through a temp file and a rename."""
     at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    fd, tmp = tempfile.mkstemp(prefix="RETIRED.", suffix=".tmp", dir=tdir)
+    fd, tmp = tempfile.mkstemp(prefix=name + ".", suffix=".tmp", dir=tdir)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write("%s | by %s | %s\n" % (reason, os.environ.get("CLAUDE_CODE_SESSION_ID", "") or "cli", at))
-    os.replace(tmp, os.path.join(tdir, "RETIRED"))
+    os.replace(tmp, os.path.join(tdir, name))
 
 
 def _git_out(path: str, *args: str, stdin: Optional[str] = None) -> str:
@@ -3485,6 +3550,7 @@ def main() -> None:
     p.add_argument("--sibling", action="append", help="with --host: <dir-name>@<sha> of a repo under %s shipped next to the checkout, repeatable" % SIBLING_ROOT)
     p.add_argument("--wait", action=argparse.BooleanOptionalAction, default=None,
                    help="with --host: block until the node run exits (default); --no-wait returns once it has started")
+    p.add_argument("--owner", help="session id or registered role that collects this run (default: this Claude session)")
     p.add_argument("--wave", help="record the run as a member of this open wave (wave.py); --base must resolve to the wave's base")
     p.add_argument("--verify-file", help="with --host: script run in the checkout after a clean Codex exit, once <work_root>/.rdispatch/<task>.go says verify (rdispatch.py)")
     p.add_argument("--verify-timeout", type=int, default=1200, help="seconds the verify script may run (default 1200)")
@@ -3504,8 +3570,14 @@ def main() -> None:
     p.add_argument("--expect-sha256", help="apply the node patch only if its sha256 equals this (the bytes a caller verified)")
     p.set_defaults(fn=cmd_report)
 
-    p = add("retire", "Mark an ended run RETIRED (handled; dropped from status).")
-    p.add_argument("--reason", required=True, help="why the run is retired")
+    p = add("handoff", "Record that another session or role now owns a run; only the owner's session may report (collect) it.")
+    p.add_argument("--to", required=True, help="new owner: a session id or a role in the work-owed roles registry")
+    p.add_argument("--reason", required=True, help="why the run changes owner")
+    p.set_defaults(fn=cmd_handoff)
+
+    p = add("retire", "Mark an ended run RETIRED (handled; dropped from status) or, with --stopped, STOPPED on purpose.")
+    p.add_argument("--reason", required=True, help="why the run is retired or stopped")
+    p.add_argument("--stopped", action="store_true", help="write STOPPED instead of RETIRED")
     p.set_defaults(fn=cmd_retire)
 
     p = add("commit", "Stage the changed files and make one signed commit; never pushes.")
