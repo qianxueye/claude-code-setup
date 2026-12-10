@@ -1,6 +1,6 @@
 ---
 name: codex-local
-description: Dispatch a fix or read-only triage task to Codex running on this Mac (project-a or project-b) through ~/.claude/tools/codex-local.py, then review and commit its uncommitted diff. Use when the user says 本地codex, 本机codex, local codex or 派给本地codex, or names a model (gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra, gpt-6-luna; the older gpt-6.1-sol and gpt-6-astra map to them) together with 本地/本机/local. Not for sp1 remote Codex or the remote reviewer, which use the same model ids.
+description: Dispatch a fix or read-only triage task to Codex running on this Mac (project-a or project-b) through ~/.claude/tools/codex-local.py, then review and commit its uncommitted diff. Use when the user says 本地codex, 本机codex, local codex or 派给本地codex, or names a model (gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra, gpt-6-luna; the older gpt-6.1-sol and gpt-6-astra map to them) together with 本地/本机/local. Not for remote Codex on a review server or the remote reviewer, which use the same model ids.
 ---
 
 # Local Codex dispatch

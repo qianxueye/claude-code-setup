@@ -552,7 +552,7 @@ def test_pi_slots_are_counted_per_provider_apart_from_codex(tmp_path):
         parse_probe=lambda text: {"runs": runs, "ps": [], "home": "/h"}, foreign_codex=lambda ps, root: [],
         live_slot_classes=lambda name, live: {d: cls[d] for d in live})
     cfg = rd.load_config(os.path.join(str(tmp_path), "absent.json"))
-    for name in ("deepseek", "p03qwen"):
+    for name in ("deepseek", "lanqwen"):
         cfg["providers"][name] = dict(cfg["providers"].get(name) or {}, slots_per_node=3, nodes=["n"], host_flag_by_repo={})
     health = rd.Health(str(tmp_path / "h.json"), cfg["limits"], lambda: 0.0)
 
@@ -561,7 +561,7 @@ def test_pi_slots_are_counted_per_provider_apart_from_codex(tmp_path):
         p._cl = cl
         return p
     assert prov("deepseek").nodes("r") == []
-    assert prov("p03qwen").nodes("r") == [("n", 3)]
+    assert prov("lanqwen").nodes("r") == [("n", 3)]
     assert codex_prov(tmp_path, cl).nodes("r") == []
     runs.pop("/w/c2")
     assert codex_prov(tmp_path, cl).nodes("r") == [("n", 1)]
@@ -628,11 +628,11 @@ def routing_cfg(tmp_path):
     e = lambda p, m, ef, r: {"provider": p, "model": m, "effort": ef, "role": r}
     peak = {"weekdays": [0, 1, 2, 3, 4], "ranges": ["01:00-04:00", "06:00-10:00"]}
     tun = {"enabled": True, "nodes": ["n"], "slots_per_node": 3, "tunnel": {"target": "127.0.0.1:9"}, "pi_models": {"models": []}}
-    conf = {"levels": {"L1": {"entries": [e("p03qwen", "q", "none", "primary"), e("winqwen", "q", "none", "fallback"), e("codex", "c", "medium", "fallback")]},
+    conf = {"levels": {"L1": {"entries": [e("lanqwen", "q", "none", "primary"), e("winqwen", "q", "none", "fallback"), e("codex", "c", "medium", "fallback")]},
                        "L3": {"entries": [e("deepinfra", "d", "high", "primary"), e("deepseek", "ds", "high", "fallback"), e("codex", "c", "high", "fallback")]}},
             "providers": {"codex": {"nodes": ["n"]}, "deepseek": {"enabled": True, "nodes": ["n"], "peak_utc": peak, "pi_models": {"models": []}},
                           "deepinfra": {"enabled": True, "nodes": ["n"], "pi_models": {"baseUrl": "https://api.deepinfra.com/v1/openai", "models": []}},
-                          "p03qwen": dict(tun), "winqwen": dict(tun)}}
+                          "lanqwen": dict(tun), "winqwen": dict(tun)}}
     path = tmp_path / "routing.json"
     path.write_text(json.dumps(conf))
     return rd.load_config(str(path))
@@ -800,18 +800,18 @@ def test_level_two_infra_moves_laterally_to_the_second_entry(tmp_path):
     assert [(a["model"], a["tier"]) for a in st["attempts"]] == [("ds", "L2"), ("qw", "L2")] and st["status"] == "accepted"
 
 
-def test_level_one_starts_on_winqwen_when_p03qwen_is_at_capacity(tmp_path):
+def test_level_one_starts_on_winqwen_when_lanqwen_is_at_capacity(tmp_path):
     cfg = routing_cfg(tmp_path)
     cfg["state_dir"] = str(tmp_path / "state")
     cfg["limits"].update(no_capacity_wait_sec=0, infra_retries=0)
     clock = Clock()
-    p03, win = FakeProvider([], clock), FakeProvider([{"verify_rc": 0}], clock)
-    p03.busy = {"n1", "n2", "n3"}
-    d = rd.Dispatcher(cfg, {"p03qwen": p03, "winqwen": win}, clock=clock, sleep=clock.sleep)
-    p03.health = win.health = d.health
+    lan, win = FakeProvider([], clock), FakeProvider([{"verify_rc": 0}], clock)
+    lan.busy = {"n1", "n2", "n3"}
+    d = rd.Dispatcher(cfg, {"lanqwen": lan, "winqwen": win}, clock=clock, sleep=clock.sleep)
+    lan.health = win.health = d.health
     st = d.run(spec(cfg, difficulty=1), resolve)
-    assert [(a["provider"], a["tier"]) for a in st["attempts"]] == [("p03qwen", "L1"), ("winqwen", "L1")]
-    assert st["attempts"][0]["reason"] == "no_capacity" and st["status"] == "accepted" and not p03.launches and len(win.launches) == 1
+    assert [(a["provider"], a["tier"]) for a in st["attempts"]] == [("lanqwen", "L1"), ("winqwen", "L1")]
+    assert st["attempts"][0]["reason"] == "no_capacity" and st["status"] == "accepted" and not lan.launches and len(win.launches) == 1
 
 
 def test_design_record_must_name_a_task_record(tmp_path):
