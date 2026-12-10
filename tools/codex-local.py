@@ -1523,6 +1523,9 @@ def _clean_ended_work(cfg: Cfg, tdir: str, meta: Cfg, now: Optional[float]) -> N
 
     line = exit_line(cfg, task, tdir)
     end = exit_of_line(line)[1] if line else None
+    if line and not end and not host:
+        with contextlib.suppress(OSError):
+            end = int(os.path.getmtime(os.path.join(tdir, "launch.log")))  # an undated exit line: the log's own time
     if host:
         h = load_hosts().get(host)
         rdir = meta.get("remote_dir")
@@ -1991,10 +1994,6 @@ def quota_check(now: float) -> Dict[str, Any]:
     return st
 
 
-def quota_reset_active() -> bool:
-    return bool((load_quota_state().get("reset") or {}).get("active"))
-
-
 def quota_gate(a: argparse.Namespace) -> None:
     """Refuse a new Codex-engine launch at or above the weekly gate; pi-engine runs spend no Codex quota and pass."""
     if getattr(a, "engine", "codex") != "codex" or getattr(a, "dry_run", False):
@@ -2188,7 +2187,7 @@ def node_usage(wanted: Dict[str, List[Tuple[str, bool]]], now: float) -> Dict[st
     if not todo:
         return out
     try:
-        hosts = enabled_hosts()
+        hosts = load_hosts()
     except SystemExit:
         return out
     finished = {tid for items in wanted.values() for tid, done in items if done}
