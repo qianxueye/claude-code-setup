@@ -47,25 +47,25 @@ class RoleTest(unittest.TestCase):
             return json.load(fh)
 
     def test_marker_registers(self):
-        p = self.run_hook("hello\n  ATC-Role: lane-a  \nmore")
+        p = self.run_hook("hello\n  Lane-Role: lane-a  \nmore")
         self.assertEqual(p.returncode, 0)
         ctx = json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"]
         self.assertEqual(ctx, "registered role lane-a -> session " + SID)
         self.assertEqual(self.roles_doc()["lane-a"], {"session": SID, "socket": "/sock"})
 
     def test_two_markers(self):
-        p = self.run_hook("atc-role: one\natc-role: two-2")
+        p = self.run_hook("lane-role: one\nlane-role: two-2")
         self.assertEqual(sorted(self.roles_doc()), ["one", "two-2"])
         self.assertIn("one", p.stdout)
         self.assertIn("two-2", p.stdout)
 
     def test_no_marker_does_nothing(self):
-        p = self.run_hook("just a prompt, atc-role: inline mention")
+        p = self.run_hook("just a prompt, lane-role: inline mention")
         self.assertEqual((p.returncode, p.stdout), (0, ""))
         self.assertFalse(os.path.exists(self.roles))
 
     def test_malformed_name_ignored(self):
-        p = self.run_hook("atc-role: -bad\natc-role: Bad_Name\natc-role: a b")
+        p = self.run_hook("lane-role: -bad\nlane-role: Bad_Name\nlane-role: a b")
         self.assertEqual((p.returncode, p.stdout), (0, ""))
         self.assertFalse(os.path.exists(self.roles))
 
@@ -74,7 +74,7 @@ class RoleTest(unittest.TestCase):
         self.assertIn("x1", self.roles_doc())
 
     def test_import_failure_exits_zero(self):
-        p = self.run_hook("atc-role: lane-a", guard=os.path.join(self.tmp.name, "missing.py"))
+        p = self.run_hook("lane-role: lane-a", guard=os.path.join(self.tmp.name, "missing.py"))
         self.assertEqual(p.returncode, 0)
         self.assertEqual(p.stdout, "")
         self.assertIn("role-autoregister", p.stderr)
@@ -83,7 +83,7 @@ class RoleTest(unittest.TestCase):
         broken = os.path.join(self.tmp.name, "broken.py")
         with open(broken, "w") as fh:
             fh.write("import nonexistent_module_xyz\n" + STUB)
-        p = self.run_hook("atc-role: lane-b", guard=broken)
+        p = self.run_hook("lane-role: lane-b", guard=broken)
         self.assertEqual(p.returncode, 0)
         self.assertNotIn("lane-b", p.stdout)
         self.assertIn("role-autoregister", p.stderr)
@@ -91,7 +91,7 @@ class RoleTest(unittest.TestCase):
     def test_failed_role_does_not_block_later_roles_or_context(self):
         with open(self.guard, "w") as fh:
             fh.write(STUB.replace("    sid = os.environ", "    if name.startswith('bad'):\n        raise RuntimeError('boom')\n    sid = os.environ", 1))
-        p = self.run_hook("atc-role: bad-one\natc-role: good-two")
+        p = self.run_hook("lane-role: bad-one\nlane-role: good-two")
         self.assertEqual(p.returncode, 0)
         self.assertEqual(sorted(self.roles_doc()), ["good-two"])
         self.assertIn("registered role good-two", json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"])
@@ -100,20 +100,20 @@ class RoleTest(unittest.TestCase):
     def test_system_exit_in_a_backend_skips_that_role_and_keeps_the_others(self):
         with open(self.guard, "w") as fh:
             fh.write(STUB.replace("    sid = os.environ", "    if name == 'two':\n        sys.exit()\n    sid = os.environ", 1))
-        p = self.run_hook("atc-role: one\natc-role: two")
+        p = self.run_hook("lane-role: one\nlane-role: two")
         self.assertEqual(p.returncode, 0)
         self.assertEqual(sorted(self.roles_doc()), ["one"])
         self.assertIn("registered role one", json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"])
         self.assertIn("two", p.stderr)
 
     def test_relative_guard_path_is_refused(self):
-        p = self.run_hook("atc-role: lane-a", guard="guard.py")
+        p = self.run_hook("lane-role: lane-a", guard="guard.py")
         self.assertEqual((p.returncode, p.stdout), (0, ""))
         self.assertIn("absolute", p.stderr)
         self.assertFalse(os.path.exists(self.roles))
 
     def test_tilde_guard_path_is_expanded(self):
-        p = self.run_hook("atc-role: lane-a", guard="~/guard.py", extra={"HOME": self.tmp.name})
+        p = self.run_hook("lane-role: lane-a", guard="~/guard.py", extra={"HOME": self.tmp.name})
         self.assertIn("registered role lane-a", p.stdout)
 
 

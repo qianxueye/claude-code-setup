@@ -840,12 +840,12 @@ class TaskKind(Base):
 
     def test_task_add_warns_and_renders_read_only(self):
         target = pathlib.Path(self.tmp.name) / "task-a.md"
-        r = subprocess.run(["/usr/bin/python3", str(TOOLS / "records.py"), "task-add", "--repo", "atc", "--task", "a",
+        r = subprocess.run(["/usr/bin/python3", str(TOOLS / "records.py"), "task-add", "--repo", "demo", "--task", "a",
                             "--path", str(target), "--body-file", "-"], input="  \n", capture_output=True, text=True,
                            env=dict(os.environ), timeout=60)
         self.assertEqual(r.returncode, 1)
         self.assertIn("refused: empty text from stdin", r.stderr)
-        r = subprocess.run(["/usr/bin/python3", str(TOOLS / "records.py"), "task-add", "--repo", "atc", "--task", "a",
+        r = subprocess.run(["/usr/bin/python3", str(TOOLS / "records.py"), "task-add", "--repo", "demo", "--task", "a",
                             "--path", str(target), "--body-file", "-"], input="# Task: <<FILL: goal>> 「x」\n",
                            capture_output=True, text=True, env=dict(os.environ), timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -853,15 +853,15 @@ class TaskKind(Base):
         self.assertIn("「」", r.stderr)
         self.assertEqual(target.read_text(), "# Task: <<FILL: goal>> 「x」\n")
         self.assertEqual(os.stat(str(target)).st_mode & 0o777, 0o400)
-        self.cli("task-update", "task-atc-a", "--replace", "<<FILL: goal>>", "ship", "--replace", "「x」", "rul-x")
+        self.cli("task-update", "task-demo-a", "--replace", "<<FILL: goal>>", "ship", "--replace", "「x」", "rul-x")
         self.assertEqual(target.read_text(), "# Task: ship rul-x\n")
-        self.assertEqual(self.records.get_record(self.con, "task-atc-a")["data"]["title"], "Task: ship rul-x")
+        self.assertEqual(self.records.get_record(self.con, "task-demo-a")["data"]["title"], "Task: ship rul-x")
         self.assertEqual(json.loads(self.cli("check").stdout)["problems"], [])
 
     def test_import_task_keeps_bytes_and_check_flags_edits(self):
         target = pathlib.Path(os.path.realpath(self.tmp.name)) / "task-b.md"
         target.write_bytes(self.BODY.encode("utf-8"))
-        out = json.loads(self.cli("import-task", str(target), "--repo", "atc", "--task", "b").stdout)
+        out = json.loads(self.cli("import-task", str(target), "--repo", "demo", "--task", "b").stdout)
         self.assertTrue(out["identical"])
         self.assertEqual(target.read_bytes(), self.BODY.encode("utf-8"))
         self.assertEqual(os.stat(str(target)).st_mode & 0o777, 0o400)
@@ -1430,8 +1430,8 @@ class ArchiveFiles(Base):
             p = self.tree / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
-        self.records.import_task(self.con, self.tree / "a/task.md", "task-atc-stored", "test")
-        self.records.import_task(self.con, self.tree / "codex-local/task-x.md", "task-atc-x", "test")
+        self.records.import_task(self.con, self.tree / "a/task.md", "task-demo-stored", "test")
+        self.records.import_task(self.con, self.tree / "codex-local/task-x.md", "task-demo-x", "test")
 
     def tearDown(self):
         for p in self.tree.rglob("*"):
@@ -1455,10 +1455,10 @@ class ArchiveFiles(Base):
         rep = self.run_archive()
         self.assertEqual(rep["failed"], [])
         self.assertEqual(rep["deleted"], 3)
-        stored = self.records.get_record(self.con, "task-atc-stored")["data"]
+        stored = self.records.get_record(self.con, "task-demo-stored")["data"]
         self.assertNotIn("path", stored)
         self.assertEqual(stored["source_path"], str(self.real / "a/task.md"))
-        self.assertEqual((self.home / "task/task-atc-stored.md").read_bytes(), b"# Stored task\n\nbody\n")
+        self.assertEqual((self.home / "task/task-demo-stored.md").read_bytes(), b"# Stored task\n\nbody\n")
         rid = self.records.archive_rid("b/new.md", self.real / "b/new.md")
         rec = self.records.get_record(self.con, rid)["data"]
         self.assertEqual(rec["source_path"], str(self.tree / "b/new.md"))
@@ -1482,7 +1482,7 @@ class ArchiveFiles(Base):
         rep = self.run_archive()
         self.assertIn(str(p), [f["path"] for f in rep["failed"]])
         self.assertEqual(p.read_text(encoding="utf-8"), "# Stored task\n\nedited\n")
-        self.assertEqual(self.records.get_record(self.con, "task-atc-stored")["data"]["path"], os.path.realpath(str(p)))
+        self.assertEqual(self.records.get_record(self.con, "task-demo-stored")["data"]["path"], os.path.realpath(str(p)))
 
     def test_file_changed_during_run_is_not_deleted(self):
         orig_store, orig_payload = self.records.archive_store, self.records.archive_payload
@@ -1548,7 +1548,7 @@ class ArchiveFiles(Base):
         self.run_archive()
         p = self.tree / "codex-local/task-x.md"
         self.assertEqual(p.read_text(encoding="utf-8"), "# codex\n")
-        self.assertEqual(self.records.get_record(self.con, "task-atc-x")["data"]["path"], os.path.realpath(str(p)))
+        self.assertEqual(self.records.get_record(self.con, "task-demo-x")["data"]["path"], os.path.realpath(str(p)))
 
     def test_citation_repointed_with_history(self):
         cite = "see %s/b/new.md, %s/b/new.md.bak and %s/b/" % (self.tree, self.real, self.tree)
@@ -1574,7 +1574,7 @@ class ArchiveFiles(Base):
             self.records.archive_files(self.con, str(self.home), [])
 
 
-BASE_REASON = "normalise closed sets (rul-ruling-2026-11-13-coordinator-enforcement 丙)"
+BASE_REASON = "normalise closed sets"
 ALLOWED = "open, in-pr, partly-done, evidence-only, ruled-deferred, unknown, closure-pending, done-but-issue-open, done, superseded, obsolete"
 TEXT1 = "refused: status %r is not allowed for deferred records; allowed: " + ALLOWED
 TEXT2 = "refused: priority %r is not allowed for deferred records; allowed: P0, P1, P2, P3"
