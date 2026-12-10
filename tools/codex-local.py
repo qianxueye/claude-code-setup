@@ -810,6 +810,7 @@ def note_dispatch(task: str) -> None:
 
 def cmd_run(a: argparse.Namespace) -> None:
     cfg, tdir, tfile = task_paths(a.repo, a.task)
+    quota_gate(a)
     if not getattr(a, "dry_run", False):
         note_dispatch(a.task)
     previous = load_meta(tdir)
@@ -1892,6 +1893,145 @@ def newest_limits(c: Dict[str, Any], nodes: Optional[Dict[str, Any]] = None) -> 
             "observed_at": max(f["at"] for f in acc.values())}
 
 
+QUOTA_GATE_PCT = int(os.environ.get("CODEX_LOCAL_QUOTA_GATE_PCT") or 98)  # plain configuration: weekly use that stops new launches
+QUOTA_DROP_PCT = int(os.environ.get("CODEX_LOCAL_QUOTA_DROP_PCT") or 20)  # plain configuration: drop that counts as a reset
+QUOTA_TTL_S = int(os.environ.get("CODEX_LOCAL_QUOTA_TTL_S") or 60)  # plain configuration: reuse a reading this long
+
+
+def quota_state_path() -> str:
+    return os.environ.get("CODEX_LOCAL_QUOTA_FILE") or os.path.join(STATUS_CACHE, "quota.json")
+
+
+def local_weekly(now: float) -> Optional[Dict[str, Any]]:
+    """Weekly window of the newest rate_limits event in the newest local rollouts."""
+    files = sorted(rollouts_since(now - 86400), key=lambda p: os.path.getmtime(p), reverse=True)[:3]
+    for path in files:
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - 400000))
+                lines = [l for l in f.read().decode("utf-8", "replace").splitlines() if '"rate_limits"' in l]
+        except OSError:
+            continue
+        for line in reversed(lines):
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            w = account_fields((ev.get("payload") or {}).get("rate_limits")).get("weekly")
+            if w:
+                return {"used_percent": float(w["used_percent"]), "resets_at": w.get("resets_at"),
+                        "observed_at": _parse_iso(str(ev.get("timestamp") or "")), "source": "local"}
+    return None
+
+
+def quota_reading(now: float) -> Dict[str, Any]:
+    """Newest weekly {used_percent, resets_at, observed_at, source} from local rollouts and node reports; raises LookupError if none."""
+    best = local_weekly(now)
+    for name, n in node_limits(now).items():
+        w = (n.get("fields") or {}).get("weekly")
+        if w and (best is None or n.get("at", 0) > best["observed_at"]):
+            best = {"used_percent": float(w["used_percent"]), "resets_at": w.get("resets_at"),
+                    "observed_at": n.get("at", 0), "source": "node:" + name}
+    if best is None:
+        raise LookupError("no rate_limits event found locally or on nodes")
+    return best
+
+
+def load_quota_state() -> Dict[str, Any]:
+    try:
+        with open(quota_state_path(), encoding="utf-8") as f:
+            st = json.load(f)
+        if isinstance(st, dict):
+            return st
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_quota_state(st: Dict[str, Any]) -> None:
+    os.makedirs(os.path.dirname(quota_state_path()), exist_ok=True)
+    tmp = "%s.%d.tmp" % (quota_state_path(), os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, indent=1)
+    os.replace(tmp, quota_state_path())
+
+
+def apply_reading(st: Dict[str, Any], r: Dict[str, Any], now: float) -> bool:
+    """Fold a reading into the state; a new resets_at or a drop of QUOTA_DROP_PCT points marks the reset once. Returns True if state changed."""
+    last = st.get("last")
+    if last and r["observed_at"] < last["observed_at"]:
+        return False
+    base = st.get("baseline")
+    if not base:
+        st["baseline"] = {"used_percent": r["used_percent"], "resets_at": r["resets_at"], "at": r["observed_at"]}
+    else:
+        why = ""
+        if r["resets_at"] != base["resets_at"]:
+            why = "resets_at changed %s -> %s" % (base["resets_at"], r["resets_at"])
+        elif base["used_percent"] - r["used_percent"] >= QUOTA_DROP_PCT:
+            why = "used_percent fell %s -> %s" % (base["used_percent"], r["used_percent"])
+        if why:
+            if not (st.get("reset") or {}).get("active"):
+                st["reset"] = {"active": True, "detected_at": _iso(now), "reason": why}
+            st["baseline"] = {"used_percent": r["used_percent"], "resets_at": r["resets_at"], "at": r["observed_at"]}
+        else:
+            base["used_percent"] = max(base["used_percent"], r["used_percent"])
+    st["last"] = dict(r)
+    return True
+
+
+def quota_check(now: float) -> Dict[str, Any]:
+    """State with a reading no older than QUOTA_TTL_S folded in; the cached observation is reused inside the TTL."""
+    st = load_quota_state()
+    if now - float(st.get("fetched_at") or 0) >= QUOTA_TTL_S or "last" not in st:
+        apply_reading(st, quota_reading(now), now)
+        st["fetched_at"] = now
+        save_quota_state(st)
+    return st
+
+
+def quota_reset_active() -> bool:
+    return bool((load_quota_state().get("reset") or {}).get("active"))
+
+
+def quota_gate(a: argparse.Namespace) -> None:
+    """Refuse a new Codex-engine launch at or above the weekly gate; pi-engine runs spend no Codex quota and pass."""
+    if getattr(a, "engine", "codex") != "codex" or getattr(a, "dry_run", False):
+        return
+    try:
+        used = quota_check(time.time())["last"]["used_percent"]
+    except Exception as e:  # fail open: the quota is a courtesy gate, not a launch dependency
+        try:
+            os.makedirs(STATUS_CACHE, exist_ok=True)
+            with open(os.path.join(STATUS_CACHE, "quota-gate.log"), "a", encoding="utf-8") as log:
+                print("%s quota read failed, launch allowed: %s" % (_iso(time.time()), e), file=log)
+        except OSError:
+            pass
+        return
+    if used >= QUOTA_GATE_PCT:
+        # Past the weekly gate, credits carry the run until spent.
+        try:
+            cr = (newest_limits(load_ucache(), node_limits(time.time())) or {}).get("credits") or {}
+        except Exception:
+            cr = {}
+        if cr.get("unlimited") or (cr.get("has_credits") and (cr.get("balance") or 0) > 0):
+            print("Codex weekly quota at %d%%: launching on credits (balance %s)" % (used, cr.get("balance")), file=sys.stderr)
+            return
+        print("Codex weekly quota at %d%% (>=%d) and no credits left: no new dispatch; let running tasks finish" % (used, QUOTA_GATE_PCT), file=sys.stderr)
+        sys.exit(2)
+
+
+def quota_summary(now: float) -> Dict[str, Any]:
+    """Quota block for status --json; a failed read leaves the last cached state."""
+    try:
+        st = quota_check(now)
+    except Exception:
+        st = load_quota_state()
+    return {"weekly": st.get("last"), "baseline": st.get("baseline"), "reset_revert_active": bool((st.get("reset") or {}).get("active")),
+            "reset": st.get("reset")}
+
+
 NODE_LIMITS_TTL_S = 60
 NODE_LIMITS_CMD = ("f=$(find \"$HOME/.codex/sessions\" -name 'rollout-*.jsonl' -print0 2>/dev/null | xargs -0 ls -t 2>/dev/null | head -1);"
                    " [ -n \"$f\" ] && tail -c 400000 \"$f\" | grep '\"rate_limits\"' | tail -1")
@@ -2348,7 +2488,7 @@ def status_snapshot(active_only: bool = False, session: Optional[str] = None) ->
             at = datetime.datetime.fromtimestamp(w["resets_at"])
             w["resets_label"] = at.strftime("%a %H:%M" if 0 <= w["resets_at"] - now < 7 * 86400 else "%d %b %H:%M")
     ids = {r["thread_id"] for r in runs if r["thread_id"]}
-    return {"generated_at": _iso(now), "limits": limits, "runs": runs, "hosts": host_summaries(now),
+    return {"generated_at": _iso(now), "limits": limits, "quota": quota_summary(now), "runs": runs, "hosts": host_summaries(now),
             "node_checks": node_checks(now, session),
             "threads": [] if active_only or session is not None else status_threads(now, ids)}
 
