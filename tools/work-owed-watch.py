@@ -126,7 +126,7 @@ def gate_suppressions(st, items):
 
 
 def run(now, source, forget=True):
-    """One pass: collect, own, stamp, write the report; returns the report document."""
+    """One pass: collect, own, stamp, write the report, wake the owners; returns the report document."""
     g = guard()
     _SUP.clear()
     got = source.collect(now)
@@ -146,9 +146,14 @@ def run(now, source, forget=True):
     stamp_seen(st, items, now, healthy=not failed, forget=forget)
     doc = {"at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "items": items, "escalations": escalations(st, items, healthy=not failed),
            "suppressed": list(_SUP) + [{"rule": "collector failed: its items are missing this pass", "item": f} for f in failed]}
+    doc["notices"] = [n for n in got.get("notices") or [] if isinstance(n, dict)]
     g._save(g.cfg()["report"], doc)
     if forget:
         g._save(g.path("watch-state.json"), st)
+        try:
+            doc["woke"] = g.wake(now.timestamp())
+        except Exception as e:  # noqa: BLE001 - a failed wake never loses the written report
+            g.record_error("wake", e)
     return doc
 
 
@@ -157,6 +162,8 @@ def main():
     doc = run(dt.datetime.now(dt.timezone.utc), g.source(), forget="--report" not in sys.argv)
     for i in doc["items"]:
         print("%s owner=%s age=%s min: %s" % (i["id"], i["owner"], i["age_min"], i.get("next", "")))
+    for line in doc.get("woke") or []:
+        print(line)
     for e in doc["escalations"]:
         print("ESCALATED %s owner=%s refusals=%d first_seen=%s" % (e["id"], e["owner"], e["refusals"], e["first_seen"]))
     return 0

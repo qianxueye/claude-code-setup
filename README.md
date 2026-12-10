@@ -178,7 +178,7 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 - 读取失败不丢项：来源某个采集器失败时，报告保留它上一轮的项并标 `unverified`，在 `suppressed` 里列出。
 - 可见性：报告里的 `suppressed` 列出所有被隐藏的项和原因，`escalations` 列出所有升级项。
 - 年龄：从首次看到起算（`age_min`），`minutes` 是来源报告的距上次动作的时间。
-- 未知不放行：`gh` 或 `git` 读取失败时来源返回 `None` 或 `0`，该项保持阻拦。守卫自身异常时放行并记入 `guard-errors.log`，报告列在 `suppressed`。
+- 未知不放行：`gh` 或 `git` 读取失败时来源返回 `None` 或 `0`，该项保持阻拦。守卫自身异常时记入 `guard-errors.log`，报告列在 `suppressed`；对已登记、已启用（`ENFORCE-ON`）的会话，`error_refusal` 为真时这一轮拒绝一次并写明「could not check owed work」，续停（`stop_hook_active`）放行，不因故障而放走欠账。
 
 ### 文件
 
@@ -189,9 +189,15 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 
 ### 配置（都是普通配置，有默认值）
 
-`state_dir`、`report`、`runs_dir`、`source`、`fallback_role`、`routing`（按工作项类型分发：`rules` 里 `match` 文字出现在路由键中则用该 `role`，否则用 `default`）、`refusal_cap`（3，一轮内最多拒绝的次数）、`stop_budget_s`（20，一次停止用于核实的总时间，超出的项按「无法核实」拒绝而不是放行）、`report_stale_min`（40）、`branch_min_age_min`（60，分支和遗留项从首次看到起算）、`seen_keep_min`（45）。示例来源的 `gh_queue` 段：`repo`、`clone`、`queue_file`、`rulings_file`、`stale_pr_min`、`unpushed_min`、`uncollected_min`、`run_start_grace_min`、`gh_budget_s`（8）、`git_budget_s`（5）。
+`state_dir`、`report`、`runs_dir`、`source`、`fallback_role`、`routing`（按工作项类型分发：`rules` 里 `match` 文字出现在路由键中则用该 `role`，否则用 `default`）、`refusal_cap`（3，一轮内最多拒绝的次数）、`stop_budget_s`（20，一次停止用于核实的总时间，超出的项按「无法核实」拒绝而不是放行）、`report_stale_min`（40）、`branch_min_age_min`（60，分支和遗留项从首次看到起算）、`seen_keep_min`（45）、`wake_repeat_min`（20，同一负责人、同一批项最多这么久唤醒一次）、`message_prefix`（`[work-owed] `，唤醒消息的开头）、`week_stop_pct`（99）、`rate_limits_file`（空表示不检查；JSON，含 `seven_day.used_percentage`，也可在 `rate_limits` 下）、`error_refusal`（true）。示例来源的 `gh_queue` 段：`repo`、`clone`、`queue_file`、`rulings_file`、`stale_pr_min`、`unpushed_min`、`uncollected_min`、`run_start_grace_min`、`gh_budget_s`（8）、`git_budget_s`（5）、`wait_stale_min`（1440，等一个仍在动的基础 PR 时最多搁置这么久，超过后按欠账列出并写明「waits on moving #N for H h」）、`contained_budget_s`（60，一次采集比较补丁的时间上限，没来得及检查的分支仍算欠账）、`base_ref`（`origin/main`）。
 
 守卫在停止时会调用来源的 `pr_state`、`branch_tip`、`branch_activity`。这些调用的超时之和要明显小于 hook 超时（示例为 30 秒），否则 hook 被杀掉就无法拒绝。
+
+### 唤醒与全局通知
+
+报告写出后，`work-owed-watch.py` 调用守卫的 `wake`：向每个逾期项负责人会话的收件 socket 发一条 JSON 用户消息（socket 路径取自环境变量 `CLAUDE_CODE_MESSAGING_SOCKET`，在 `--role` 登记时和每次 Stop 时记入 `sockets.json`；socket 文件必须存在）。同一负责人、同一批项每 `wake_repeat_min` 分钟最多发一次；没有 `ENFORCE-ON` 时只在 `guard.log` 写 `would-wake`。
+
+全局通知只发给 `fallback_role` 的会话，条件成立期间每个 key 只发一次，条件消失后再出现会再发：`HOLD` 文件存在；`rate_limits_file` 里的周用量达到 `week_stop_pct`；来源 `collect()` 返回的 `notices`。
 
 `state_dir` 下的开关文件：`ENFORCE-ON` 存在时才真正拒绝（缺失时只写日志 `would-refuse`）；`HOLD` 存在时暂停全部拒绝。
 
@@ -199,7 +205,7 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 
 `source` 指向一个 Python 文件，里面的 `Source(cfg)` 提供：
 
-- `collect(now)`：返回 `{"items": [...], "suppressed": [(规则, 项)], "failed": [采集器名]}`。项含 `id`、`kind`（`run`、`pr`、`branch`、`leftover`、`wait`）、`minutes`、`branch`、`sha`、`pr`、`head`、`draft`、`busy`、`owner_hint`、`route_key`、`next`。
+- `collect(now)`：返回 `{"items": [...], "suppressed": [(规则, 项)], "failed": [采集器名]}`。项含 `id`、`kind`（`run`、`pr`、`branch`、`leftover`、`wait`）、`minutes`、`branch`、`sha`、`pr`、`head`、`draft`、`busy`、`owner_hint`、`route_key`、`next`。返回值可另含 `notices`：`[{"key": ..., "text": ...}]`，写入报告，由唤醒器发给 `fallback_role` 的会话。
 - `pr_state(number)`：`{"state": "OPEN"|"CLOSED", "isDraft", "headRefOid"}`，未知返回 `None`。
 - `branch_tip(branch)`：sha；分支已不存在返回 `""`；未知返回 `None`。
 - `branch_activity(branch)`：最新提交或推送的 epoch 秒，未知返回 `0`。
@@ -208,7 +214,7 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 
 没推送的分支按下列顺序确定负责人：分支上最近一次 Codex 运行的负责人（`CLAIMED`，其次 `run-meta.json` 的 `owner`）；点名该分支的队列行，或点名该分支开放 PR（`pr=#N`）的队列行上的 `owner=`；该行最新备注里的角色；`routing`。所以给 PR 分支的队列行写上 `owner=<角色>`，否则这个分支上没推送的提交（例如合并基础分支）被拦下时，按 `routing` 分派。
 
-示例来源没有做的事：不设置 `busy`（守卫支持，来源可自行设置）；`[wait]` 只搁置分支，不搁置 PR；没有唤醒、心跳、合并队列搁置和运行事件上报。
+示例来源还做这几件事：没推送的分支若与某个开放 PR 的 head 是同一提交（即使远端跟踪引用没拉取）则搁置；分支的提交全部已在 `base_ref` 或某个开放 PR 的 head 里（用 `git cherry` 判断补丁等价，结果按各 tip 的 sha 缓存在 `state_dir/contained-cache.json`）则不列为没推送或遗留项；停滞 PR 的负责人先取队列行 `{pr=#N}` 花括号里的 `owner=`，再取备注里的角色；最近 `run_start_grace_min` 分钟内有提交、并流入该 PR 的本地分支（PR 的 head 分支、`pr=#N` 队列行点名的分支、PR head 的祖先）使该 PR 被搁置。示例来源没有做的事：不设置 `busy`（守卫支持，来源可自行设置）；`[wait]` 只搁置分支，不搁置 PR；没有心跳、合并队列搁置和运行事件上报。
 
 ### 运行前必须具备
 
