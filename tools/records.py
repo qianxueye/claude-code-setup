@@ -1369,6 +1369,25 @@ def task_path(rec):
     return pathlib.Path(s["path"]) if s.get("path") else record_path("task", rec["record_id"])
 
 
+QUEUE_TASKS = tuple(t for t in os.environ.get("RECORDS_QUEUE_TASKS", "").split(",") if t)
+QUEUE_ITEM_RE = re.compile(os.environ.get("RECORDS_QUEUE_ITEM_RE") or r"^(\d+[a-z]?(?:\.\d+)?)\. \[")
+
+
+def check_queue_ids(rid, body):
+    """Refuses a configured queue task whose body has two lines that start with the same item id."""
+    if rid not in QUEUE_TASKS:
+        return
+    seen, dup = set(), []
+    for line in body.splitlines():
+        m = QUEUE_ITEM_RE.match(line)
+        if m:
+            if m.group(1) in seen and m.group(1) not in dup:
+                dup.append(m.group(1))
+            seen.add(m.group(1))
+    if dup:
+        raise SystemExit("refused: duplicate queue line ids %s; renumber them" % ", ".join(dup))
+
+
 def task_warnings(body):
     out = []
     if FILL_MARK in body:
@@ -2811,6 +2830,7 @@ def task_put(con, rid, body, actor, reason, path=None, repo=None, task=None, pro
         raise SystemExit("refused: %s" % e)
     if tp.exists():
         raise SystemExit("refused: %s exists; next: records.py import-task %s" % (tp, tp))
+    check_queue_ids(rid, body)
     for w in task_warnings(body):
         print("warn: " + w, file=sys.stderr)
     cid = write_change(con, "task", rid, "add", p, actor, reason)
@@ -2841,6 +2861,7 @@ def cmd_task_update(con, a):
     if cur is not None and cur != old and not a.body_file:
         raise SystemExit("refused: %s differs from the store; next: task-update %s --body-file %s to take it"
                          % (task_path(rec), a.id, task_path(rec)))
+    check_queue_ids(a.id, body)
     for w in task_warnings(body):
         print("warn: " + w, file=sys.stderr)
     cid = write_change(con, "task", a.id, "update", {"body": body, "title": task_title(body)},
