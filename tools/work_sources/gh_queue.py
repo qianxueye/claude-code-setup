@@ -46,7 +46,7 @@ class Source:
             self.c[k] = os.path.expanduser(self.c[k])
         self.runs_dir = cfg.get("runs_dir") or ""
         self.state_dir = os.path.expanduser(cfg.get("state_dir") or "")
-        self._cstart = None
+        self._cstart, self._cused, self._ctx = None, {}, None
         self._prs = "unread"
         self._views = {}
         self.deadline = None  # set by the gate: epoch by which every call must have returned
@@ -186,20 +186,28 @@ class Source:
                 out.append((b, age))
         return out
 
-    def contained_in(self, branch, sha, prs):
+    def _contain_ctx(self, prs):
+        """(base tip, [(label, head oid)]) for the pass, computed once; None when the base ref is unreadable."""
+        if self._ctx is None:
+            base = self._git("rev-parse", "--verify", "-q", self.c["base_ref"])
+            targets = []
+            for p in prs:
+                oid = p.get("headRefOid") or ""
+                have = self._git("cat-file", "-e", oid + "^{commit}") if oid else None
+                if have is not None and have.returncode == 0:
+                    targets.append(("PR #%d" % p["number"], oid))
+            self._ctx = (base.stdout.strip(), targets) if base is not None and base.returncode == 0 else False
+        return self._ctx or None
+
+    def contained_in(self, sha, prs):
         """Where every commit of the branch already is (base_ref or an open PR head, by ancestry or patch), "" when not, None when unchecked.
 
         Needs a git result for every comparison; a failed call or an exhausted contained_budget_s leaves the branch owed."""
-        base = self._git("rev-parse", "--verify", "-q", self.c["base_ref"])
-        if base is None or base.returncode != 0:
+        ctx = self._contain_ctx(prs)
+        if ctx is None:
             return None
-        targets = []
-        for p in prs or []:
-            oid = p.get("headRefOid") or ""
-            have = self._git("cat-file", "-e", oid + "^{commit}") if oid else None
-            if have is not None and have.returncode == 0:
-                targets.append(("PR #%d" % p["number"], oid))
-        key = hashlib.sha256(json.dumps([sha, base.stdout.strip(), sorted(o for _, o in targets)]).encode()).hexdigest()
+        base_tip, targets = ctx
+        key = hashlib.sha256(json.dumps([sha, base_tip, sorted(o for _, o in targets)]).encode()).hexdigest()
         cache = self._ccache()
         if key in cache:
             self._cused[key] = cache[key]
@@ -239,12 +247,11 @@ class Source:
                     self._cdata = json.load(fh)
             except (OSError, ValueError):
                 self._cdata = {}
-            self._cused = {}
         return self._cdata
 
     def save_contained_cache(self):
         """Rewrite the cache with the entries this pass used; a failed write is ignored."""
-        if hasattr(self, "_cused") and self.state_dir:
+        if self.state_dir and self._cused:
             try:
                 os.makedirs(self.state_dir, exist_ok=True)
                 tmp = os.path.join(self.state_dir, "contained-cache.json.tmp.%d" % os.getpid())
@@ -302,7 +309,7 @@ class Source:
                                 "a queue note or a ledger line is no progress" % (n, last[n][1])})
         return sorted(out, key=lambda x: -(x["minutes"] if x["minutes"] is not None else 10 ** 9))
 
-    def unpushed_branches(self, now, lines, open_nums, pr_numbers=None):
+    def unpushed_branches(self, now, lines, open_nums, pr_numbers=None, prs=None):
         """Committed local branches with commits on no remote, older than unpushed_min.
 
         Named by a live queue line, or its open PR (pr_numbers: branch -> PR number) is: a branch item. Named by none: a leftover.
@@ -325,7 +332,8 @@ class Source:
         out = []
         live = [x for x in lines if (m := LINE.match(x)) and m.group(2) != "done"]
         runs = {b: job for b, job, _ in sorted(self.run_starts(), key=lambda r: r[2]) if b}  # newest run of each branch
-        prs = self.open_prs() or []
+        prs = prs or []
+        self._ctx = None
         heads = {p["headRefName"]: p["headRefOid"] for p in prs if p.get("headRefName") and p.get("headRefOid")}
         for b, (sha, ts, own) in mine.items():
             age = int((now.timestamp() - ts) / 60)
@@ -334,7 +342,7 @@ class Source:
             if heads.get(b) == sha:
                 self.sup.append(("head of an open PR at the same commit", "branch:" + b))
                 continue
-            where = self.contained_in(b, sha, prs)
+            where = self.contained_in(sha, prs)
             if where:
                 self.sup.append(("contained in %s" % where, "branch:" + b))
                 continue
@@ -392,6 +400,7 @@ class Source:
 
     def collect(self, now):
         self.sup, items, failed = [], [], []
+        self._cstart, self._cused = None, {}
         lines = self.queue_lines()
         prs = self.open_prs()
         open_nums = None if prs is None else {p["number"] for p in prs}
@@ -399,7 +408,7 @@ class Source:
             failed.append("stale PR check: open PR list unreadable or truncated")
         for name, fn in (("stale PR check", lambda: self.stale_prs(now, prs, lines) if prs is not None else []),
                          ("unpushed branch check", lambda: self.unpushed_branches(
-                             now, lines, open_nums, None if prs is None else {p["headRefName"]: p["number"] for p in prs})),
+                             now, lines, open_nums, None if prs is None else {p["headRefName"]: p["number"] for p in prs}, prs)),
                          ("uncollected run check", lambda: self.uncollected_runs(now)),
                          ("coordinator wait check", lambda: self.coordinator_waits(lines))):
             try:

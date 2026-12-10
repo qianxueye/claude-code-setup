@@ -121,7 +121,7 @@ def gate_suppressions(st, items):
     since = st.get("guard_errors_at", 0)
     for r in rows:
         if r.get("at", 0) > since:
-            suppress("guard exception in %s (the gate refused nothing for that stop)" % r.get("where"), r.get("error"))
+            suppress("guard exception in %s (that stop was not checked)" % r.get("where"), r.get("error"))
     st["guard_errors_at"] = max([since] + [r.get("at", 0) for r in rows])
 
 

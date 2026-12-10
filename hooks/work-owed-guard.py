@@ -431,11 +431,14 @@ def stop_reason(payload, now=None):
         return _error_refusal(payload, e)
 
 
+POST_TIMEOUT_S = 5  # plain configuration: socket timeout of one wake message
+
+
 def _post(sock, text):
     """Write one user message to a session's inbox socket; True when written."""
     try:
         c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        c.settimeout(5)
+        c.settimeout(POST_TIMEOUT_S)
         c.connect(sock)
         c.sendall((json.dumps({"type": "user", "message": {"role": "user", "content": text}}, ensure_ascii=False) + "\n").encode())
         c.close()
