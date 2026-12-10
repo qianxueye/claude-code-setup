@@ -228,14 +228,6 @@ def locked(path: str):
 LOCAL_SSH_ERROR = re.compile(r"No user exists for uid \d+")
 
 
-def run_slot_class(meta: Dict[str, Any]) -> str:
-    """'codex' for a Codex run, else the pi provider name (the model's '<provider>/' prefix)."""
-    model = str(meta.get("model") or "")
-    if (meta.get("engine") or ("pi" if "/" in model else "codex")) == "codex":
-        return "codex"
-    return model.split("/", 1)[0]
-
-
 class Health:
     """Per-node cooldown with doubling backoff, shared by parallel dispatchers through a file lock."""
 
@@ -1035,7 +1027,7 @@ class CodexProvider(Provider):
             runs = self.cl.host_runs_local()
         except (SystemExit, OSError):
             return 0
-        return sum(1 for h, ms in runs.items() if not allow or h in allow for m in ms if run_slot_class(m) == self.slot_class)
+        return sum(1 for h, ms in runs.items() if not allow or h in allow for m in ms if self.cl.run_slot_class(m) == self.slot_class)
 
     def _ssh(self, h: Dict[str, Any], script: str, timeout: int = 60, stdin_extra: bytes = b"") -> Any:
         host = h.get("host") or self.fresh("host_cfg", h["node"])
