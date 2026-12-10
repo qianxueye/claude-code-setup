@@ -39,7 +39,7 @@
 ### 派工给 Codex `tools/` 和 `skills/`
 - `codex-local.py`：把任务派给本机或 SSH 节点上的 Codex，之后收报告、提交改动。
   - 每次派工在开始和结束时各写一条运行上报到 `INFLIGHT_EVENTS_DIR`（默认 `~/.cache/inflight/events`），供 inflight 看板的采集器读取；写入失败不影响派工。
-  - 归属与交接：`run` 把 `--owner`（会话 id 或欠账守卫角色表里的角色）或 `CLAUDE_CODE_SESSION_ID` 记入 run-meta 的 `owner`。`handoff <任务> --repo <键> --to <新 owner> --reason <原因>` 追加 `HANDOFFS.jsonl` 并写 `CLAIMED`。`report` 发现运行属于别的会话时，没有 `ENFORCE-ON` 只警告，有则拒绝。角色表和 `ENFORCE-ON` 取自欠账守卫配置的 `state_dir`（`WORK_OWED_CONFIG`，默认 `~/.claude/work-owed`），可用 `CODEX_LOCAL_ROLES_FILE`、`CODEX_LOCAL_ENFORCE_FILE` 覆盖。`retire --stopped` 写 `STOPPED`（有意停止）而不是 `RETIRED`。
+  - 归属与交接：`run` 把 `--owner`（会话 id 或欠账守卫角色表里的角色）或 `CLAUDE_CODE_SESSION_ID` 记入 run-meta 的 `owner`。`handoff <任务> --repo <键> --to <新 owner> --reason <原因>` 追加 `HANDOFFS.jsonl` 并写 `CLAIMED`。运行的 owner 以 `CLAIMED` 第一行为准，没有 `CLAIMED` 时取 run-meta 的 `owner`。`report` 只允许 owner 的会话执行，`handoff` 另外允许欠账守卫 `fallback_role`（默认 `coordinator`）的会话执行；调用方不是这些会话或没有 `CLAUDE_CODE_SESSION_ID` 时，没有 `ENFORCE-ON` 只警告，有则拒绝。角色表和 `ENFORCE-ON` 取自欠账守卫配置的 `state_dir`（`WORK_OWED_CONFIG`，默认 `~/.claude/work-owed`），可用 `CODEX_LOCAL_ROLES_FILE`、`CODEX_LOCAL_ENFORCE_FILE` 覆盖。`retire --stopped` 写 `STOPPED`（有意停止）而不是 `RETIRED`。
   - 收取后清理：`report` 收取或 `retire` 之后，对已结束且已收取的运行，停掉本机 `pg_ctl` 并删除 `pg` 目录；节点运行则先把运行目录顶层的小文件（小于 20 MB，不含 `pid`）复制到 `<运行目录>/node-files`，再在节点上复核 pid 和进程表后删除远端目录。复制或删除失败时推迟清理。`CODEX_LOCAL_RETENTION_H`（默认 24）只在调用方传入当前时间时才限制清理，`report` 和 `retire` 不传，所以收取后立即清理。
   - 状态：`<任务>.prev-<时间>` 旧运行目录不进状态和上报扫描；节点上的运行目录消失且记录的 pid 已不在时，状态为 `lost`。
   - 节点主机条目新增字段 `os`（`darwin` 或 `linux`，默认 `darwin`）、`enabled`（默认 `true`）、`note`；`enabled` 为 `false` 的节点不进状态、刷新和额度轮询，`run --host` 拒绝使用它。`--web` 需要 `darwin` 节点。

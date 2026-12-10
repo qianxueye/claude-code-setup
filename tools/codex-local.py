@@ -1347,14 +1347,20 @@ def launcher_failure_lines(task: str, tdir: str, wt: str) -> List[str]:
     return out
 
 
-def _work_owed_state_dir() -> str:
-    """State directory of the work-owed guard: state_dir of WORK_OWED_CONFIG, else ~/.claude/work-owed."""
+def _work_owed_config() -> Dict[str, Any]:
+    """The work-owed guard's config (WORK_OWED_CONFIG, else ~/.claude/work-owed/config.json); empty when unreadable."""
     path = os.environ.get("WORK_OWED_CONFIG") or os.path.expanduser("~/.claude/work-owed/config.json")
     try:
         with open(path, encoding="utf-8") as f:
-            return os.path.expanduser(json.load(f).get("state_dir") or "~/.claude/work-owed")
-    except (OSError, ValueError, AttributeError):
-        return os.path.expanduser("~/.claude/work-owed")
+            got = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def _work_owed_state_dir() -> str:
+    """State directory of the work-owed guard: state_dir of WORK_OWED_CONFIG, else ~/.claude/work-owed."""
+    return os.path.expanduser(_work_owed_config().get("state_dir") or "~/.claude/work-owed")
 
 
 def roles_path() -> str:
@@ -1381,12 +1387,41 @@ def owner_session(owner: str) -> str:
     return (ent.get("session") if isinstance(ent, dict) else None) or owner
 
 
+def effective_owner(tdir: str, meta: Cfg) -> str:
+    """Owner of a run: the first line of CLAIMED, else run-meta's owner."""
+    try:
+        with open(os.path.join(tdir, "CLAIMED"), encoding="utf-8") as f:
+            claim = (f.read().strip().splitlines() or [""])[0].strip()
+    except OSError:
+        claim = ""
+    return claim or meta.get("owner") or ""
+
+
+def check_owner(task: str, repo: str, tdir: str, meta: Cfg, action: str, coordinator: bool = False) -> str:
+    """Refuse (with ENFORCE-ON, else warn) a caller that is not the run's owner; returns the effective owner.
+
+    With coordinator, the session of the work-owed fallback_role (default coordinator) is also allowed.
+    """
+    owner, me = effective_owner(tdir, meta), os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    allowed = {owner_session(owner)} if owner else set()
+    if coordinator:
+        allowed.add(owner_session(_work_owed_config().get("fallback_role") or "coordinator"))
+    if not owner or (me and me in allowed):
+        return owner
+    if not os.path.exists(enforce_path()):
+        print("warn: run %s is owned by %s, not this session; once enforcement is on this %s is refused" % (task, owner, action))
+        return owner
+    die("run %s is owned by %s, not this session (%s); next: %s it in the owner's session, or have the owner or coordinator record "
+        "a hand-off: codex-local.py handoff %s --repo %s --to <owner> --reason TEXT" % (task, owner, me or "no CLAUDE_CODE_SESSION_ID", action, task, repo))
+    return owner
+
+
 def cmd_handoff(a: argparse.Namespace) -> None:
     _cfg, tdir, _ = task_paths(a.repo, a.task)
     meta = load_meta(tdir)
     if not meta:
         die("%s has no run-meta.json; next: check the task name" % tdir)
-    prev = meta.get("owner") or meta.get("claude_session") or ""
+    prev = check_owner(a.task, a.repo, tdir, meta, "handoff", coordinator=True) or meta.get("claude_session") or ""
     at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     meta["owner"] = a.to
     save_meta(tdir, meta)
@@ -1404,18 +1439,7 @@ def cmd_report(a: argparse.Namespace) -> None:
         state = "task file exists, not started" if os.path.exists(tfile) else "no task file either"
         die("%s does not exist (%s); next: codex-local.py run %s --repo %s ..." % (tdir, state, a.task, a.repo))
     meta = load_meta(tdir)
-    me, owner = os.environ.get("CLAUDE_CODE_SESSION_ID", ""), meta.get("owner") or ""
-    try:
-        with open(os.path.join(tdir, "CLAIMED"), encoding="utf-8") as f:
-            claim = (f.read().strip().splitlines() or [""])[0].strip()
-    except OSError:
-        claim = ""
-    owner = "" if claim and owner_session(claim) == me else owner  # the lane that wrote CLAIMED collects
-    if owner and me and owner_session(owner) != me and not os.path.exists(enforce_path()):
-        print("warn: run %s is owned by %s, not this session; once enforcement is on this collect is refused" % (a.task, owner))
-    elif owner and me and owner_session(owner) != me:
-        die("run %s is owned by %s, not this session (%s); next: collect it in that session, or record a hand-off: "
-            "codex-local.py handoff %s --repo %s --to %s --reason TEXT" % (a.task, owner, me, a.task, a.repo, me))
+    check_owner(a.task, a.repo, tdir, meta, "collect")
     triage = cfg["repo"] is None and meta.get("kind") == "triage"
     cfg = task_config(a, cfg, meta, "triage" if triage else "fix")
     running = runs_for(a.repo, a.task)
