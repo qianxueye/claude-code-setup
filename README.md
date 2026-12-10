@@ -213,14 +213,14 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 
 `source` 指向一个 Python 文件，里面的 `Source(cfg)` 提供：
 
-- `collect(now)`：返回 `{"items": [...], "suppressed": [(规则, 项)], "failed": [采集器名]}`。项含 `id`、`kind`（`run`、`pr`、`branch`、`leftover`、`wait`）、`minutes`、`branch`、`sha`、`pr`、`head`、`draft`、`busy`、`owner_hint`、`route_key`、`next`。返回值可另含 `notices`：`[{"key": ..., "text": ...}]`，写入报告，由唤醒器发给 `fallback_role` 的会话。
+- `collect(now)`：返回 `{"items": [...], "suppressed": [(规则, 项)], "failed": [采集器名]}`。项含 `id`、`kind`（`run`、`pr`、`branch`、`leftover`、`wait`）、`minutes`、`branch`、`sha`、`pr`、`head`、`draft`、`busy`、`owner_hint`、`owner_fallback`（`owner_hint` 没有在线会话时再试的角色）、`route_key`、`next`。返回值可另含 `notices`：`[{"key": ..., "text": ...}]`，写入报告，由唤醒器发给 `fallback_role` 的会话。
 - `pr_state(number)`：`{"state": "OPEN"|"CLOSED", "isDraft", "headRefOid"}`，未知返回 `None`。
 - `branch_tip(branch)`：sha；分支已不存在返回 `""`；未知返回 `None`。
 - `branch_activity(branch)`：最新提交或推送的 epoch 秒，未知返回 `0`。
 
 示例来源读取的队列文件，每行一项：`<id>. [<标记> <目标>] {k=v} <时间> (<角色>): <备注> | <更早的备注>`。标记为 `run`、`wait`、`ask`（等协调者回答）、`later`、`done`；目标是 `#N`（PR）或别的行 id。`{pr=#N}` 记这一项的开放 PR，`{owner=<角色>}` 指定负责人。运行目录 `runs_dir/<名字>/` 里：`run-meta.json` 含 `branch`、`started`、`ended_at`（epoch 秒）；`CLAIMED` 写当前负责人，交接就是改写它；`RETIRED` 或 `STOPPED` 表示这次运行已退役。
 
-没推送的分支按下列顺序确定负责人：分支上最近一次 Codex 运行的负责人（`CLAIMED`，其次 `run-meta.json` 的 `owner`）；点名该分支的队列行，或点名该分支开放 PR（`pr=#N`）的队列行上的 `owner=`；该行最新备注里的角色；`routing`。所以给 PR 分支的队列行写上 `owner=<角色>`，否则这个分支上没推送的提交（例如合并基础分支）被拦下时，按 `routing` 分派。
+没推送的分支按下列顺序确定负责人：分支上最近一次 Codex 运行的负责人（`CLAIMED`，其次 `run-meta.json` 的 `owner`）；点名该分支的队列行，或点名该分支开放 PR（`pr=#N`）的队列行上的 `owner=`；该行最新备注里的角色（`owner=` 的角色没有在线会话时也会试它）；`routing`。PR 关联只认同一仓库的 PR，来自 fork 的同名分支不算；`[later]` 裁定写在 `pr=#N` 队列行上时同样作用于该分支。开放 PR 列表读不到时，没推送分支的检查记为失败，沿用上一次的项。所以给 PR 分支的队列行写上 `owner=<角色>`，否则这个分支上没推送的提交（例如合并基础分支）被拦下时，按 `routing` 分派。
 
 示例来源还做这几件事：没推送的分支若与某个开放 PR 的 head 是同一提交（即使远端跟踪引用没拉取）则搁置；分支的提交全部已在 `base_ref` 或某个开放 PR 的 head 里（用 `git cherry` 判断补丁等价，结果按各 tip 的 sha 缓存在 `state_dir/contained-cache.json`）则不列为没推送或遗留项；停滞 PR 的负责人先取队列行 `{pr=#N}` 花括号里的 `owner=`，再取备注里的角色；最近 `run_start_grace_min` 分钟内有提交、并流入该 PR 的本地分支（PR 的 head 分支、`pr=#N` 队列行点名的分支、PR head 的祖先）使该 PR 被搁置。示例来源没有做的事：不设置 `busy`（守卫支持，来源可自行设置）；`[wait]` 只搁置分支，不搁置 PR；没有心跳、合并队列搁置和运行事件上报。
 
@@ -292,7 +292,7 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 
 ### 就绪
 
-队列文件沿用欠账守卫示例来源的格式（见上文「工作来源接口」），由 `tools/work_sources/gh_queue.py` 读取。候选行只有两类：被 `open --item` 点名、或其 `{pr=#N}` 被 `open --pr` 点名的行；最新备注里的角色等于 `open --lane` 的行。候选行中下列行会被选中：被点名；标记属于 `ready_marks`；`[wait]` 行的依赖都已解决（判断与欠账守卫相同）；`[wait]` 行的每个目标都在本次选中的项或它们的 PR 里。不给 `--item`、`--pr`、`--lane` 时什么都不选。带 `{hold=…}` 的行和标记为 `done`、`later`、`ask` 的行不选。行上的 `{pr=#N}` 指向开放 PR 时，该 PR 的分支直接成为成员。
+队列文件沿用欠账守卫示例来源的格式（见上文「工作来源接口」），由 `tools/work_sources/gh_queue.py` 读取。候选行只有两类：被 `open --item` 点名、或其 `{pr=#N}` 被 `open --pr` 点名的行；最新备注里的角色等于 `open --lane` 的行。候选行中下列行会被选中：被点名；标记属于 `ready_marks`；`[wait]` 行的依赖都已解决（判断与欠账守卫相同）；`[wait]` 行的每个目标都在本次选中的项或它们的 PR 里。不给 `--item`、`--pr`、`--lane` 时什么都不选。`--pr` 给出的编号没有对应的队列行时拒绝，不建波次。带 `{hold=…}` 的行和标记为 `done`、`later`、`ask` 的行不选。行上的 `{pr=#N}` 指向开放 PR 时，该 PR 的分支直接成为成员。
 
 ### 验证命令约定
 

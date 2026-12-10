@@ -178,11 +178,17 @@ def _run_dir(item):
 
 
 def _started_since(path, at):
-    """True when the run's run-meta.json records a start at or after at; the file's mtime is not read."""
+    """True when the run's run-meta.json records a start (epoch or codex-local's ISO-8601 UTC) at or after at; mtime is not read."""
+    meta = _load(path, {})
+    v = meta.get("started") if isinstance(meta, dict) else None
     try:
-        return float((_load(path, {}) or {}).get("started") or 0) >= at
+        t = float(v or 0)
     except (TypeError, ValueError):
-        return False
+        try:
+            t = datetime.datetime.strptime(v, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()
+        except (TypeError, ValueError):
+            return False
+    return t >= at
 
 
 def _claim(item):
@@ -227,7 +233,7 @@ def owner_of(item):
     entry = roles.get(raw)   # one registry snapshot: a registered role keeps its exact spelling (names may hold spaces), anything else is trimmed
     recorded = raw if isinstance(entry, dict) and entry.get("session") else raw.strip()
     # A claim is the recorded hand-off and stands alone (a gone recipient takes the fallback); without one the run-meta owner is next.
-    for label in (_claim(item) or recorded, item.get("owner_hint"), _route(item.get("kind"), key)):
+    for label in (_claim(item) or recorded, item.get("owner_hint"), item.get("owner_fallback"), _route(item.get("kind"), key)):
         sid = _session_of(label, roles)
         if label and sid and sid in live:
             return label

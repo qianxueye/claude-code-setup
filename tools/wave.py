@@ -451,6 +451,9 @@ def cmd_open(a):
     got, items = read_queue()
     src, lines = got if got else (None, [])
     named = list(a.item or []) + [i["id"] for i in items if i.get("pr") in set(a.pr or [])]
+    missing = sorted(set(a.pr or []) - {i.get("pr") for i in items})
+    if missing:
+        raise Refuse("--pr %s: no queue item carries that PR; nothing recorded" % ", ".join("#%d" % n for n in missing), 2)
     sel = triage(src, lines, items, extra=named, exclude=a.exclude or [], lane=a.lane or "") if src else []
     if not src:
         print("wave: no queue_file configured; triage skipped (members join with codex-local run --wave or wave.py add)")
