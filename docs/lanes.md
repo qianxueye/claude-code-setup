@@ -10,7 +10,7 @@
 ## 模型
 
 - 协调者（`coordinator`）：唯一的调度者。填满空闲 worker，处理积压，维护队列，做需要判断的事。它也是 `fallback_role`：没有登记会话的角色，其工作项落到它。
-- lane：只做一类工作，持有一个角色名。同一角色可以有多个编号会话（`collector`、`collector-2`），按路由规则分担。
+- lane：只做一类工作，持有一个角色名。同一角色默认只开一个会话；积压由该 lane 自己的 subagent 分担，不加编号会话（见「lane 的 subagent」）。
 - 登记表 `roles.json`：`{"roles": {"<role>": {"session": "<id>", "at": <epoch>}}}`，位于欠账守卫的 `state_dir`。
 - 路由 `routing`（在 `config.json` 里）：把工作项按类型和匹配文字分给角色。路由里出现、但 `roles.json` 里没有的角色，就是未登记的角色。
 - 欠账守卫（`hooks/work-owed-guard.py`、`tools/work-owed-watch.py`）：读路由和登记表，决定某个会话停下时有没有欠账。
@@ -47,9 +47,32 @@
 ## 项目如何选角色
 
 - 先只开 `coordinator` 和 `closeout`。小项目到此为止。
-- 运行结束后无人收，加 `collector`。收的运行跨多台主机，或积压超过一个会话能处理，再加 `collector-2`，在路由里按主机分开。
+- 运行结束后无人收，加 `collector`。积压多了，不加第二个 collector，由 `collector` 开自己的 subagent 并行收。只有一个会话够不到另一台主机时，才加 `collector-2`，在路由里按主机分开。
 - 派发的 worker 多，加 `codex-manager`。审查意见常有未处理的，加 `review-threads`。节点或 CI 经常出问题，加 `ops-watch`。需要批量整理待办，加 `dispatcher`。
 - 路由里只写已有的角色。新加角色时，同时改路由和建会话；`lane-register.py --check` 会列出遗漏。
+
+## 开几个会话
+
+开工时按下面的分工，默认数量均为纯配置值。
+
+- 协调者 1 个，只派发和汇报。
+- 每个有稳定来源的阶段 1 个 lane：收运行、处理审查线程、收尾。默认 3 个。
+- 每个有自己运行流的独立领域 1 个 lane（例如重构、文档清扫、一个 wave）。没有这样的领域就不开。
+- 会话总数默认为 1 + 3 + 领域数，软上限 8。
+- 只有三种情况开新会话：出现新的独立领域；某个 lane 的上下文用到只剩 10%；用户要求单独运行的工作。其余并行的活交给该 lane 的 subagent。
+- 空闲执行槽位增加的是运行和 subagent，不增加会话。
+
+依据：`rul-directive-2026-12-10-minimum-sessions-per-split`。执行：人工；`lane-register.py --check` 只列出未登记的角色。
+
+## lane 的 subagent
+
+依据：`rul-direction-2026-12-10-lane-backlog-subagents-not-sessions`。
+
+- 开：已结束的运行在同一个 lane 等了超过 10 分钟且不少于 2 个；互相独立的只读检查（文案审查、对照 Fix scope 看 diff）；lane 在本轮就要结果的调查。
+- 不开：写同一个 worktree 的第二个写入者；推送和开 PR；收尾归档。
+- 数量：每个 lane 同时最多 3 个，用带类型的 subagent，努力等级取自 agent 定义。
+- 归属：lane 仍是负责人。subagent 向它汇报，提交、推送和归档都由它做。
+- 数字 2、10 分钟、3 个都是纯配置值。执行：人工。
 
 ## 启动
 
