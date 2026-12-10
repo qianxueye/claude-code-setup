@@ -65,7 +65,7 @@
   - `memory-update` 换正文时必须同时给 `--description`；原说明仍然成立时加 `--keep-description`。`--label` 改链接文字。
   - `records.py check` 会报告没有 description 的索引条目，以及旧格式里残留的说明文字；用 `memory-index --normalize` 改成新格式。
   - `memory-index --check` 在 MEMORY.md 超过字节或行数预算的 80% 时多输出一行 `WARNING`，退出码不变；可以放进每日任务，提前提醒清理索引。
-- 路径默认在家目录下，可用环境变量覆盖：`RECORDS_HOME`（默认 `~/records-store`）、`RECORDS_MEMORY_ROOT`（默认 `~/.claude/projects`）、`RECORDS_DEFAULT_SLUG`（默认由当前目录推出）。写入时要设 `RECORDS_ACTOR`。
+- 路径默认在家目录下，可用环境变量覆盖：`RECORDS_HOME`（默认 `~/records-store`）、`RECORDS_MEMORY_ROOT`（默认 `~/.claude/projects`）、`RECORDS_DEFAULT_SLUG`（默认由当前目录推出）。写入时要设 `RECORDS_ACTOR`。队列任务防重号：`RECORDS_QUEUE_TASKS`（逗号分隔的任务记录 id，默认空，即不检查）列出的记录在 `task-add`/`task-update` 时，若有两行以同一个条目 id 开头就拒绝；行首格式由 `RECORDS_QUEUE_ITEM_RE` 指定（默认 `^(\d+[a-z]?(?:\.\d+)?)\. \[`，第 1 组为条目 id）。
 - 权限：库目录 0700，数据库和 `-wal`/`-shm` 0600，打开已有的库时也会收紧到这个权限；生成的 Markdown 一律是 0400；从旧版本升级后运行一次 `records.py render`，把内容没变的旧文件也收紧到 0400，`check` 会报告仍能被其他用户读取的生成文件。`backup` 先写临时文件并校验，目标已存在时拒绝，不会覆盖。`--dry-run` 和不带 `--apply` 的命令以只读方式打开库，不建库也不迁移。
 
 ### 配置 `config/`
