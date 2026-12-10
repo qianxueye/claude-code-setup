@@ -706,6 +706,12 @@ def compress_error(log: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def volatile_free(compressed: str) -> str:
+    """The error text with only run-to-run noise (durations, memory addresses) masked; every other number stays."""
+    s = re.sub(r"0x[0-9a-fA-F]+", "0xH", compressed)
+    return re.sub(r"\b\d+(\.\d+)?s\b|\(\d+:\d\d:\d\d\)", "T", s)
+
+
 def fingerprint(compressed: str) -> str:
     norm = set()
     for l in compressed.splitlines():
@@ -1460,7 +1466,7 @@ class Dispatcher:
         reuse: Optional[str] = None  # task name whose launch started no run; its record is reused, not left open
         i = 0
         last: Dict[str, Any] = {}
-        vfail: Optional[tuple] = None  # (exact error text, patch hash) of the preceding verify failure of this dispatch
+        vfail: Optional[tuple] = None  # (error text without noise, patch hash) of the preceding verify failure of this dispatch
         while i < len(ladder) and rungs < spec["max_rungs"]:
             rung = ladder[i]
             rungs += 1
@@ -1511,8 +1517,8 @@ class Dispatcher:
                         continue
                     return self.final(st, "handback", "%s: %s" % (res["reason"], res["detail"]), start, res)
                 if res["reason"] == "verify" and (res.get("error") or "").strip():
-                    # the exact error text, not the coarse fingerprint: only a verbatim repeat points at the spec or environment
-                    cur = (res["error"], hashlib.sha256(res["patch_bytes"]).hexdigest())
+                    # not the coarse fingerprint: only the same error, numbers and all, points at the spec or environment
+                    cur = (volatile_free(res["error"]), hashlib.sha256(res["patch_bytes"]).hexdigest())
                     if vfail and vfail[0] == cur[0] and vfail[1] != cur[1]:
                         return self.final(st, "handback", "verify_same_failure: verify failed identically on two different patches (spec or environment fault): %s" % res["detail"], start, res)
                     vfail = cur
