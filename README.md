@@ -15,7 +15,7 @@
 ### Hooks `hooks/`
 - `block-git-stash.py`：拦截 `git stash`，并拦截用补丁复制搬运工作的 `git cherry-pick`、`git am`、`git apply` 和接 `git diff`/`git show` 管道的 `patch`（`--abort`、`--quit`、`--skip`、`--check`、`--stat`、`--numstat`、`--summary` 放行）；应合并原分支。
 - `block-gh-body-path.py`：拦截把文件路径当正文发出的 `gh` 命令，并检查 PR 和 issue 文字是否为中文。
-- `block-record-files.py`：禁止把报告、笔记之类的文字写进临时目录。
+- `block-record-files.py`：禁止把报告、笔记之类的文字写进临时目录。`codex-local.repos.json` 中各仓库根目录下的 `preamble.txt` 除外。
 - `chinese-reply-guard.py`、`chinese-narration-guard.py`：检查回复是否为中文、有没有多余的过程旁白。
 - `require-remote-review.py`、`require-pre-tag-record.py`：合并和打 tag 之前检查远程审查与记录。
 - `subagent-records-context.py`、`project-map-write-guard.sh`：给子 agent 补规则、保护项目地图目录。

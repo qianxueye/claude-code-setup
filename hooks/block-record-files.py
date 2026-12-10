@@ -17,6 +17,19 @@ ROOTS = sorted({
     os.path.realpath(os.path.join(HOME, ".claude", "projects")),
 })
 EXTS = (".md", ".markdown", ".txt", ".text", ".rst", ".adoc")
+REPOS = os.path.join(HOME, ".claude", "tools", "codex-local.repos.json")
+
+
+def preamble_paths():
+    """The one allowed file per codex-local repo home: <home>/preamble.txt, read as executor configuration."""
+    try:
+        with open(REPOS, encoding="utf-8") as f:
+            homes = [r.get("home") for r in json.load(f).values() if isinstance(r, dict)]
+    except (OSError, ValueError, AttributeError):
+        return set()
+    return {os.path.join(os.path.realpath(os.path.expanduser(h)), "preamble.txt") for h in homes if isinstance(h, str)}
+
+
 TRASH = os.path.realpath(os.path.join(HOME, ".Trash"))
 REASON = (
     "Record-like text (reports, surveys, briefs, plans, gate output, notes) goes into the records store, "
@@ -66,6 +79,8 @@ def hits(raw: str, base) -> bool:
         raw = os.path.join(base, raw)
     full = os.path.realpath(raw)
     if full == TRASH or full.startswith(TRASH + "/"):
+        return False
+    if full in preamble_paths():
         return False
     return in_root(full)
 
