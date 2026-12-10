@@ -12,6 +12,7 @@ import fcntl
 import fnmatch
 import hashlib
 import importlib.util
+import io
 import json
 import math
 import os
@@ -979,6 +980,13 @@ class CodexProvider(Provider):
             return False, "Codex models cache unreadable: %s" % e
         if model not in models:
             return False, "model %s not in the Codex models cache" % model
+        if self.engine == "codex" and hasattr(self.cl, "quota_gate"):  # a spent weekly quota skips Codex rungs; pi rungs still run
+            err = io.StringIO()
+            try:
+                with contextlib.redirect_stderr(err):
+                    self.cl.quota_gate(argparse.Namespace(engine="codex", dry_run=False))
+            except SystemExit:
+                return False, (err.getvalue().strip().splitlines() or ["Codex weekly quota gate closed"])[-1]
         return True, ""
 
     slot_class = "codex"
@@ -1070,8 +1078,8 @@ class CodexProvider(Provider):
                 f.write(seed)
             cmd += ["--seed-patch", sfile]
         env = dict(os.environ, CODEX_HOST_LOAD_WAIT_S=str(self.lim["launch_wait_sec"]), RDISPATCH_ID=att["dispatch"])
-        if self.engine == "pi" and self.pcfg.get("slots_per_node") and "--slot-limit" in run_flags():
-            cmd += ["--slot-limit", str(self.pcfg["slots_per_node"])]
+        if "--slot-limit" in run_flags():  # the launcher's slot wait uses the same per-node limit the scheduler admitted on
+            cmd += ["--slot-limit", str(self.slot_limit(host, node))]
         if "--quotes-checked" in run_flags():  # rdispatch checked its own text for 「」; context slices and logs may quote UI text
             cmd += ["--quotes-checked"]
         if "--gate-only" in run_flags():  # the launch gates refuse before the task record is written, so a refusal leaves none behind
