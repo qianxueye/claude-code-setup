@@ -324,6 +324,18 @@ def worktrees(repo_path: str) -> Dict[str, str]:
     return res
 
 
+_LOG_GLOB: Dict[str, Tuple[float, List[str]]] = {}
+
+
+def home_logs(home: str) -> List[str]:
+    """The home directory's *.log files, listed at most once per 10 s so a status pass does not re-glob per run."""
+    now = time.time()
+    hit = _LOG_GLOB.get(home)
+    if hit is None or now - hit[0] > 10:
+        hit = _LOG_GLOB[home] = (now, glob.glob(os.path.join(home, "*.log")))
+    return hit[1]
+
+
 def ended_before(line: str, since: float) -> bool:
     """True when the line's end= stamp is older than `since` (an earlier run under the same task name)."""
     m = re.search(r"(?<!\S)end=(\d+)", line)
@@ -333,7 +345,7 @@ def ended_before(line: str, since: float) -> bool:
 def exit_line(cfg: Cfg, task: str, tdir: str, memo: Optional[Dict[str, Tuple[float, str]]] = None, since: float = 0) -> str:
     pat = re.compile(r"local codex %s (?:exit=\d+|launcher-failed rc=-?\d+)[^\n]*" % re.escape(task))
     best = (-1.0, "")
-    for p in [os.path.join(tdir, "launch.log")] + glob.glob(os.path.join(cfg["home"], "*.log")):
+    for p in [os.path.join(tdir, "launch.log")] + home_logs(cfg["home"]):
         try:
             if os.path.getsize(p) > 1 << 20:
                 continue
@@ -1909,7 +1921,7 @@ def status_runs(now: float, running: List[Dict[str, str]], active_only: bool,
             continue
         for task in names:
             tdir = os.path.join(cfg["home"], task)
-            if not TASK_RE.match(task) or not os.path.isdir(tdir):
+            if not TASK_RE.match(task) or ".prev-" in task or not os.path.isdir(tdir):
                 continue
             act = [r for r in running if (r["repo"], r["task"]) == (repo, task)]
             ev = os.path.join(tdir, "events.jsonl")
@@ -3004,7 +3016,7 @@ def host_runs_local() -> Dict[str, List[Dict[str, Any]]]:
             continue
         for task in names:
             tdir = os.path.join(cfg["home"], task)
-            if not TASK_RE.match(task) or not os.path.isfile(os.path.join(tdir, "run-meta.json")):
+            if not TASK_RE.match(task) or ".prev-" in task or not os.path.isfile(os.path.join(tdir, "run-meta.json")):
                 continue
             meta = load_meta(tdir)
             if not meta.get("host") or not meta.get("remote_dir"):
@@ -3360,7 +3372,7 @@ def _ended_unclaimed_runs(cfg: Cfg, repo: str, since_h: float) -> List[Tuple[str
     cutoff = time.time() - since_h * 3600
     for task in sorted(os.listdir(cfg["home"])):
         tdir = os.path.join(cfg["home"], task)
-        if any(os.path.exists(os.path.join(tdir, m)) for m in RUN_MARKERS):
+        if ".prev-" in task or any(os.path.exists(os.path.join(tdir, m)) for m in RUN_MARKERS):
             continue
         meta = load_meta(tdir)
         try:
