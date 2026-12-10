@@ -27,6 +27,8 @@ Terms
 - PRs are split by type of change (for example test slimming, refactor, defect fix, feature, documentation; the overlay may name its own list): group small items of one type and one area (default 3 to 5, plain configuration) into one run and one PR; items of different types never share a PR (rul-directive-2026-12-08-general-gates-no-domain-lists). [manual]
 - Route by complexity, never by the area a task touches: mechanical work (a verified tool or an explicit edit list) to the cheap tier, specified work with explicit steps to the standard tier, work the executor must design or judge (ambiguous requirements, cross-module invariants, concurrency) to the strong tier (rul-directive-2026-12-08-model-by-complexity). The overlay names agents and models. [manual]
 - A coding run on a build node may go through `rdispatch.py run` with a spec on stdin (goal, allowed_write_paths, verify_cmd, base, branch): it checks the write-path whitelist, the diff cap and the verify command itself, repairs, moves across nodes and models, and returns a short receipt. Wave members keep `codex-local.py run --wave`. [rdispatch.py, remote-dispatch-guard]
+- Executor choice: a dispatch sets the rdispatch difficulty with a one-sentence reason and leaves `provider` unset, so the configured level ladder picks the model. A provider pin at or below `provider_reason_max_level` needs a reason specific to that task; a design record names no executor; rdispatch never raises a run's level by review round. [rdispatch.py: refuses such a pin without `provider_reason`]
+- Codex launch facts: launch `codex-local.py` with `LANG=en_US.UTF-8` (unset, `initdb` fails with "invalid locale"); a run directory made by hand blocks the launch ("already holds a run"), so let codex-local create run directories. [manual]
 - The advisor follows its default consultation timing (the tool's own guidance) until the Owner arranges otherwise (rul-directive-2026-12-08-general-gates-no-domain-lists). [manual]
 - Every Agent, SendMessage and Workflow call carries the dispatch-hygiene block (waiting and looping branches, these rules). [pre-dispatch hook]
 - A brief that starts a lane session carries a `<marker>: <role>` line so the stop guard and the waker route to that session. [role-autoregister]
@@ -35,35 +37,38 @@ Terms
 Every brief states:
 - the exact clone or worktree path (never a sibling's), the base ref, and the live state to re-verify first;
 - a `Fix scope:` line per defect, the files it may change, and the files it must not change;
-- checks: the red proof and the named test ids or files, never whole directories;
+- checks: the existing test ids or files the change touches, never whole directories; no new test unless the Owner approved it;
 - commit rules (below), and whether this dispatch publishes; no background waits, so an executor that would wait on CI reports back;
 - never `stray-procs.sh --kill`; run `stray-procs.sh <own worktree>` before reporting;
-- output: changed files with file:line, exact commands and counts, red proof, pins to re-record, what was not done.
+- infrastructure behaviour a finding or design needs (transport, TLS, proxy, retries, parsing, scheduling): the existing dependency, the stdlib or a mature maintained library to use, or the one-line reason for writing it by hand. [manual]
+- output: changed files with file:line, exact commands and counts, how the defect was reproduced, pins to re-record, what was not done.
 [codex-local.py templates and the Codex AGENTS.md for Codex; manual for subagent briefs]
 
 ## 2. Work
 
 - One writer per clone or worktree; a parallel verifier gets its own `git worktree add`. Check that no live agent owns a worktree before dispatching into it. [manual]
 - Branch fresh from the current default branch; never reuse a merged branch. [block-git-stash: report (logs new branches)]
-- Never `git stash`; never move work between trees by copying files; merge or cherry-pick the branch instead. [block-git-stash]
-- Commit each coherent step; a regression test and its fix are one commit; a rollback is one revert commit. Red-proof output goes in the report and the PR body. [manual]
+- Never `git stash`; never move work between trees by copying files or patches (`cherry-pick`, `am`, `apply`); merge the branch instead. [block-git-stash]
+- Commit each coherent step; a rollback is one revert commit. How the defect was reproduced goes in the report and the PR body. [manual]
 - Commit early (about 40 tool calls to the first commit is a sizing signal). An executor at its turn limit is still alive: never take over its worktree. [manual]
 - No base merge during the work; the single base merge belongs to the land step. [manual; main-merge-guard refuses a second one]
-- A wave member works unpushed: red proof and targeted tests on a build node, no PR and no base merge until the wave closes. [wave.py]
+- A wave member works unpushed: targeted existing tests on a build node, no PR and no base merge until the wave closes. [wave.py]
 - Never compute or edit hash pins (fingerprints, prompt hashes, identity pins, generated manifests) during the work; list them as `pins to re-record`. [codex-local.py fix template]
-- Red proof first on the unchanged code; then run only added or changed tests and files that import changed code, on a build node. [node-check.py]
+- Add no test by default: what real work can verify is let through, and existing tests stay the gate. A change that needs a new test asks the Owner first, with the reason. [manual]
+- Run only the existing tests of changed files and of files that import changed code, on a build node. [node-check.py]
 - Never run whole directories or the full suite before the merge queue; the batch gate runs the full suite. [manual]
 - Each kind of verification runs once per final head; reuse a pass for unchanged behaviour. [manual]
 - Run tests in the foreground with a timeout; no background jobs, no wait loops. [manual]
 - Every retry is bounded: a fixed count, short waits then long waits, then a named end state. [manual]
-- Change only what each defect needs: one named red-proof test per defect, delete code a fix replaces; a PR under review takes no new scope. [manual]
+- Change only what each defect needs, delete code a fix replaces; a PR under review takes no new scope. [manual]
+- Where a choice may have several options in future (provider, runner, model, count, path), read a variable or configuration instead of writing a literal. [manual]
 
 ## 3. Collect
 
 - Collect each ended run in the turn it ends (read the report, compare the diff with the brief's Fix scope, commit), then refill the slot. [stale-work-watch.py: report]
 - An accepted rdispatch patch is already applied to the branch's local worktree: review and commit it like a collected run. A handback (exit 3) belongs to the dispatching session: take it over, then `rdispatch.py ack <id>`; `rdispatch.py reap` closes a dispatch whose dispatcher process is gone. [remote-dispatch-guard: Stop]
 - Every open line of work has a wake (a run's completion notice, a Monitor, the board tick); give a line with no wake one before the turn ends. [manual]
-- An executor's claim counts only with commands and result counts; verify the diff and the red proof yourself. [manual]
+- An executor's claim counts only with commands and result counts; verify the diff and the reproduction yourself. [manual]
 - Tracking counts Claude subagent and session work as well as Codex runs, matched by branch ancestry and patch-id against pushed PR heads and the default branch. [stale-work-watch.py, codex-local.py auto-collect]
 - Retire a run as soon as its work is in a pushed PR, so the board never shows it as waiting. [collect-to-pr.py --retire, codex-local.py auto-collect]
 
@@ -91,9 +96,9 @@ Every brief states:
 - A review verdict counts only when its marker names the exact head. [require-remote-review]
 - The first review covers the whole diff; later reviews cover only the delta since the last reviewed head (conflict resolutions included, merged base commits excluded). [manual]
 - Read both channels, inline threads and the summary comment; one connector's silence clears only that connector. [manual]
-- Classify each finding: introduced by or coupled to the PR, fixed in place; independent and pre-existing, tracked separately. The overlay may narrow in-place fixes. [manual]
-- Answer every finding in its own thread (fixed with commit and test, own follow-up PR, deferred record, or rejected with a checked reason), then resolve it. [merge queue: skips unresolved threads]
-- A finding closes only with file:line at a named commit and its covering test. [records.py: deferred closure fields]
+- Classify each finding: introduced by or coupled to the PR, fixed in place; independent and pre-existing, tracked separately. P0 and P1 block the merge until answered; P2 and P3 are fixed in place only when they would affect the project's operation (a running service, the gate, deploy or data), otherwise deferred. The overlay may narrow in-place fixes. [merge queue; manual]
+- Answer every finding in its own thread (fixed with its commit, own follow-up PR, deferred record, or rejected with a checked reason), then resolve it. [merge queue: skips unresolved threads]
+- A finding closes only with file:line at a named commit, plus its covering test where one exists or how real work verified it. [records.py: deferred closure fields]
 - Before sending a red-check fix, read the review of the same head and put its findings into that push. [manual]
 - Delete review-bot comments that are only quota notices; never delete a finding, a status summary or a human comment. [manual]
 - Where a repository has no remote reviewer, the overlay names the local review; the reviewer reads only the diff and reuses the implementer's test evidence. [manual]
@@ -111,6 +116,7 @@ Every brief states:
 - Prove a hand-resolved conflict keeps both sides (`git show :2:<path>` and `:3:<path>`), and add importers of hand-resolved files to the land test set. [manual]
 - Never push to a PR that is a member of a running batch. [pre-push hook: fails open when the queue state is unreadable]
 - A migration number already used on the default branch refuses the push. [pre-push hook]
+- Open branches that take the same next migration number name the shared chain in each queue line; the later merger re-chains inside its land merge commit. [manual; the pre-push hook sees only numbers already on the default branch]
 - A wave lands its members together at close. The close rule: every member run has ended, or a fixed time after the wave opened (default 4 h, plain configuration); runs still going at the deadline are left out and continue under the normal rules. [wave.py]
 - `wave.py close` merges the base into each migration member and renumbers its migrations onto its chain parent, merges every member onto the base in one integration branch (migration members first, in chain order), regenerates generated files once and records the integration head; `--dry-run` shows the order, the renumbering plan and every conflict without writing anything. [wave.py]
 
@@ -144,6 +150,7 @@ Every brief states:
 - A handoff at context exhaustion or a budget stop is a task record with live PR, branch and run state. [manual]
 - Standing rules live in records, are cited from CLAUDE.md or this file and are enforced by a tool or hook; memory holds no copy. [manual]
 - Every status statement (PR state, counts, estimates) comes from a command run in the same turn. [manual]
+- Task records are created only with `records.py task-add --id <id> --body-file -` and changed with `task-update --replace OLD NEW` or `--body-file -`; there is no `--append`, and `add task` is refused. [records.py]
 
 ## Project overlay
 
