@@ -1024,10 +1024,12 @@ class CodexProvider(Provider):
     def live_count(self) -> int:
         allow = (self.cfg["providers"].get(self.name) or {}).get("nodes") or []
         try:
-            runs = self.cl.host_runs_local()
+            self.cl.refresh_hosts()  # records the exits of detached runs, which have no local exit line yet
+            runs, seen = self.cl.host_runs_local(), self.cl.load_host_cache()["hosts"]
         except (SystemExit, OSError):
             return 0
-        return sum(1 for h, ms in runs.items() if not allow or h in allow for m in ms if self.cl.run_slot_class(m) == self.slot_class)
+        return sum(1 for h, ms in runs.items() if not allow or h in allow for m in ms if self.cl.run_slot_class(m) == self.slot_class
+                   and not self.cl.same_run_ended(((seen.get(h) or {}).get("runs") or {}).get(m["remote_dir"]) or {}, m.get("pid")))
 
     def _ssh(self, h: Dict[str, Any], script: str, timeout: int = 60, stdin_extra: bytes = b"") -> Any:
         host = h.get("host") or self.fresh("host_cfg", h["node"])
@@ -1142,11 +1144,13 @@ class CodexProvider(Provider):
             "[ -e %s.go ] && echo GO" % g,
             "echo \"STEPS $(grep -cE %s %s/events.jsonl 2>/dev/null)\"" % (shlex.quote(STEP_RE), d),
             "echo \"IDLE $(python3 -c %s %s/events.jsonl %s/pi-events.jsonl 2>/dev/null)\"" % (shlex.quote(IDLE_PY), d, d),
-            # DIFF only when a git checkout and the base commit resolve; no line disables the idle abort for this poll
+            # DIFF only when the checkout, base commit and every untracked file read cleanly; no line disables the idle abort for this poll
             "r=''; for x in %s/src/%s %s/src/*/; do [ -e \"$x/.git\" ] && { r=$x; break; }; done; "
             "[ -n \"$r\" ] && git -C \"$r\" rev-parse -q --verify %s^{commit} >/dev/null 2>&1 && "
-            "echo \"DIFF $( { git -C \"$r\" diff --binary %s; cd \"$r\" && git ls-files -o --exclude-standard | sort | xargs -I{} cksum {}; } 2>/dev/null | cksum)\"" % (
+            "s=$(set -o pipefail; { git -C \"$r\" diff --binary %s && cd \"$r\" && git ls-files -z -o --exclude-standard | sort -z | xargs -0 cksum; } 2>/dev/null | cksum) && "
+            "echo \"DIFF $s\"" % (
                 d, shlex.quote(h["repo_dir"] or "") if h.get("repo_dir") else "__none__", d, shlex.quote(h["base_sha"]), shlex.quote(h["base_sha"])),
+            "true",
         ]) + "\n"
         r = self._ssh(h, script, timeout=30)
         if r.returncode:
@@ -1158,9 +1162,9 @@ class CodexProvider(Provider):
         h["steps"] = int(m.group(1)) if m else h.get("steps", 0)
         m = re.search(r"^IDLE (\d+)", out, re.M)
         h["idle_s"] = int(m.group(1)) if m else None
-        m = re.search(r"^DIFF (\d+ \d+)$", out, re.M)
-        if m and m.group(1) != h.get("diff_sig"):
-            h["diff_sig"], h["diff_at"] = m.group(1), time.time()
+        diff = re.search(r"^DIFF (\d+ \d+)$", out, re.M)
+        if diff and diff.group(1) != h.get("diff_sig"):
+            h["diff_sig"], h["diff_at"] = diff.group(1), time.time()
         ex = re.search(r"^EXIT (.*)$", out, re.M)
         line = ex.group(1).strip() if ex else ""
         if "MISSING" in out.split():
@@ -1176,7 +1180,7 @@ class CodexProvider(Provider):
             if h["dead"] >= 2:
                 return {"phase": "exited", "steps": h["steps"], "exit_code": None, "exit_line": "ended without an exit-status file"}
         return {"phase": "running", "steps": h["steps"], "idle_s": h.get("idle_s"),
-                "diff_idle_s": time.time() - h["diff_at"] if h.get("diff_at") else 0}
+                "diff_idle_s": time.time() - h["diff_at"] if diff and h.get("diff_at") else 0}
 
     def abort(self, h: Dict[str, Any], reason: str) -> None:
         d, g = h["rdir"], h["gate"]
@@ -1448,7 +1452,6 @@ class Dispatcher:
         reuse: Optional[str] = None  # task name whose launch started no run; its record is reused, not left open
         i = 0
         last: Dict[str, Any] = {}
-        vfail: Optional[tuple] = None  # (fingerprint, patch hash) of the preceding verify failure of this dispatch
         while i < len(ladder) and rungs < spec["max_rungs"]:
             rung = ladder[i]
             rungs += 1
@@ -1498,13 +1501,6 @@ class Dispatcher:
                         seed, error, kind = res["patch_bytes"], res["error"], res["reason"]
                         continue
                     return self.final(st, "handback", "%s: %s" % (res["reason"], res["detail"]), start, res)
-                if res["reason"] == "verify":
-                    cur = (res["fingerprint"], hashlib.sha256(res["patch_bytes"]).hexdigest())
-                    if vfail and vfail[0] == cur[0] and vfail[1] != cur[1]:
-                        return self.final(st, "handback", "verify_same_failure: verify failed identically on two different patches (spec or environment fault): %s" % res["detail"], start, res)
-                    vfail = cur
-                else:
-                    vfail = None
                 if res["reason"] == "verify" and repairs < rs["repair_rounds"]:
                     if prev_fp is not None and res["fingerprint"] == prev_fp:
                         res["note"] = st["attempts"][-1]["note"] = "same error fingerprint twice; repairs stopped"
@@ -1542,18 +1538,18 @@ class Dispatcher:
         with open(os.path.join(logdir, "task-body.log"), "w", encoding="utf-8") as f:
             f.write(body)
         cands = prov.nodes(spec["repo"])
-        if not cands and any(self.providers[q].nodes(spec["repo"]) for q in peers or [] if q in self.providers):
-            res.update(outcome="infra", reason="no_capacity", detail="no usable node; a balance-group peer has one", retry_node=False, wall=0)
-            return res
-        if not cands:
-            waited = 0.0
-            while not cands and waited < self.lim["no_capacity_wait_sec"]:
-                self.sleep(self.lim["poll_sec"] * 3)
-                waited += self.lim["poll_sec"] * 3
-                cands = prov.nodes(spec["repo"])
-            if not cands:
+        waited = 0.0
+        while not cands:
+            if any(self.providers[q].nodes(spec["repo"]) for q in peers or [] if q in self.providers):
+                res.update(outcome="infra", reason="no_capacity", detail="no usable node; a balance-group peer has one", retry_node=False,
+                           wall=int(self.clock() - t0))
+                return res
+            if waited >= self.lim["no_capacity_wait_sec"]:
                 res.update(outcome="infra", reason="no_capacity", detail="no healthy node", retry_node=False, wall=int(self.clock() - t0))
                 return res
+            self.sleep(self.lim["poll_sec"] * 3)
+            waited += self.lim["poll_sec"] * 3
+            cands = prov.nodes(spec["repo"])
         node = cands[0][0]
         res["node"] = node
         h: Dict[str, Any] = {}
@@ -1574,7 +1570,7 @@ class Dispatcher:
         """Watch a launched run through gate, verify and integrity to its result; `collect` resumes here for a gone dispatcher."""
         logdir = res["logdir"]
         try:
-            aborted = ""
+            aborted, idle_for = "", 0.0
             check: Optional[Dict[str, Any]] = None
             patch = b""
             while True:
@@ -1590,7 +1586,7 @@ class Dispatcher:
                     elif p["phase"] != "exited" and self.clock() > deadline:
                         aborted = "timeout"
                     elif p["phase"] == "running" and p.get("diff_idle_s", 0) > 60 * (((self.cfg["providers"].get(res["provider"]) or {}).get("limits") or {}).get("idle_abort_min") or self.lim["idle_abort_min"]):
-                        aborted = "idle"
+                        aborted, idle_for = "idle", p["diff_idle_s"]
                     if aborted and p["phase"] != "exited":
                         prov.abort(h, aborted)
                 if p["phase"] == "gate" and not aborted:
@@ -1614,7 +1610,7 @@ class Dispatcher:
             if aborted:
                 patch = prov.fetch_patch(h)
                 res.update(outcome="fail", reason=aborted, detail="stopped after %s" % (
-                    "%d s" % spec["timeout_sec"] if aborted == "timeout" else "no diff change for %d s" % p["diff_idle_s"] if aborted == "idle" else "%d tool steps" % spec["max_turns"]))
+                    "%d s" % spec["timeout_sec"] if aborted == "timeout" else "no diff change for %d s" % idle_for if aborted == "idle" else "%d tool steps" % spec["max_turns"]))
                 return self.close_fail(prov, h, res, patch, logdir, t0)
             kind = prov.exit_class(h, p)
             if kind:
@@ -1709,6 +1705,8 @@ class Dispatcher:
         rep, problem = check_report(text)
         if problem and (text is None or not self.report_parses(text)):
             rep, problem = synth_report(spec, res), ""  # every check rdispatch runs itself has passed; only the executor's report is absent
+            if text is not None:
+                os.replace(os.path.join(res["logdir"], "report.json"), os.path.join(res["logdir"], "report.executor.json"))
             with open(os.path.join(res["logdir"], "report.json"), "w", encoding="utf-8") as f:
                 json.dump(rep, f, ensure_ascii=False, indent=1)
         if problem:
