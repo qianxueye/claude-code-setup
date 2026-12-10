@@ -2066,7 +2066,8 @@ def quota_gate(a: argparse.Namespace) -> None:
     if getattr(a, "engine", "codex") != "codex" or getattr(a, "dry_run", False):
         return
     try:
-        used = quota_check(time.time())["last"]["used_percent"]
+        last = quota_check(time.time())["last"]
+        used, resets = last["used_percent"], last.get("resets_at")
     except Exception as e:  # fail open: the quota is a courtesy gate, not a launch dependency
         try:
             os.makedirs(STATUS_CACHE, exist_ok=True)
@@ -2075,6 +2076,8 @@ def quota_gate(a: argparse.Namespace) -> None:
         except OSError:
             pass
         return
+    if isinstance(resets, (int, float)) and resets <= time.time():
+        return  # the reading's window has ended, so its usage says nothing about the current one
     if used >= QUOTA_GATE_PCT:
         # Past the weekly gate, credits carry the run until spent.
         try:
@@ -3137,9 +3140,9 @@ HOST_LOAD_POLL_S = int(os.environ.get("CODEX_HOST_LOAD_POLL_S") or 20)  # plain 
 HOST_LOCK_EXTRA_S = 960  # plain configuration: a launch queued on the host lock outwaits the holder's wait, ship and start
 
 
-def wait_for_host_load(name: str, h: Cfg) -> None:
-    """Block while the host's 1-minute load is at or above its core count; die naming the load after HOST_LOAD_WAIT_S."""
-    deadline = time.time() + HOST_LOAD_WAIT_S
+def wait_for_host_load(name: str, h: Cfg, deadline: Optional[float] = None) -> None:
+    """Block while the host's 1-minute load is at or above its core count; die naming the load after the deadline."""
+    deadline = time.time() + HOST_LOAD_WAIT_S if deadline is None else deadline
     while True:
         r = ssh_run(h, "uptime; sysctl -n hw.ncpu 2>/dev/null || nproc", timeout=20)
         text = ssh_text(r) if r.returncode == 0 else ""
@@ -3199,8 +3202,9 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
         die("host %s is disabled; next: set \"enabled\": true in %s, or pick another host" % (a.host, HOSTS_PATH))
     if getattr(a, "web", False) and h.get("os") == "linux":
         die("--web needs a darwin build node; next: pick a darwin host, or drop --web")
+    wait_until = time.time() + HOST_LOAD_WAIT_S  # one budget for the load and the slot waits
     if not a.dry_run:
-        wait_for_host_load(a.host, h)
+        wait_for_host_load(a.host, h, wait_until)
     repo_dir = os.path.basename(cfg["repo"])
     if os.path.exists(os.path.join(tdir, "events.jsonl")) or load_meta(tdir).get("host"):
         die("%s already holds a run; next: use a new task name such as %s-fix1" % (tdir, a.task))
@@ -3253,7 +3257,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
         rdir = "%s/%s" % (remote_path(h["work_root"], home).rstrip("/"), a.task)
         pi = getattr(a, "engine", "codex") == "pi"
         slot_class = str(a.model).split("/", 1)[0] if pi else "codex"
-        limit = (getattr(a, "slot_limit", None) or h["max_runs"]) if pi else h["max_runs"]
+        limit = getattr(a, "slot_limit", None) or h["max_runs"]
 
         def active() -> Tuple[int, str]:
             alive = [d for d, r in info["runs"].items() if r["alive"] and not r["exit"]]
@@ -3275,7 +3279,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
                 if r.returncode == 0:
                     info = parse_probe(ssh_text(r))
                 return active()
-            wait_for_free_slot(a.host, limit, count, time.time() + HOST_LOAD_WAIT_S, slot_class if pi else "Codex")
+            wait_for_free_slot(a.host, limit, count, wait_until, slot_class if pi else "Codex")
         if rdir in info["runs"]:
             die("%s on %s already holds a run; next: use a new task name" % (rdir, a.host))
         rec_mod.render_task(rec)
@@ -3321,6 +3325,8 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
                 "owner": run_owner(a), "started": started}
         if requested_sha != base_sha:
             meta["requested_base_sha"] = requested_sha
+        if merge_sha:
+            meta["merge_sha"] = merge_sha
         if gated:
             meta.update(gate_dir=gate_dir(h, home), run_sh_sha256=hashlib.sha256(script.encode("utf-8")).hexdigest(),
                         verify=bool(gated.get("verify.sh")), seeded=bool(gated.get("seed.patch")))
@@ -3347,7 +3353,8 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
                     setup.append("git -C %s fetch -q ../../bundles/%s.bundle refs/codex-local/%s-merge:refs/codex/merge-target"
                                  % (d, shlex.quote(name), tag))
                     setup.append("git -C %s -c user.name=codex -c user.email=codex@localhost -c commit.gpgsign=false merge --no-edit "
-                                 "refs/codex/merge-target > merge.log 2>&1 || true" % d)
+                                 "refs/codex/merge-target > merge.log 2>&1 || git -C %s rev-parse -q --verify MERGE_HEAD >/dev/null "
+                                 "|| { cat merge.log >&2; exit 1; }" % (d, d))
             else:
                 setup.append("git -c advice.detachedHead=false -C %s checkout -q --detach %s" % (d, sha))
         if "verify.sh" in gated:
@@ -3512,6 +3519,13 @@ def apply_node_patch(h: Cfg, a: argparse.Namespace, cfg: Cfg, tdir: str, meta: D
         die("git apply failed in %s: %s; the worktree was reset and the patch kept at %s" % (wt, trunc(ap.stderr), pfile))
     if "--3way" in way:
         git(wt, "reset", "-q")
+    target = meta.get("merge_sha")
+    if target and git(wt, "merge-base", "--is-ancestor", target, head).returncode:
+        # The node merged target: leave the worktree mid-merge so the next commit records it as a parent.
+        for name, text in (("MERGE_HEAD", target), ("MERGE_MSG", "Merge %s" % target)):
+            path = git(wt, "rev-parse", "--git-path", name).stdout.strip()
+            with open(os.path.join(wt, path), "w", encoding="utf-8") as f:
+                f.write(text + "\n")
     meta["patch_applied"] = digest
     save_meta(tdir, meta)
     print("applied node patch %s to %s" % (pfile, wt))
@@ -4065,7 +4079,7 @@ def main() -> None:
     p.add_argument("--force", action="store_true", help="start even when %d runs are active" % SLOTS)
     p.add_argument("--dry-run", action="store_true", help="validate and print the launcher command; write nothing")
     p.add_argument("--host", help="run on this build node from %s instead of this Mac" % HOSTS_PATH)
-    p.add_argument("--slot-limit", type=int, help="with --engine pi: runs of this provider allowed at once on the host (default the host's max_runs)")
+    p.add_argument("--slot-limit", type=int, help="runs of this launch's slot class (Codex, or the pi provider) allowed at once on the host (default the host's max_runs)")
     p.add_argument("--merge-ref", help="with --host: sha or ref (e.g. origin/main) also shipped and merged on the node from refs/codex/merge-target")
     p.add_argument("--sibling", action="append", help="with --host: <dir-name>@<sha> of a repo under %s shipped next to the checkout, repeatable" % SIBLING_ROOT)
     p.add_argument("--wait", action=argparse.BooleanOptionalAction, default=None,
