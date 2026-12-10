@@ -254,7 +254,17 @@ def finish_remote(env, patch):
 
 
 def report_args(env, **kw):
-    return argparse.Namespace(repo="demo", task="t1", wt=kw.get("wt"), branch=None, repo_path=None)
+    return argparse.Namespace(repo="demo", task="t1", wt=kw.get("wt"), branch=None, repo_path=None, expect_sha256=kw.get("expect"))
+
+
+def test_report_applies_only_the_verified_patch_and_retire_marks_the_run(env, capsys):
+    env.cl.cmd_run(run_args(env))
+    finish_remote(env, make_patch(env))
+    with pytest.raises(SystemExit):
+        env.cl.cmd_report(report_args(env, expect="0" * 64))
+    assert "differs from the verified one" in capsys.readouterr().err and not (env.wt / "a.txt").exists()
+    env.cl.cmd_retire(argparse.Namespace(repo="demo", task="t1", reason="rejected"))
+    assert "rejected" in (env.home / "t1" / "RETIRED").read_text()
 
 
 def test_report_applies_node_patch_to_new_worktree_and_is_idempotent(env, capsys):
@@ -287,12 +297,11 @@ def test_report_refuses_dirty_worktree_and_wrong_base(env, capsys):
     assert "not clean" in err and "mine.txt" in err and "node.patch" in err
     assert (env.wt / "a.txt").read_text() == "one\n"
     (env.wt / "mine.txt").unlink()
-    (env.wt / "c.txt").write_text("c\n")
-    git(env.wt, "add", "c.txt")
-    git(env.wt, "commit", "-q", "-m", "moved")
+    git(env.wt, "checkout", "-q", "--orphan", "other")
+    git(env.wt, "commit", "-q", "-m", "unrelated")
     with pytest.raises(SystemExit):
         env.cl.cmd_report(report_args(env))
-    assert "not the run's base" in capsys.readouterr().err
+    assert "does not descend from the run's base" in capsys.readouterr().err
     assert (env.wt / "a.txt").read_text() == "one\n"
 
 
@@ -369,6 +378,30 @@ def test_status_exited_run_uses_cached_exit_then_local_launch_log(env):
     assert [r["task"] for r in env.cl.status_snapshot(active_only=True)["runs"]] == []
     assert [r["task"] for r in env.cl.status_snapshot(session="other")["runs"]] == []
     assert [r["task"] for r in env.cl.status_snapshot(session="sess-1")["runs"]] == ["t1"]
+
+
+def test_status_rerun_under_a_reused_task_name_is_running_not_the_old_exit(env):
+    env.cl.cmd_run(run_args(env))
+    _, tdir, _ = env.cl.task_paths("demo", "t1")
+    with open(os.path.join(tdir, "launch.log"), "a") as f:
+        f.write("local codex t1 exit=0 wt=/n dirty=1 end=%d\n" % (int(time.time()) - 7200))
+    rdir = "/Users/node/work/runs/t1"
+    write_cache(env, runs={rdir: {"alive": True, "pid": "4242", "exit": "", "size": 1, "changed": None, "missing": False, "seen_at": time.time()}})
+    r = next(r for r in snap(env)["runs"] if r["task"] == "t1")
+    assert (r["state"], r["exit"]) == ("running", None)
+    write_cache(env, runs={})
+    assert next(r for r in snap(env)["runs"] if r["task"] == "t1")["state"] == "running"
+    old = {"alive": False, "pid": "1111", "exit": "local codex t1 exit=0 wt=/n dirty=1 end=%d" % (int(time.time()) - 7200),
+           "size": 1, "changed": None, "missing": False, "seen_at": time.time()}
+    write_cache(env, runs={rdir: old})
+    assert next(r for r in snap(env)["runs"] if r["task"] == "t1")["state"] == "running"
+    (env.sd / "probe.out").write_text("HOME /Users/node\nRUN %s\nALIVE 1\nPID 4242\nEXIT \nPS\n" % rdir)
+    env.cl.refresh_hosts()
+    assert rdir.encode() in ssh_log(env)[-1]["stdin"]
+    with open(os.path.join(tdir, "launch.log"), "a") as f:
+        f.write("local codex t1 exit=0 wt=/n dirty=1 end=%d\n" % int(time.time()))
+    write_cache(env, runs={rdir: {"alive": True, "pid": "4242", "exit": "", "size": 1, "changed": None, "missing": False, "seen_at": time.time()}})
+    assert next(r for r in snap(env)["runs"] if r["task"] == "t1")["state"] == "done"
 
 
 def test_cmd_status_triggers_one_detached_refresh_and_never_calls_ssh(env, monkeypatch, capsys):

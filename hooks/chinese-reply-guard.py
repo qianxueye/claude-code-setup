@@ -10,6 +10,16 @@ LOG = os.path.expanduser("~/.claude/hooks/chinese-reply-guard.log")
 
 
 TAIL_BYTES = 4 * 1024 * 1024
+ROLES = os.path.expanduser(os.environ.get("CHINESE_GUARD_ROLES") or "~/.claude/tools/atc-coordinator/roles.json")
+
+
+def is_coordinator(session_id):
+    """Only the registered coordinator session gets the language check; an unreadable registry skips it."""
+    try:
+        with open(ROLES) as fh:
+            return bool(session_id) and session_id == json.load(fh)["roles"]["coordinator"]["session"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def tail_entries(path):
@@ -75,6 +85,11 @@ def prose(text):
 def main():
     import time
     data = json.load(sys.stdin)
+    if not is_coordinator(data.get("session_id")):
+        reason = dispatch_reason(data)
+        if reason:
+            print(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False))
+        return
     path = data.get("transcript_path")
     text, source, waited = data.get("last_assistant_message"), "input", 0.0
     if not (isinstance(text, str) and text.strip()):
