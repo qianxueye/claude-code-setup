@@ -1456,6 +1456,7 @@ class Dispatcher:
         reuse: Optional[str] = None  # task name whose launch started no run; its record is reused, not left open
         i = 0
         last: Dict[str, Any] = {}
+        vfail: Optional[tuple] = None  # (fingerprint, patch hash) of the preceding verify failure of this dispatch
         while i < len(ladder) and rungs < spec["max_rungs"]:
             rung = ladder[i]
             rungs += 1
@@ -1505,6 +1506,13 @@ class Dispatcher:
                         seed, error, kind = res["patch_bytes"], res["error"], res["reason"]
                         continue
                     return self.final(st, "handback", "%s: %s" % (res["reason"], res["detail"]), start, res)
+                if res["reason"] == "verify":
+                    cur = (res["fingerprint"], hashlib.sha256(res["patch_bytes"]).hexdigest())
+                    if vfail and vfail[0] == cur[0] and vfail[1] != cur[1]:
+                        return self.final(st, "handback", "verify_same_failure: verify failed identically on two different patches (spec or environment fault): %s" % res["detail"], start, res)
+                    vfail = cur
+                else:
+                    vfail = None
                 if res["reason"] == "verify" and repairs < rs["repair_rounds"]:
                     if prev_fp is not None and res["fingerprint"] == prev_fp:
                         res["note"] = st["attempts"][-1]["note"] = "same error fingerprint twice; repairs stopped"

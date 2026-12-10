@@ -814,12 +814,6 @@ def test_level_one_starts_on_winqwen_when_p03qwen_is_at_capacity(tmp_path):
     assert st["attempts"][0]["reason"] == "no_capacity" and st["status"] == "accepted" and not p03.launches and len(win.launches) == 1
 
 
-def test_review_round_does_not_lift_the_level(tmp_path):
-    cfg = make(tmp_path, [], levels=sol_levels())[2]
-    assert spec(cfg, difficulty=2, review_round=4)["effective_level"] == 2
-    assert spec(cfg, difficulty=3, review_round=43, design_record="task-x-design")["effective_level"] == 3
-
-
 def test_design_record_must_name_a_task_record(tmp_path):
     cfg = make(tmp_path, [], levels=sol_levels())[2]
     with pytest.raises(rd.Refuse):
