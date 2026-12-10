@@ -1445,7 +1445,8 @@ def cmd_report(a: argparse.Namespace) -> None:
     running = runs_for(a.repo, a.task)
     if meta.get("remote_cleaned"):
         if not meta.get("patch_applied"):
-            die("the retired node directory was removed before its patch was collected")
+            die("the retired node directory was removed before its patch was collected; its uncollected changes, if any: %s"
+                % os.path.join(tdir, "node-files", UNCOLLECTED_PATCH))
         if getattr(a, "wt", None) and os.path.abspath(a.wt) != meta.get("wt"):
             die("the node patch was already collected in %s; saved patch: %s" % (meta.get("wt"), os.path.join(tdir, "node.patch")))
     elif meta.get("host"):
@@ -1592,6 +1593,8 @@ def _clean_ended_work(cfg: Cfg, tdir: str, meta: Cfg, now: Optional[float]) -> N
     if not allowed:
         return
     if host:
+        if not reported and not keep_uncollected_diff(h, meta, rdir, tdir):
+            return
         if not keep_node_files(h, rdir, tdir):
             return
         quoted = shlex.quote(rdir)  # the deleting shell rechecks the directory owner and the process table
@@ -1623,27 +1626,67 @@ rm -rf {quoted}
         shutil.rmtree(pg)
 
 
-def keep_node_files(h: Cfg, rdir: str, tdir: str) -> bool:
-    """Copy the top-level files of a node run directory into tdir/node-files before it is deleted."""
-    cmd = "cd %s && find . -maxdepth 1 -type f ! -name pid -size -20000k -print0 | tar --null -T - -cf -" % shlex.quote(rdir)
-    got = ssh_run(h, "bash -c %s" % shlex.quote(cmd), timeout=120)
-    if got.returncode or not isinstance(got.stdout, bytes):
-        print("cleanup deferred: node files of %s not copied: %s" % (rdir, ssh_err(got)), file=sys.stderr)
+UNCOLLECTED_PATCH = "uncollected.patch"
+
+
+def node_diff_cmd(src: str, base: str) -> str:
+    """Shell command printing the node checkout's binary diff against base, untracked files included."""
+    return "cd %s && git add -N . && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.quotepath GIT_CONFIG_VALUE_0=false git diff --binary %s" % (
+        shlex.quote(src), shlex.quote(base))
+
+
+def keep_uncollected_diff(h: Cfg, meta: Cfg, rdir: str, tdir: str) -> bool:
+    """Save the diff of a never-collected node checkout to tdir/node-files before deletion; False defers the deletion."""
+    base = meta.get("base_sha") or meta.get("base")
+    src = "%s/src/%s" % (rdir, meta.get("repo_dir") or "")
+    if not base or not meta.get("repo_dir"):
         return False
-    if not got.stdout:
+    got = ssh_run(h, "if [ ! -d %s ]; then exit 0; fi; %s" % (shlex.quote(src), node_diff_cmd(src, base)), timeout=300)
+    if got.returncode or not isinstance(got.stdout, bytes):
+        print("cleanup deferred: changes in %s not saved: %s" % (src, ssh_err(got)), file=sys.stderr)
+        return False
+    if not got.stdout.strip():
         return True
+    return _write_verified(os.path.join(tdir, "node-files", UNCOLLECTED_PATCH), got.stdout, rdir)
+
+
+def _write_verified(path: str, data: bytes, rdir: str) -> bool:
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        with open(path, "rb") as back:
+            if back.read() != data:
+                raise OSError("read-back of %s differs" % path)
+    except OSError as e:
+        print("cleanup deferred: node files of %s not saved: %s" % (rdir, e), file=sys.stderr)
+        return False
+    return True
+
+
+def keep_node_files(h: Cfg, rdir: str, tdir: str) -> bool:
+    """Copy the top-level files of a node run directory into tdir/node-files before it is deleted.
+
+    Any failure to list, copy or verify a file returns False, which defers the deletion.
+    """
+    cmd = "set -o pipefail; cd %s && find . -maxdepth 1 -type f ! -name pid -size -20000k -print0 | tar --null -T - -cf -" % shlex.quote(rdir)
+    got = ssh_run(h, "bash -c %s" % shlex.quote(cmd), timeout=120)
+    if got.returncode or not isinstance(got.stdout, bytes) or not got.stdout:
+        print("cleanup deferred: node files of %s not copied: %s" % (rdir, ssh_err(got) if got.returncode else "empty archive"), file=sys.stderr)
+        return False
     dest = os.path.join(tdir, "node-files")
-    os.makedirs(dest, exist_ok=True)
     try:
         with tarfile.open(fileobj=io.BytesIO(got.stdout)) as tf:
             for m in tf.getmembers():
-                name = os.path.basename(m.name)
-                if not m.isfile() or not name or name != m.name.lstrip("./"):
-                    continue
-                src = tf.extractfile(m)
-                if src is not None:
-                    with open(os.path.join(dest, name), "wb") as out:
-                        shutil.copyfileobj(src, out)
+                name = m.name[2:] if m.name.startswith("./") else m.name
+                src = tf.extractfile(m) if m.isfile() else None
+                if src is None or not name or "/" in name or name in (".", ".."):
+                    raise tarfile.TarError("unexpected archive member %r" % m.name)
+                data = src.read()
+                if len(data) != m.size or not _write_verified(os.path.join(dest, name), data, rdir):
+                    return False
     except (tarfile.TarError, OSError) as e:
         print("cleanup deferred: node files of %s not saved: %s" % (rdir, e), file=sys.stderr)
         return False
@@ -3423,7 +3466,7 @@ def apply_node_patch(h: Cfg, a: argparse.Namespace, cfg: Cfg, tdir: str, meta: D
     pfile = os.path.join(tdir, "node.patch")
     src = "%s/src/%s" % (rdir, repo_dir)
     base = meta.get("base_sha") or meta.get("base")
-    r = ssh_run(h, "cd %s && git add -N . && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.quotepath GIT_CONFIG_VALUE_0=false git diff --binary %s" % (shlex.quote(src), shlex.quote(base)), timeout=300)
+    r = ssh_run(h, node_diff_cmd(src, base), timeout=300)
     if r.returncode:
         die("cannot read the node checkout's changes (%s); next: retry report" % ssh_err(r))
     patch = r.stdout
