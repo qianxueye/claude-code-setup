@@ -1391,7 +1391,7 @@ def effective_owner(tdir: str, meta: Cfg) -> str:
     """Owner of a run: the first line of CLAIMED, else run-meta's owner."""
     try:
         with open(os.path.join(tdir, "CLAIMED"), encoding="utf-8") as f:
-            claim = (f.read().strip().splitlines() or [""])[0].strip()
+            claim = (f.read().split() or [""])[0]
     except OSError:
         claim = ""
     return claim or meta.get("owner") or ""
@@ -1629,10 +1629,11 @@ rm -rf {quoted}
 UNCOLLECTED_PATCH = "uncollected.patch"
 
 
-def node_diff_cmd(src: str, base: str) -> str:
-    """Shell command printing the node checkout's binary diff against base, untracked files included."""
-    return "cd %s && git add -N . && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.quotepath GIT_CONFIG_VALUE_0=false git diff --binary %s" % (
+def node_diff(h: Cfg, src: str, base: str, missing_ok: bool = False) -> subprocess.CompletedProcess:
+    """The node checkout's binary diff against base, untracked files included; missing_ok gives an empty diff for no checkout."""
+    cmd = "cd %s && git add -N . && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.quotepath GIT_CONFIG_VALUE_0=false git diff --binary %s" % (
         shlex.quote(src), shlex.quote(base))
+    return ssh_run(h, ("[ -d %s ] || exit 0; " % shlex.quote(src) if missing_ok else "") + cmd, timeout=300)
 
 
 def keep_uncollected_diff(h: Cfg, meta: Cfg, rdir: str, tdir: str) -> bool:
@@ -1641,7 +1642,7 @@ def keep_uncollected_diff(h: Cfg, meta: Cfg, rdir: str, tdir: str) -> bool:
     src = "%s/src/%s" % (rdir, meta.get("repo_dir") or "")
     if not base or not meta.get("repo_dir"):
         return False
-    got = ssh_run(h, "if [ ! -d %s ]; then exit 0; fi; %s" % (shlex.quote(src), node_diff_cmd(src, base)), timeout=300)
+    got = node_diff(h, src, base, missing_ok=True)
     if got.returncode or not isinstance(got.stdout, bytes):
         print("cleanup deferred: changes in %s not saved: %s" % (src, ssh_err(got)), file=sys.stderr)
         return False
@@ -3473,7 +3474,7 @@ def apply_node_patch(h: Cfg, a: argparse.Namespace, cfg: Cfg, tdir: str, meta: D
     pfile = os.path.join(tdir, "node.patch")
     src = "%s/src/%s" % (rdir, repo_dir)
     base = meta.get("base_sha") or meta.get("base")
-    r = ssh_run(h, node_diff_cmd(src, base), timeout=300)
+    r = node_diff(h, src, base)
     if r.returncode:
         die("cannot read the node checkout's changes (%s); next: retry report" % ssh_err(r))
     patch = r.stdout
@@ -3520,12 +3521,18 @@ def apply_node_patch(h: Cfg, a: argparse.Namespace, cfg: Cfg, tdir: str, meta: D
     if "--3way" in way:
         git(wt, "reset", "-q")
     target = meta.get("merge_sha")
-    if target and git(wt, "merge-base", "--is-ancestor", target, head).returncode:
+    if target and git(wt, "merge-base", "--is-ancestor", target, head).returncode == 1:
         # The node merged target: leave the worktree mid-merge so the next commit records it as a parent.
         for name, text in (("MERGE_HEAD", target), ("MERGE_MSG", "Merge %s" % target)):
-            path = git(wt, "rev-parse", "--git-path", name).stdout.strip()
-            with open(os.path.join(wt, path), "w", encoding="utf-8") as f:
-                f.write(text + "\n")
+            gp = git(wt, "rev-parse", "--git-path", name)
+            try:
+                if gp.returncode or not gp.stdout.strip():
+                    raise OSError(trunc(gp.stderr) or "no git path")
+                with open(os.path.join(wt, gp.stdout.strip()), "w", encoding="utf-8") as f:
+                    f.write(text + "\n")
+            except OSError as e:
+                print("warn: %s not written in %s (%s); the next commit will not record %s as a parent" % (name, wt, e, target[:12]), file=sys.stderr)
+                break
     meta["patch_applied"] = digest
     save_meta(tdir, meta)
     print("applied node patch %s to %s" % (pfile, wt))
