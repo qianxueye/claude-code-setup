@@ -2182,7 +2182,7 @@ def plan_priority(old):
 def cmd_normalise(con, a):
     wanted = set(a.project or [])
     actor = a.actor or default_actor()
-    base = a.reason or "normalise closed sets (rul-ruling-2026-11-13-coordinator-enforcement 丙)"
+    base = a.reason or "normalise closed sets"
     if not a.dry_run:
         con.execute("BEGIN IMMEDIATE")
     try:
@@ -2922,14 +2922,14 @@ LIVING_PREFIXES = tuple(t for t in os.environ.get("RECORDS_LIVING_PREFIXES", "ta
 REPOS_JSON = os.environ.get("RECORDS_REPOS_JSON") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "codex-local.repos.json")
 GH = os.environ.get("RECORDS_GH") or "gh"
 FOLLOWUPS_TSV = os.environ.get("RECORDS_FOLLOWUPS") or os.path.expanduser("~/.claude/tools/merge-train/followups.tsv")
-NO_REF_REPOS = ("atc",)  # a run whose branch is gone closes only in these Codex repos
+NO_REF_REPOS = tuple(t for t in os.environ.get("RECORDS_NO_REF_REPOS", "").split(",") if t)  # plain configuration: Codex repo keys where a run whose branch is gone may close
 CMD_TIMEOUT = 120  # plain configuration: seconds one git or gh call may take before the record stays as it is
 NOTE_STAMP = re.compile(r"(\d\d)-(\d\d) (\d\d):(\d)(\d|x)Z")
 NOTE_SPLIT = re.compile(r" \| (?=\d\d-\d\d \d\d:\d[\dx]Z)")
 DONE_ITEM = re.compile(r"^((\S+)\. \[done\] (?:\{[^}]*\} )?)(.*)$")
 COMMENT_ID = re.compile(r"(?<!\d)\d{10}(?!\d)")
 FILE_LINE = re.compile(r"^\s*`?([\w./-]+\.\w+):(\d+)")
-QUEUE_REF = re.compile(r"(?<![\w&/])#(\d{2,6})(?!\w)")  # atc-reconcile.py REF_RE: the watch's refs_all
+QUEUE_REF = re.compile(r"(?<![\w&/])#(\d{2,6})(?!\w)")  # same PR reference form as the queue watcher
 DIGIT_RUN = re.compile(r"\d+")  # train_followups.py DIGITS: comment ids matched with the line's mark
 QUEUE_REFS_TAIL = " | refs: "
 
@@ -3178,7 +3178,7 @@ STALE_TASK_PR = re.compile(r"(?:\bpr=#?\d+\b|\bPR\s*#?\d+\b|/pull/\d+|#\d{4,5}\b
 
 
 def task_archive_stale(con, older_than=14, apply=False, actor="records"):
-    """Archive open task records older than N days that are not living, have no Codex run and name no PR (rul-ruling-2026-12-04-archive-stale-tasks)."""
+    """Archive open task records older than N days that are not living, have no Codex run and name no PR."""
     repos = repo_configs(homes_only=True)
     floor = (datetime.date.today() - datetime.timedelta(days=older_than)).isoformat()
     counts, ids = {"young": 0, "living": 0, "has_run": 0, "mentions_pr": 0}, []
@@ -3194,7 +3194,7 @@ def task_archive_stale(con, older_than=14, apply=False, actor="records"):
             counts["mentions_pr"] += 1
         else:
             ids.append(rid)
-    why = "rul-ruling-2026-12-04-archive-stale-tasks: >%d days, no run dir, no PR" % older_than
+    why = "archive stale tasks: >%d days, no run dir, no PR" % older_than
     archived = []
     if apply and ids:
         con.execute("BEGIN IMMEDIATE")

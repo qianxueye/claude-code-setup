@@ -2886,7 +2886,7 @@ def host_prompt(cfg: Cfg, host: str, rdir: str, repo_dir: str, webapp: bool = Fa
     return text.rstrip("\n") + "\n\n" + HOST_PREAMBLE.format(host=host, src=src, parent=rdir + "/src") + tail
 
 
-def atc_env_lines(task: str, src: str) -> List[str]:
+def webapp_env_lines(task: str, src: str) -> List[str]:
     """run.sh lines giving an webapp node run the node-check Python and PostgreSQL environment, or ending the run."""
     status = ('echo "local codex %s exit=%d wt=%s dirty=0 end=$(date +%%s)" > "$D/exit-status.tmp" && mv "$D/exit-status.tmp" "$D/exit-status"'
               % (task, WEB_SYNC_FAIL_EXIT, src.replace("%", "%%")))
@@ -2984,7 +2984,7 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
           "mkdir -p \"$D/tmp\"", "cd %s" % shlex.quote(src)]
     web = webapp and bool(getattr(a, "web", False))
     if webapp:
-        L += atc_env_lines(a.task, src)
+        L += webapp_env_lines(a.task, src)
     if web:
         L += web_browser_lines(src)
     L.append("python3 %s --events \"$D/events.jsonl\" --stall-sec %d -- %s exec --json -C %s -m %s -s workspace-write "

@@ -491,12 +491,12 @@ def webapp(env):
     return env
 
 
-def atc_args(env, **kw):
+def webapp_args(env, **kw):
     return run_args(env, repo="webapp", repo_path=None, **kw)
 
 
-def test_atc_run_ships_inputs_rewrites_paths_and_sets_origin_main(webapp):
-    webapp.cl.cmd_run(atc_args(webapp))
+def test_webapp_run_ships_inputs_rewrites_paths_and_sets_origin_main(webapp):
+    webapp.cl.cmd_run(webapp_args(webapp))
     log = ssh_log(webapp)
     files, _ = shipped(next(e for e in log if "tar -xf -" in e["cmd"]))
     assert files["inputs/records.json"] == b"{}"
@@ -510,8 +510,8 @@ def test_atc_run_ships_inputs_rewrites_paths_and_sets_origin_main(webapp):
     assert "swift" not in prompt
 
 
-def test_atc_run_sh_syncs_environment_before_codex_and_demo_does_not(webapp):
-    webapp.cl.cmd_run(atc_args(webapp))
+def test_webapp_run_sh_syncs_environment_before_codex_and_demo_does_not(webapp):
+    webapp.cl.cmd_run(webapp_args(webapp))
     run = shipped(next(e for e in ssh_log(webapp) if "tar -xf -" in e["cmd"]))[0]["run.sh"].decode()
     assert run.index("uv sync --frozen --extra dev --extra structure --extra charts") < run.index("codex exec")
     assert "TEST_PG_REQUIRED=1" in run and 'UV_CACHE_DIR="$NC/cache/uv"' in run and "/src/demo-demo/.venv/bin" in run
@@ -531,7 +531,7 @@ def test_demo_run_ships_no_inputs_and_no_origin_ref(env):
     assert "origin/main" not in next(e for e in log if e["stdin"].startswith(b"set -eu"))["stdin"].decode()
 
 
-def test_atc_sync_failure_ends_run_with_clear_status_and_no_codex(webapp):
+def test_webapp_sync_failure_ends_run_with_clear_status_and_no_codex(webapp):
     root = webapp.tmp / "node"
     rdir = root / "runs" / "t1"
     src = rdir / "src" / "demo-demo"

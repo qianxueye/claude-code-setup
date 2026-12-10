@@ -358,7 +358,7 @@ def wave_module():
 
 
 def publish_wave(args):
-    """A closed wave as one PR from its integration branch; member branches are never pushed (rul-directive-2026-12-08-wave-no-pr-per-member)."""
+    """A closed wave as one PR from its integration branch; member branches are never pushed."""
     wv = wave_module()
     try:
         w, plan = wv.publish_plan(args.wave)
