@@ -2431,10 +2431,18 @@ def dq(v: str) -> str:
     return '"' + re.sub(r'(["\\`])', r"\\\1", v) + '"'
 
 
-def probe_script(h: Cfg, specs: List[Tuple[str, str]], scan: str = "") -> str:
+def probe_script(h: Cfg, specs: List[Tuple[str, str]], scan: str = "", recorded_pids: Optional[Dict[str, Any]] = None) -> str:
     """Bash for a host: HOME, process list, and per-run state lines for (remote dir, repo dir) specs."""
     lines = ["export LC_ALL=C", 'echo "HOME $HOME"', 'echo "NOW $(date +%s)"',
-             "probe() { d=$1; repo=$2; echo \"RUN $d\"; [ -d \"$d\" ] || { echo MISSING; return; }",
+             'probe() { d=$1; repo=$2; echo "RUN $d"',
+             '  if [ ! -d "$d" ]; then',
+             '    echo MISSING',
+             '    if [ -n "$3" ] && pids=$(ps -A -o pid= 2>/dev/null) && [ -n "$pids" ]; then',
+             '      alive=0; printf "%s\\n" "$pids" | grep -qE "^[[:space:]]*$3[[:space:]]*$" && alive=1',
+             '      echo "PID $3"; echo "ALIVE $alive"',
+             '    fi',
+             '    return',
+             '  fi',
              "  pid=$(cat \"$d/pid\" 2>/dev/null); alive=0",
              "  if [ -n \"$pid\" ] && ps -p \"$pid\" -o command= 2>/dev/null | grep -qF \"$d/run.sh\"; then alive=1; fi",
              "  echo \"ALIVE $alive\"; echo \"PID $pid\"; echo \"EXIT $(head -1 \"$d/exit-status\" 2>/dev/null)\"",
@@ -2442,7 +2450,8 @@ def probe_script(h: Cfg, specs: List[Tuple[str, str]], scan: str = "") -> str:
              "  if [ $alive = 1 ]; then echo \"CHANGED $(git -C \"$d/src/$repo\" status --porcelain 2>/dev/null | wc -l | tr -d ' ')\"; fi",
              "}"]
     for d, repo in specs:
-        lines.append("probe %s %s" % (shlex.quote(d), shlex.quote(repo)))
+        pid = (recorded_pids or {}).get(d)
+        lines.append("probe %s %s %s" % (shlex.quote(d), shlex.quote(repo), str(pid) if type(pid) is int and pid > 0 else "''"))
     if scan:
         lines.append("for d in %s; do [ -f \"$d/pid\" ] || continue; probe \"${d%%/}\" _ | sed -n '1,4p'; done" % scan)
     lines.append("echo PS")
@@ -3123,7 +3132,8 @@ def refresh_hosts() -> None:
             mine = runs.get(name, [])
             specs = [(m["remote_dir"], m.get("repo_dir") or "") for m in mine
                      if not same_run_ended(ent["runs"].get(m["remote_dir"]) or {}, m.get("pid"))]
-            r = ssh_run(h, "bash -s", probe_script(h, specs).encode(), timeout=20)
+            pids = {m["remote_dir"]: m.get("pid") for m in mine}
+            r = ssh_run(h, "bash -s", probe_script(h, specs, recorded_pids=pids).encode(), timeout=20)
             if r.returncode:
                 ent.update(ok=False, error=ssh_err(r))
                 save_host_cache(cache)
@@ -3132,13 +3142,16 @@ def refresh_hosts() -> None:
             work = remote_path(h["work_root"], info["home"] or "")
             ent.update(ok=True, error="", checked_at=now, other=foreign_codex(info["ps"], work))
             for d, st in info["runs"].items():
+                previous = ent["runs"].get(d) or {}
                 # A run dispatched without --wait has no process left to report its end; the first poll that sees it does.
-                if st["exit"] and not same_run_ended(ent["runs"].get(d) or {}, st["pid"]):
+                if st["exit"] and not same_run_ended(previous, st["pid"]):
                     for m in mine:
                         if m["remote_dir"] == d:
                             report_run("end", m, state=ended_state(st["exit"]))
                 ent["runs"][d] = {"alive": st["alive"], "pid": st["pid"], "exit": st["exit"], "size": st["size"],
-                                  "changed": st["changed"], "missing": st["missing"], "seen_at": now}
+                                  "changed": st["changed"], "missing": st["missing"], "seen_at": now,
+                                  "last_alive_at": now if st["alive"] else previous.get("last_alive_at") or
+                                  (previous.get("seen_at") if previous.get("alive") else None)}
                 if st["size"]:
                     mirror_events(h, name, d, st["size"])
             save_host_cache(cache)
@@ -3231,6 +3244,7 @@ def host_status_entry(repo: str, task: str, cfg: Cfg, tdir: str, meta: Dict[str,
     # A dated exit line from this run wins (the cache may lag); a live process wins over an undated line,
     # which may be an earlier run's under a reused task name.
     live = summ["state"] == "ok" and rs.get("alive") is True and (not meta.get("pid") or str(rs.get("pid")) == str(meta.get("pid")))
+    missing_run = summ["state"] == "ok" and rs.get("missing") and rs.get("alive") is False and str(rs.get("pid")) == str(meta.get("pid"))
     line = exit_line(cfg, task, tdir, memo, since=started_ts)
     if live and not re.search(r"(?<!\S)end=\d+", line):
         line = ""
@@ -3251,6 +3265,8 @@ def host_status_entry(repo: str, task: str, cfg: Cfg, tdir: str, meta: Dict[str,
             state = "timeout"
         else:
             state = "failed"
+    elif missing_run:
+        state = "lost"
     elif rs and not rs.get("alive") and not rs.get("missing") and summ["state"] == "ok":
         state, code = "failed", 1
     else:
@@ -3259,13 +3275,16 @@ def host_status_entry(repo: str, task: str, cfg: Cfg, tdir: str, meta: Dict[str,
     active = state == "running"
     if active_only and not active:
         return None
-    ref = end or started_ts
+    ref = end or (rs.get("seen_at") if missing_run else started_ts)
     if not active and (not ref or now - ref > STATUS_RECENT_S):
         return None
     local_ev = os.path.join(tdir, "events.jsonl")
     ev = local_ev if line and os.path.exists(local_ev) else mirror_path(host or "", rdir)
     sc = scan_events(ev) if os.path.exists(ev) else _blank_scan()
-    elapsed = max(0, int((end or (now if active else rs.get("seen_at") or now)) - started_ts)) if started_ts else 0
+    elapsed_at = end or (now if active else rs.get("seen_at") or now)
+    if missing_run and not line and not active:
+        elapsed_at = rs.get("last_alive_at") or started_ts
+    elapsed = max(0, int(elapsed_at - started_ts)) if started_ts else 0
     stale = active and (summ["state"] != "ok" or not rs)
     checked = float(ent.get("checked_at") or 0)
     return {
