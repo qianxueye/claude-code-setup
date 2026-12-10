@@ -155,7 +155,7 @@ def shipped(entry):
 def test_run_ships_bundles_and_starts_detached_run(env, capsys):
     env.cl.cmd_run(run_args(env, sibling=["demo-sib@" + env.sib_sha[:7]]))
     log = ssh_log(env)
-    assert all(e["args"][-2] == "n1-alias" and "ConnectTimeout=3" in e["args"] for e in log)
+    assert all(e["args"][-2] == "n1-alias" and "ConnectTimeout=12" in e["args"] for e in log)
     ship = next(e for e in log if "tar -xf -" in e["cmd"])
     files, tf = shipped(ship)
     assert set(files) >= {"task.md", "prompt.txt", "run.sh", "bundles/demo-demo.bundle", "bundles/demo-sib.bundle"}

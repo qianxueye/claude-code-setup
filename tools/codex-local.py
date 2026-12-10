@@ -1904,7 +1904,7 @@ def node_limits(now: float) -> Dict[str, Any]:
     if not isinstance(cache, dict):
         cache = {}
     try:
-        hosts = load_hosts()
+        hosts = enabled_hosts()
     except SystemExit:
         return {}
     changed = False
@@ -2044,7 +2044,7 @@ def node_usage(wanted: Dict[str, List[Tuple[str, bool]]], now: float) -> Dict[st
     if not todo:
         return out
     try:
-        hosts = load_hosts()
+        hosts = enabled_hosts()
     except SystemExit:
         return out
     finished = {tid for items in wanted.values() for tid, done in items if done}
@@ -2512,9 +2512,10 @@ SIBLING_ROOT = "/Volumes/WORK/GitHub"
 HOST_TTL_S = 60
 HOST_STALE_S = 180
 HOST_STAMP_S = 15
-SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
+SSH_CONNECT_TIMEOUT_S = int(os.environ.get("CODEX_LOCAL_SSH_CONNECT_TIMEOUT_S") or 12)  # plain configuration
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=%d" % SSH_CONNECT_TIMEOUT_S, "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
 EXEC_CMD_RE = re.compile(r"^(?:\S*node\s+)?\S*codex\s+exec\s")
-HOST_KEYS = ("ssh", "codex", "stall_watch", "path_prefix", "env", "work_root", "writable_roots", "max_runs", "pi")
+HOST_KEYS = ("ssh", "codex", "stall_watch", "path_prefix", "env", "work_root", "writable_roots", "max_runs", "os", "enabled", "note", "pi")
 
 
 def load_hosts() -> Dict[str, Cfg]:
@@ -2551,6 +2552,13 @@ def load_hosts() -> Dict[str, Cfg]:
             if not isinstance(h["env"], dict) or not all(isinstance(k, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k)
                                                          and isinstance(v, str) for k, v in h["env"].items()):
                 raise ValueError("%s.env must map names to strings" % name)
+            h.setdefault("os", "darwin")
+            if h["os"] not in ("darwin", "linux"):
+                raise ValueError("%s.os must be darwin or linux" % name)
+            if not isinstance(h.setdefault("enabled", True), bool):
+                raise ValueError("%s.enabled must be true or false" % name)
+            if not isinstance(h.setdefault("note", ""), str):
+                raise ValueError("%s.note must be a string" % name)
             h.setdefault("max_runs", 2)
             if not isinstance(h["max_runs"], int) or isinstance(h["max_runs"], bool) or h["max_runs"] < 1:
                 raise ValueError("%s.max_runs must be a positive integer" % name)
@@ -2558,6 +2566,11 @@ def load_hosts() -> Dict[str, Cfg]:
         return out
     except ValueError as e:
         die("invalid hosts file %s: %s; next: fix it" % (HOSTS_PATH, e))
+
+
+def enabled_hosts() -> Dict[str, Cfg]:
+    """Hosts that status, refresh and limit polling include; a disabled host is refused for `run --host`."""
+    return {n: h for n, h in load_hosts().items() if h.get("enabled", True)}
 
 
 def host_cfg(name: str) -> Cfg:
@@ -2895,6 +2908,10 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
     if triage or getattr(a, "android", False):
         die("--host runs fix tasks and webapp --web only; next: run triage and --android locally")
     h = host_cfg(a.host)
+    if not h.get("enabled", True):
+        die("host %s is disabled; next: set \"enabled\": true in %s, or pick another host" % (a.host, HOSTS_PATH))
+    if getattr(a, "web", False) and h.get("os") == "linux":
+        die("--web needs a darwin build node; next: pick a darwin host, or drop --web")
     repo_dir = os.path.basename(cfg["repo"])
     if os.path.exists(os.path.join(tdir, "events.jsonl")) or load_meta(tdir).get("host"):
         die("%s already holds a run; next: use a new task name such as %s-fix1" % (tdir, a.task))
@@ -3281,7 +3298,7 @@ def same_run_ended(cached: Dict[str, Any], pid: Any) -> bool:
 
 def refresh_hosts() -> None:
     """Poll every configured host once (one ssh each, plus an events tail per live run) and rewrite the host cache."""
-    hosts = load_hosts()
+    hosts = enabled_hosts()
     os.makedirs(STATUS_CACHE, exist_ok=True)
     lock = os.open(os.path.join(STATUS_CACHE, "hosts.lock"), os.O_CREAT | os.O_RDWR, 0o644)
     try:
@@ -3342,7 +3359,7 @@ def mirror_events(h: Cfg, host: str, rdir: str, size: int) -> None:
 
 def trigger_host_refresh(now: float) -> None:
     """Start a detached refresh when any host's cache is older than HOST_TTL_S; never waits for ssh."""
-    hosts = load_hosts()
+    hosts = enabled_hosts()
     if not hosts:
         return
     cache = load_host_cache()
@@ -3367,7 +3384,7 @@ def trigger_host_refresh(now: float) -> None:
 def host_summaries(now: float) -> List[Dict[str, Any]]:
     cache = load_host_cache()
     out = []
-    for name in load_hosts():
+    for name in enabled_hosts():
         ent = cache["hosts"].get(name) or {}
         checked = float(ent.get("checked_at") or 0)
         if not checked:
