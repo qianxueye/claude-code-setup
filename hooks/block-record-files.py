@@ -27,7 +27,7 @@ def preamble_paths():
             homes = [r.get("home") for r in json.load(f).values() if isinstance(r, dict)]
     except (OSError, ValueError, AttributeError):
         return set()
-    return {os.path.join(os.path.realpath(os.path.expanduser(h)), "preamble.txt") for h in homes if isinstance(h, str)}
+    return {os.path.join(os.path.realpath(h), "preamble.txt") for h in (os.path.expanduser(x) for x in homes if isinstance(x, str)) if os.path.isabs(h)}
 
 
 TRASH = os.path.realpath(os.path.join(HOME, ".Trash"))
