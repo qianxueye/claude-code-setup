@@ -25,7 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = os.path.expanduser("~")
 CONFIG_PATH = os.environ.get("WAVE_CONFIG") or os.path.join(HOME, ".claude", "tools", "wave.json")
 DEFAULTS = {
-    "repo_key": "",  # codex-local repo key of the wave's runs
+    "repo_key": "",  # local-agents-run repo key of the wave's runs
     "clone": "",  # local clone the wave integrates in
     "remote": "origin",
     "main": "main",
@@ -87,7 +87,7 @@ RISK_HINT = re.compile(CFG["risk_hint"])
 MIGRATIONS = CFG["migrations"] or {}
 VERSIONS = MIGRATIONS.get("dir") or ""
 TRAILER = "\n\n" + CFG["commit_trailer"] if CFG["commit_trailer"] else ""
-CODEX_LOCAL = shlex.split(os.environ.get("WAVE_CODEX_LOCAL") or "") or [sys.executable, os.path.join(HERE, "codex-local.py")]
+LOCAL_AGENTS_RUN = shlex.split(os.environ.get("WAVE_LOCAL_AGENTS_RUN") or "") or [sys.executable, os.path.join(HERE, "local-agents-run.py")]
 SOURCE = os.environ.get("WAVE_SOURCE") or os.path.join(HERE, "work_sources", "gh_queue.py")
 
 
@@ -261,7 +261,7 @@ def member(w, branch):
 
 
 def add_member(wid, branch, task="", owner="", items=(), pr=None, risk="", base=""):
-    """Record one member; called by `wave.py add` and by codex-local run --wave after a successful launch."""
+    """Record one member; called by `wave.py add` and by local-agents-run run --wave after a successful launch."""
     items = [i for i in items if i]
     if risk and risk not in RISKS:
         raise Refuse("risk must be one of %s" % ", ".join(RISKS), 2)
@@ -427,11 +427,11 @@ def member_facts(w, runs=None, queue_items=None):
 
 
 def run_states(repo_key=None):
-    """{task: state} of the codex-local runs of the wave's repo key."""
+    """{task: state} of the local-agents-run runs of the wave's repo key."""
     key = repo_key or CFG["repo_key"]
-    p = subprocess.run(CODEX_LOCAL + ["status", "--json"], capture_output=True, text=True, timeout=180)
+    p = subprocess.run(LOCAL_AGENTS_RUN + ["status", "--json"], capture_output=True, text=True, timeout=180)
     if p.returncode:
-        raise Refuse("codex-local.py status failed: %s" % p.stderr.strip()[-300:])
+        raise Refuse("local-agents-run.py status failed: %s" % p.stderr.strip()[-300:])
     return {r.get("task"): r.get("state") or "" for r in json.loads(p.stdout).get("runs", []) if not key or r.get("repo") == key}
 
 
@@ -445,12 +445,12 @@ def ended(m, f):
 
 def cmd_open(a):
     if not CFG["repo_key"]:
-        raise Refuse('no repo_key: set the codex-local repo key in %s' % CONFIG_PATH, 2)
+        raise Refuse('no repo_key: set the local-agents-run repo key in %s' % CONFIG_PATH, 2)
     got, items = read_queue()
     src, lines = got if got else (None, [])
     sel = triage(src, lines, items, extra=a.item or [], exclude=a.exclude or []) if src else []
     if not src:
-        print("wave: no queue_file configured; triage skipped (members join with codex-local run --wave or wave.py add)")
+        print("wave: no queue_file configured; triage skipped (members join with local-agents-run run --wave or wave.py add)")
     open_list = src.open_prs() if src else []
     if open_list is None:  # unknown never counts as "no open PR": items with a PR would be listed to dispatch again
         if not a.dry_run:
@@ -483,7 +483,7 @@ def cmd_open(a):
     w["members"] = uniq
     print("wave %s: base %s (%s), opened %s, closes by %s, members owed from %s" % (
         wid, base[:10], a.base or "%s/%s" % (REMOTE, MAIN), w["opened_at"], iso(deadline(w)), iso(owed_at(w))))
-    print("triage: %d ready item(s): %d with a PR (members now), %d to dispatch with codex-local run --wave %s"
+    print("triage: %d ready item(s): %d with a PR (members now), %d to dispatch with local-agents-run run --wave %s"
           % (len(sel), len(w["members"]), len(w["pending"]), wid))
     facts = member_facts(w, None, items)
     order, parents = plan_order(w, facts)
@@ -993,7 +993,7 @@ def main(argv=None):
     p.add_argument("--force", action="store_true", help="open although another wave is still open or closed")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(fn=cmd_open)
-    p = sub.add_parser("add", help="Record a member branch (codex-local run --wave does this itself).")
+    p = sub.add_parser("add", help="Record a member branch (local-agents-run run --wave does this itself).")
     p.add_argument("wave")
     p.add_argument("--branch", required=True)
     p.add_argument("--task")

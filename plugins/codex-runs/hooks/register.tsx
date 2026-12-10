@@ -148,7 +148,7 @@ async function poll($: EngineInterface): Promise<void> {
   let next: CodexStatus | null = null
   try {
     const done = await $.process.run(
-      ['/usr/bin/python3', `${home}/.claude/tools/codex-local.py`, 'status', '--json', '--session', session],
+      ['/usr/bin/python3', `${home}/.claude/tools/local-agents-run.py`, 'status', '--json', '--session', session],
       { timeoutMs: 10000 },
     )
     if (done.exitCode === 0) next = JSON.parse(done.stdout) as CodexStatus

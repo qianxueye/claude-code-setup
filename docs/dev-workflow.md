@@ -17,7 +17,7 @@ Terms
 
 - Verify live issue, PR and branch state before writing a brief; stop if the item is already delivered. [manual]
 - Look for a branch or worktree already carrying the item (`git branch --list`, `git worktree list`, open PRs); it folds into that PR, never a new run. [manual]
-- Open a wave with one triage of every ready item: `wave.py open` records the base commit, the members that already have a PR and the close deadline; each new run joins with `codex-local.py run --wave <id>` and starts at that base. A wave takes packages of one type, so its PR holds one type (rul-directive-2026-12-08-general-gates-no-domain-lists). [wave.py, codex-local.py]
+- Open a wave with one triage of every ready item: `wave.py open` records the base commit, the members that already have a PR and the close deadline; each new run joins with `local-agents-run.py run --wave <id>` and starts at that base. A wave takes packages of one type, so its PR holds one type (rul-directive-2026-12-08-general-gates-no-domain-lists). [wave.py, local-agents-run.py]
 - Before a parallel wave, run `conflict-matrix.py --repo <clone> --open-prs --local-ahead --fetch`, generated files excluded. [conflict-matrix.py: report]
 - Packages with a real conflict (overlapping hunks or a shared migration chain) share one worktree and one PR; overlap without a conflict runs in parallel. [conflict-matrix.py: report]
 - Work that depends on an unmerged PR stacks on that PR's pushed head instead of waiting; the stacked PR names its base, merge order and acceptance. [manual]
@@ -26,7 +26,7 @@ Terms
 - A dispatching session arms a recurring board tick at its start (default every 20 min, plain configuration) and runs until the board is empty. [manual]
 - PRs are split by type of change (for example test slimming, refactor, defect fix, feature, documentation; the overlay may name its own list): group small items of one type and one area (default 3 to 5, plain configuration) into one run and one PR; items of different types never share a PR (rul-directive-2026-12-08-general-gates-no-domain-lists). [manual]
 - Route by complexity, never by the area a task touches: mechanical work (a verified tool or an explicit edit list) to the cheap tier, specified work with explicit steps to the standard tier, work the executor must design or judge (ambiguous requirements, cross-module invariants, concurrency) to the strong tier (rul-directive-2026-12-08-model-by-complexity). The overlay names agents and models. [manual]
-- A coding run on a build node may go through `rdispatch.py run` with a spec on stdin (goal, allowed_write_paths, verify_cmd, base, branch): it checks the write-path whitelist, the diff cap and the verify command itself, repairs, moves across nodes and models, and returns a short receipt. Wave members keep `codex-local.py run --wave`. [rdispatch.py, remote-dispatch-guard]
+- A coding run on a build node may go through `rdispatch.py run` with a spec on stdin (goal, allowed_write_paths, verify_cmd, base, branch): it checks the write-path whitelist, the diff cap and the verify command itself, repairs, moves across nodes and models, and returns a short receipt. Wave members keep `local-agents-run.py run --wave`. [rdispatch.py, remote-dispatch-guard]
 - The advisor follows its default consultation timing (the tool's own guidance) until the Owner arranges otherwise (rul-directive-2026-12-08-general-gates-no-domain-lists). [manual]
 - Every Agent, SendMessage and Workflow call carries the dispatch-hygiene block (waiting and looping branches, these rules). [pre-dispatch hook]
 - A brief that starts a lane session carries a `<marker>: <role>` line so the stop guard and the waker route to that session. [role-autoregister]
@@ -39,7 +39,7 @@ Every brief states:
 - commit rules (below), and whether this dispatch publishes; no background waits, so an executor that would wait on CI reports back;
 - never `stray-procs.sh --kill`; run `stray-procs.sh <own worktree>` before reporting;
 - output: changed files with file:line, exact commands and counts, red proof, pins to re-record, what was not done.
-[codex-local.py templates and the Codex AGENTS.md for Codex; manual for subagent briefs]
+[local-agents-run.py templates and the Codex AGENTS.md for Codex; manual for subagent briefs]
 
 ## 2. Work
 
@@ -50,7 +50,7 @@ Every brief states:
 - Commit early (about 40 tool calls to the first commit is a sizing signal). An executor at its turn limit is still alive: never take over its worktree. [manual]
 - No base merge during the work; the single base merge belongs to the land step. [manual; main-merge-guard refuses a second one]
 - A wave member works unpushed: red proof and targeted tests on a build node, no PR and no base merge until the wave closes. [wave.py]
-- Never compute or edit hash pins (fingerprints, prompt hashes, identity pins, generated manifests) during the work; list them as `pins to re-record`. [codex-local.py fix template]
+- Never compute or edit hash pins (fingerprints, prompt hashes, identity pins, generated manifests) during the work; list them as `pins to re-record`. [local-agents-run.py fix template]
 - Red proof first on the unchanged code; then run only added or changed tests and files that import changed code, on a build node. [node-check.py]
 - Never run whole directories or the full suite before the merge queue; the batch gate runs the full suite. [manual]
 - Each kind of verification runs once per final head; reuse a pass for unchanged behaviour. [manual]
@@ -64,8 +64,8 @@ Every brief states:
 - An accepted rdispatch patch is already applied to the branch's local worktree: review and commit it like a collected run. A handback (exit 3) belongs to the dispatching session: take it over, then `rdispatch.py ack <id>`; `rdispatch.py reap` closes a dispatch whose dispatcher process is gone. [remote-dispatch-guard: Stop]
 - Every open line of work has a wake (a run's completion notice, a Monitor, the board tick); give a line with no wake one before the turn ends. [manual]
 - An executor's claim counts only with commands and result counts; verify the diff and the red proof yourself. [manual]
-- Tracking counts Claude subagent and session work as well as Codex runs, matched by branch ancestry and patch-id against pushed PR heads and the default branch. [stale-work-watch.py, codex-local.py auto-collect]
-- Retire a run as soon as its work is in a pushed PR, so the board never shows it as waiting. [collect-to-pr.py --retire, codex-local.py auto-collect]
+- Tracking counts Claude subagent and session work as well as Codex runs, matched by branch ancestry and patch-id against pushed PR heads and the default branch. [stale-work-watch.py, local-agents-run.py auto-collect]
+- Retire a run as soon as its work is in a pushed PR, so the board never shows it as waiting. [collect-to-pr.py --retire, local-agents-run.py auto-collect]
 
 ## 4. Publish
 

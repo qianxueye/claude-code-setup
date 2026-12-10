@@ -1372,9 +1372,9 @@ def task_path(rec):
 def task_warnings(body):
     out = []
     if FILL_MARK in body:
-        out.append("body still has %d %s…>> placeholders; codex-local.py run refuses it" % (body.count(FILL_MARK), FILL_MARK))
+        out.append("body still has %d %s…>> placeholders; local-agents-run.py run refuses it" % (body.count(FILL_MARK), FILL_MARK))
     if "「" in body or "」" in body:
-        out.append("body quotes text in 「」; cite record ids instead; codex-local.py run refuses it")
+        out.append("body quotes text in 「」; cite record ids instead; local-agents-run.py run refuses it")
     return out
 
 
@@ -2898,7 +2898,7 @@ def cmd_import_task(con, a):
 TASK_CLOSED = ("done",)
 LIVING_TASKS = tuple(t for t in os.environ.get("RECORDS_LIVING_TASKS", "").split(",") if t)
 LIVING_PREFIXES = tuple(t for t in os.environ.get("RECORDS_LIVING_PREFIXES", "task-workspace-").split(",") if t)
-REPOS_JSON = os.environ.get("RECORDS_REPOS_JSON") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "codex-local.repos.json")
+REPOS_JSON = os.environ.get("RECORDS_REPOS_JSON") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "local-agents-run.repos.json")
 GH = os.environ.get("RECORDS_GH") or "gh"
 FOLLOWUPS_TSV = os.environ.get("RECORDS_FOLLOWUPS") or os.path.expanduser("~/.claude/tools/merge-train/followups.tsv")
 NO_REF_REPOS = ("atc",)  # a run whose branch is gone closes only in these Codex repos
@@ -2923,7 +2923,7 @@ def run_out(args, cwd=None):
 
 
 def repo_configs(homes_only=False):
-    """Codex repos with a GitHub name and a local clone, from codex-local.repos.json; homes_only keeps every repo with a run home."""
+    """Codex repos with a GitHub name and a local clone, from local-agents-run.repos.json; homes_only keeps every repo with a run home."""
     with open(REPOS_JSON, encoding="utf-8") as f:
         cfg = json.load(f)
     if homes_only:
@@ -4158,7 +4158,7 @@ def build_parser():
     s.add_argument("--apply", action="store_true", help="write the closes; default writes nothing")
     s.add_argument("--since", type=int, metavar="DAYS", help="only task records dated within DAYS days")
     s.add_argument("--pr", type=int, action="append", help="only runs whose branch is the head of this PR (repeatable)")
-    s.add_argument("--repo", help="Codex repo key from codex-local.repos.json (default: all)")
+    s.add_argument("--repo", help="Codex repo key from local-agents-run.repos.json (default: all)")
     common(s)
     s.set_defaults(fn=cmd_task_close_merged)
 

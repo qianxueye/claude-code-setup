@@ -4,7 +4,7 @@ session-end, and stop_reason() for dispatch-stop-guard.py. Every mode fails open
 
 Kill switches: REMOTE_DISPATCH_HOOKS_OFF=1, or <state>/hooks-off/all, or <state>/hooks-off/<mode>.
 Log-only checks (missing dispatch fields, bare-ssh coding agents) block only while <state>/ENFORCE exists.
-A direct codex-local.py run or codex-queue.py submit|drain always blocks; its own switch is <state>/hooks-off/direct-launch.
+A direct local-agents-run.py run or codex-queue.py submit|drain always blocks; its own switch is <state>/hooks-off/direct-launch.
 """
 import calendar
 import importlib.util
@@ -180,7 +180,7 @@ def force_push(seg):
 
 
 def protected_roots():
-    reg = read_json(os.path.join(TOOLS, "codex-local.repos.json"), {})
+    reg = read_json(os.path.join(TOOLS, "local-agents-run.repos.json"), {})
     roots = {"/", HOME, os.path.join(HOME, ".claude")}
     for p in (config().get("hooks") or {}).get("protected_paths") or []:
         if isinstance(p, str) and p:
@@ -215,7 +215,7 @@ SSH_OPTS_WITH_VALUE = {"-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L
 
 
 def ssh_hosts():
-    hosts = read_json(os.environ.get("CODEX_LOCAL_HOSTS_FILE") or os.path.join(TOOLS, "codex-local.hosts.json"), {})
+    hosts = read_json(os.environ.get("LOCAL_AGENTS_RUN_HOSTS_FILE") or os.path.join(TOOLS, "local-agents-run.hosts.json"), {})
     names = set()
     for name, h in hosts.items() if isinstance(hosts, dict) else []:
         names.add(name)
@@ -254,7 +254,7 @@ def dispatch_spec_gap(cmd):
     return ", ".join(gaps)
 
 
-DIRECT = {"codex-local.py": ("run",), "codex-queue.py": ("submit", "drain")}
+DIRECT = {"local-agents-run.py": ("run",), "codex-queue.py": ("submit", "drain")}
 SHELLS = {"bash", "sh", "zsh"}
 
 
@@ -317,7 +317,7 @@ def pre(payload):
         host = bare_ssh_agent(seg, cmd, hosts)
         if host:
             msg = ("remote-dispatch-guard: a coding agent launched over bare ssh on build node %s bypasses the dispatcher; "
-                   "use rdispatch.py run (or codex-local.py run --host)." % host)
+                   "use rdispatch.py run (or local-agents-run.py run --host)." % host)
             log(("block " if enforce() else "log-only ") + "bare-ssh agent on %s" % host)
             if enforce():
                 print(msg, file=sys.stderr)

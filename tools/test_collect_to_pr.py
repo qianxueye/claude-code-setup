@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Tests for collect-to-pr.py in a scratch repo with stubbed gh, node-check, codex-local and records."""
+"""Tests for collect-to-pr.py in a scratch repo with stubbed gh, node-check, local-agents-run and records."""
 import json
 import os
 import stat
@@ -43,14 +43,14 @@ class Env(unittest.TestCase):
         self.stub("gh", 'echo "gh $*" >> "$LOG"\n'
                   'case "$1 $2" in "pr view") cat "$PRJSON";; "pr create") cat >"$LOG.body"; echo https://example.test/o/r/pull/77;; "pr list") case "$*" in *--head*) cat "$LISTJSON";; *) cat "$OPENJSON";; esac;; esac')
         self.stub("node-check", 'echo "node $*" >> "$LOG"')
-        self.stub("codex-local", 'echo "codex $*" >> "$LOG"')
+        self.stub("local-agents-run", 'echo "codex $*" >> "$LOG"')
         self.open_json = t + "/open.json"
         self.ruling_file = t + "/ruling.json"
         open(self.open_json, "w").write("[]")
         self.stub("records", 'echo "records $*" >> "$LOG"\n[ "$1" = get ] && { case "$2" in rul-*) cat "$RFILE" || exit 1;; *) cat "$QFILE";; esac; }; exit 0')
         self.env = dict(os.environ, LOG=self.log, PRJSON=self.pr_json, LISTJSON=self.list_json, OPENJSON=self.open_json, RFILE=self.ruling_file, COLLECT_CONFIG=self.cfg, COLLECT_RETRY_DELAYS="0,0,0", QFILE=self.queue_file,
                         COLLECT_GH=self.bin + "/gh", COLLECT_NODE_CHECK=self.bin + "/node-check",
-                        COLLECT_CODEX_LOCAL=self.bin + "/codex-local", COLLECT_RECORDS=self.bin + "/records")
+                        COLLECT_LOCAL_AGENTS_RUN=self.bin + "/local-agents-run", COLLECT_RECORDS=self.bin + "/records")
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -468,7 +468,7 @@ class CollectTests(Env):
         r = self.run_tool("--branch", "feat", "--into-pr", "9", "--tests", "tests/test_a.py")
         self.assertEqual(r.returncode, 4)
         self.assertEqual(self.remote_has("feat"), "")
-        self.stub("codex-local", "exit 1")
+        self.stub("local-agents-run", "exit 1")
         self.stub("node-check", "exit 0")
         r = self.run_tool("--branch", "feat", "--into-pr", "9", "--retire", "run-1", "--tests", "tests/test_a.py")
         self.assertEqual(r.returncode, 6)

@@ -1,4 +1,4 @@
-"""Self-test for `codex-local.py status` on fixture dirs; run with: /usr/bin/python3 -m pytest -q test_codex_local_status.py"""
+"""Self-test for `local-agents-run.py status` on fixture dirs; run with: /usr/bin/python3 -m pytest -q test_local_agents_run_status.py"""
 import importlib.util
 import json
 import os
@@ -7,13 +7,13 @@ import time
 
 import pytest
 
-SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "codex-local.py")
+SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "local-agents-run.py")
 TASK = "t1"
 
 
 @pytest.fixture()
 def cl(tmp_path, monkeypatch):
-    spec = importlib.util.spec_from_file_location("codex_local_under_test", SRC)
+    spec = importlib.util.spec_from_file_location("local_agents_run_under_test", SRC)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     home = tmp_path / "home"

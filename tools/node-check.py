@@ -45,7 +45,7 @@ RUN_KEEP_S = 7 * 86400
 RUN = None
 PY_SYNC = "uv sync --frozen --extra dev --extra structure --extra charts"
 
-spec = importlib.util.spec_from_file_location("codex_local", os.path.join(TOOLS, "codex-local.py"))
+spec = importlib.util.spec_from_file_location("local_agents_run", os.path.join(TOOLS, "local-agents-run.py"))
 cl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cl)
 
@@ -244,7 +244,7 @@ def prune_runs(now):
 
 
 class RunRecord:
-    """One JSON file per invocation, read by `codex-local.py status` for the /codex pane."""
+    """One JSON file per invocation, read by `local-agents-run.py status` for the /codex pane."""
 
     def __init__(self, cmd, worktree, head, uncommitted, log, wait_s, stall_s):
         now = time.time()

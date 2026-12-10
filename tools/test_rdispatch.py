@@ -357,7 +357,7 @@ def test_receipt_is_truncated(tmp_path):
 def test_receipt_without_apply_points_at_the_patch(tmp_path):
     d, prov, cfg = make(tmp_path, [{"verify_rc": 0}])
     st = d.run(spec(cfg, apply=False), resolve)
-    assert st["status"] == "accepted" and '"seed_dispatch": "%s"' % st["id"] in st["receipt"] and "codex-local.py commit" not in st["receipt"]
+    assert st["status"] == "accepted" and '"seed_dispatch": "%s"' % st["id"] in st["receipt"] and "local-agents-run.py commit" not in st["receipt"]
 
 
 def test_launch_timeout_without_ssh_errors_is_busy_not_down():
@@ -432,7 +432,7 @@ def test_launch_that_starts_no_run_leaves_its_record_for_the_retry(tmp_path, mon
 
 
 class StartedCL:
-    """codex-local stand-in whose launch always reaches a started run."""
+    """local-agents-run stand-in whose launch always reaches a started run."""
     RECORDS_PY = "records.py"
 
     def __init__(self, tmp_path):
@@ -466,7 +466,7 @@ def test_launch_past_its_deadline_is_not_killed_once_the_run_is_being_started(tm
             self.waits += 1
             if self.waits < 3:
                 events.append("waited")
-                raise rd.subprocess.TimeoutExpired("codex-local", timeout)
+                raise rd.subprocess.TimeoutExpired("local-agents-run", timeout)
             return 0
 
         def kill(self):
@@ -506,7 +506,7 @@ def codex_prov(tmp_path, cl):
     return prov
 
 
-def test_item_and_dest_need_a_codex_local_that_accepts_them(tmp_path, monkeypatch):
+def test_item_and_dest_need_a_local_agents_run_that_accepts_them(tmp_path, monkeypatch):
     cfg = rd.load_config(os.path.join(str(tmp_path), "absent.json"))
     s = {"goal": "g", "verify_cmd": "true", "allowed_write_paths": ["a"], "base": "b", "branch": "c", "repo": "r", "item": "25.1", **D}
     monkeypatch.setattr(rd, "_RUN_FLAGS", [frozenset({"--wave"})])
@@ -521,7 +521,7 @@ def test_finish_applies_only_the_verified_patch_and_reports_a_failed_retire(tmp_
 
     def run(cmd, stdout=None, **k):
         calls.append(cmd)
-        stdout.write(b"codex-local.py: error: invalid choice: 'retire'\n")
+        stdout.write(b"local-agents-run.py: error: invalid choice: 'retire'\n")
         return argparse.Namespace(returncode=0 if cmd[2] == "report" else 2)
     monkeypatch.setattr(rd.subprocess, "run", run)
     prov = codex_prov(tmp_path, argparse.Namespace(load_meta=lambda tdir: {"patch_applied": "other", "wt": "/wt"}))
@@ -728,11 +728,11 @@ def test_overlap_detects_shared_paths():
 
 # ---------------------------------------------------------------- engine flags
 
-def test_codex_local_verify_gate_lines_only_with_the_flag(tmp_path):
-    shutil.copy(os.path.join(HERE, "codex-local.py"), tmp_path / "codex-local.py")
-    (tmp_path / "codex-local.repos.json").write_text(json.dumps({"other": {
+def test_local_agents_run_verify_gate_lines_only_with_the_flag(tmp_path):
+    shutil.copy(os.path.join(HERE, "local-agents-run.py"), tmp_path / "local-agents-run.py")
+    (tmp_path / "local-agents-run.repos.json").write_text(json.dumps({"other": {
         "home": str(tmp_path), "launcher": "generic-impl.sh", "repo": None, "wt_parent": str(tmp_path), "gh": "q/<repo>", "triage_root": str(tmp_path)}}))
-    cl = load("codex_local_under_test", str(tmp_path / "codex-local.py"))
+    cl = load("local_agents_run_under_test", str(tmp_path / "local-agents-run.py"))
     h = {"work_root": "~/codex-work/codex-local-runs", "env": {}, "path_prefix": [], "writable_roots": [], "stall_watch": "~/w.py",
          "codex": "~/codex", "os": "linux"}
     base = dict(task="t1", repo="other", model="m", effort="high", host="n1", stall_sec=None, web=False)
