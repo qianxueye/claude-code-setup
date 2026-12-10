@@ -814,17 +814,10 @@ def test_level_one_starts_on_winqwen_when_p03qwen_is_at_capacity(tmp_path):
     assert st["attempts"][0]["reason"] == "no_capacity" and st["status"] == "accepted" and not p03.launches and len(win.launches) == 1
 
 
-def test_review_round_lifts_the_level(tmp_path):
+def test_review_round_does_not_lift_the_level(tmp_path):
     cfg = make(tmp_path, [], levels=sol_levels())[2]
-    assert spec(cfg, difficulty=2, review_round=4)["effective_level"] == 5
-    assert spec(cfg, difficulty=2, review_round=2)["effective_level"] == 4
-    assert spec(cfg, difficulty=5, review_round=3)["effective_level"] == 5
-    assert spec(cfg, difficulty=2, review_round=3)["effective_level"] == 5
-    assert spec(cfg, difficulty=3, review_round=43, design_record="task-atc-x-design")["effective_level"] == 3
-    assert spec(cfg, difficulty=2, review_round=1)["effective_level"] == 2
-    d = make(tmp_path, [{"verify_rc": 0}], levels=sol_levels())[0]
-    out, _ = d.ladder(spec(cfg, difficulty=2, review_round=4), 0.0)
-    assert [(e["model"], e["tier"]) for e in out] == [("astra", "L5")]
+    assert spec(cfg, difficulty=2, review_round=4)["effective_level"] == 2
+    assert spec(cfg, difficulty=3, review_round=43, design_record="task-x-design")["effective_level"] == 3
 
 
 def test_design_record_must_name_a_task_record(tmp_path):
