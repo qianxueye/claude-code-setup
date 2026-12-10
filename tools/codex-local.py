@@ -288,6 +288,10 @@ def slot_lock(wait: int = 120, path: Optional[str] = None) -> Iterator[None]:
         os.close(fd)
 
 
+PG_PORT_BASE = int(os.environ.get("CODEX_LOCAL_PG_PORT_BASE") or 55400)  # plain configuration
+PG_PORT_SPAN = int(os.environ.get("CODEX_LOCAL_PG_PORT_SPAN") or 400)  # plain configuration
+
+
 def pg_port(task: str) -> int:
     """Port the webapp launcher derives: 55400 + cksum(task + newline) % 400."""
     r = sh(["cksum"], stdin=task + "\n")
@@ -2761,10 +2765,18 @@ def atc_env_lines(task: str, src: str) -> List[str]:
         '%s >>"$D/sync.log" 2>&1 || envfail "uv sync rc=$?"' % WEB_PY_SYNC,
         'export PATH=%s:"$PATH"' % shlex.quote(src + "/.venv/bin"),
         # The repository refuses to start PostgreSQL inside the Codex sandbox, so the server runs here and tests get its DSN.
-        'port=$(( 55400 + $(cksum <<< %s | cut -d" " -f1) %% 400 ))' % shlex.quote(task),
         '[ -d "$D/pg" ] || initdb -D "$D/pg" -U codex --auth=trust -E UTF8 >>"$D/sync.log" 2>&1 || envfail "initdb"',
-        'pg_ctl -D "$D/pg" -w -t 30 -l "$D/pg.log" -o "-p $port -h 127.0.0.1 -k \'\' -c fsync=off -c full_page_writes=off '
-        '-c synchronous_commit=off -c max_connections=200" start >>"$D/sync.log" 2>&1 || envfail "pg_ctl start on port $port"',
+        # Hash start, then probe upward inside the range; a lost bind race retries the next port (3 starts at most).
+        'off=$(( $(cksum <<< %s | cut -d" " -f1) %% %d )); n=0; starts=0; port=""' % (shlex.quote(task), PG_PORT_SPAN),
+        'while [ -z "$port" ]; do\n'
+        '  [ $n -ge %d ] && envfail "no free PostgreSQL port in %d-%d"\n'
+        '  p=$(( %d + (off + n) %% %d )); n=$((n + 1))\n'
+        '  nc -z 127.0.0.1 $p >/dev/null 2>&1 && continue\n'
+        '  [ $starts -ge 3 ] && envfail "pg_ctl start failed 3 times (last port $p)"\n'
+        '  starts=$((starts + 1))\n'
+        '  if pg_ctl -D "$D/pg" -w -t 30 -l "$D/pg.log" -o "-p $p -h 127.0.0.1 -k \'\' -c fsync=off -c full_page_writes=off '
+        '-c synchronous_commit=off -c max_connections=200" start >>"$D/sync.log" 2>&1; then port=$p; fi\n'
+        'done' % (PG_PORT_SPAN, PG_PORT_BASE, PG_PORT_BASE + PG_PORT_SPAN - 1, PG_PORT_BASE, PG_PORT_SPAN),
         'createdb -h 127.0.0.1 -p $port -U codex app_test >>"$D/sync.log" 2>&1 || envfail "createdb"',
         'export TEST_PG_DSN="postgresql+asyncpg://codex@127.0.0.1:$port/app_test"',
     ]
