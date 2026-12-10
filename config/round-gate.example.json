@@ -1,16 +1,15 @@
 {
   "gh_repo": "your-account/your-repo",
   "remote": "origin",
+  "pr_remote": "",
   "main": "main",
   "max_rounds": 3,
-  "review_author": "remote-codex-review",
+  "review_author": "remote-codex-review[bot]",
   "review_marker": "<!--\\s*remote-codex-review\\s+head=([0-9a-f]{7,40})",
   "trailer": "Redesign-Record",
-  "redesign_check": [
-    "/usr/bin/python3",
-    "~/.claude/tools/records.py",
-    "get",
-    "{id}"
-  ],
-  "redesign_cite": "your-redesign-rule-id"
+  "redesign_check": [],
+  "redesign_cite": "",
+  "redesign_reject_exit": [
+    1
+  ]
 }

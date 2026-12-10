@@ -19,12 +19,14 @@ CONFIG_PATH = os.environ.get("ROUND_GATE_CONFIG") or os.path.expanduser("~/.clau
 DEFAULTS = {
     "gh_repo": "",  # owner/name holding the PRs; empty uses the push destination
     "remote": "origin",
+    "pr_remote": "",  # remote that hosts the PR refs (the upstream when pushing from a fork); empty uses remote
     "main": "main",
     "max_rounds": 3,  # plain configuration: reviewed heads since the last redesign before fix rounds stop
-    "review_author": "remote-codex-review",  # login of the review app; reviews by anyone else are not counted
+    "review_author": "remote-codex-review[bot]",  # exact login of the review app (account type Bot); others are not counted
     "review_marker": r"<!--\s*remote-codex-review\s+head=([0-9a-f]{7,40})",  # group 1 is the reviewed head
     "trailer": "Redesign-Record",
     "redesign_check": [],  # argv with {id} and {pr}; exit 0 with redesign_cite in stdout accepts; empty accepts no redesign
+    "redesign_reject_exit": [1],  # verifier exit codes meaning "rejected"; any other nonzero exit means the record was unreadable
     "redesign_cite": "",  # text ({id} and {pr} expanded) the verifier's output must contain to accept
 }
 ZERO = "0" * 40
@@ -96,6 +98,8 @@ def redesign_ok(rid: str, pr: int) -> bool:
         p = subprocess.run([os.path.expanduser(fill(x)) for x in CFG["redesign_check"]], capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError) as e:
         raise Unknown(f"redesign check for {rid} did not run: {e}")
+    if p.returncode in CFG["redesign_reject_exit"]:
+        return False
     if p.returncode != 0:
         raise Unknown(f"redesign check for {rid} exited {p.returncode}")
     return fill(CFG["redesign_cite"]) in p.stdout
@@ -104,11 +108,17 @@ def redesign_ok(rid: str, pr: int) -> bool:
 def check_pr(n: int, repo: str, sha: str, remote: str) -> int:
     author = CFG["review_author"]
     reviews = [r for page in gh_json(f"repos/{repo}/pulls/{n}/reviews?per_page=100") for r in page]
-    heads = {m.group(1) for r in reviews if ((r.get("user") or {}).get("login") or "").removesuffix("[bot]") == author
-             for m in MARK.finditer(r.get("body") or "")}
+    heads = set()
+    for r in reviews:
+        user = r.get("user") or {}
+        if user.get("login") != author or user.get("type") != "Bot":
+            continue
+        for m in MARK.finditer(r.get("body") or ""):  # the review's own commit_id names the head; the marker only selects it
+            cid = r.get("commit_id") or ""
+            heads.add(cid if cid.startswith(m.group(1)) else m.group(1))
     if len(heads) < CFG["max_rounds"]:  # no redesign can raise the count
         return 0
-    sh("git", "fetch", "-q", CFG["remote"], f"pull/{n}/head")
+    sh("git", "fetch", "-q", CFG["pr_remote"] or CFG["remote"], f"pull/{n}/head")
     # rounds since the newest accepted redesign already on the PR; a reused id never moves the reset point
     hist = own_trailers(remote) if remote != ZERO else []
     order = [c for c, _ in hist]
