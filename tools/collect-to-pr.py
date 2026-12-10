@@ -151,18 +151,17 @@ def decide_new(args, cfg, gh, head):
 
 
 def source_tests(base, branch, tests_dir, cap=40):
-    """Changed test files plus direct importers of changed modules; over the cap, changed tests come first."""
+    """Changed test files, direct importers of changed modules and neighbours of changed test helpers; over the cap, in that order."""
     changed = git("diff", "--name-only", "%s...%s" % (base, branch)).splitlines()
-    direct = set()
+    edited, neighbours = set(), set()
     for f in changed:
         if not (f.startswith(tests_dir + "/") and f.endswith(".py") and os.path.exists(f)):
             continue
         if TEST_FILE.match(os.path.basename(f)):
-            direct.add(f)
+            edited.add(f)
         else:
             d = os.path.dirname(f) + "/"
-            direct.update(t for t in git("ls-files", d).splitlines() if TEST_FILE.match(os.path.basename(t)) and os.path.exists(t))
-    direct = sorted(direct)
+            neighbours.update(t for t in git("ls-files", d).splitlines() if TEST_FILE.match(os.path.basename(t)) and os.path.exists(t))
     importers = set()
     for f in changed:
         if not f.endswith(".py") or f.startswith(tests_dir + "/") or not os.path.exists(f):
@@ -178,10 +177,10 @@ def source_tests(base, branch, tests_dir, cap=40):
         for t in git("ls-files", tests_dir).splitlines():
             if t.endswith(".py") and rx.search(open(t, encoding="utf-8", errors="replace").read()):
                 importers.add(t)
-    found = sorted(set(direct) | importers)
+    found = sorted(edited | importers | neighbours)
     if len(found) <= cap:
         return found
-    chosen = (direct + sorted(importers - set(direct)))[:cap]
+    chosen = (sorted(edited) + sorted(importers - edited) + sorted(neighbours - edited - importers))[:cap]
     print("collect-to-pr: selected %d test file(s), skipped %d; the batch gate covers the rest" % (len(chosen), len(found) - len(chosen)))
     return chosen
 

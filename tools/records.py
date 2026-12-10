@@ -1370,7 +1370,7 @@ def task_path(rec):
 
 
 QUEUE_TASKS = tuple(t for t in os.environ.get("RECORDS_QUEUE_TASKS", "").split(",") if t)
-QUEUE_ITEM_RE = re.compile(os.environ.get("RECORDS_QUEUE_ITEM_RE") or r"^(\d+[a-z]?(?:\.\d+)?)\. \[")
+QUEUE_ITEM_RE = re.compile(os.environ.get("RECORDS_QUEUE_ITEM_RE") or r"^\s*-?\s*(\S+)\. \[")
 
 
 def check_queue_ids(rid, body):

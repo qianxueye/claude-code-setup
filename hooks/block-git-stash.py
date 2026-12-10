@@ -194,7 +194,10 @@ def runs_stash(cmd: str) -> bool:
 def is_copy(inv):
     sub, args = inv["sub"], inv["args"]
     if sub in RECOVERY:
-        return not RECOVERY[sub].intersection(args)
+        opts = args[:args.index("--")] if "--" in args else args  # operands after -- are never mode flags
+        if sub == "apply":
+            return "--apply" in opts or not RECOVERY[sub].intersection(opts)
+        return not (opts and "--" not in args and set(opts) <= RECOVERY[sub])
     return sub == "patch" and "--dry-run" not in args and inv["fed"]
 
 
