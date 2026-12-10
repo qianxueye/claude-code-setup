@@ -195,7 +195,7 @@ def owner_of(item):
     if item.get("kind") == "wait":
         return fallback
     meta = _run_meta(item)
-    key = item.get("route_key") or meta.get("host") or item.get("branch") or ""
+    key = item.get("route_key") or (meta.get("host") if item.get("kind") == "run" else "") or item.get("branch") or ""
     raw = meta.get("owner") if isinstance(meta.get("owner"), str) else ""
     entry = roles.get(raw)   # one registry snapshot: a registered role keeps its exact spelling (names may hold spaces), anything else is trimmed
     recorded = raw if isinstance(entry, dict) and entry.get("session") else raw.strip()
