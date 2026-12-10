@@ -3,7 +3,7 @@
 
 A redesign is a pushed commit carrying the trailer `<trailer>: <record id>` that redesign_check accepts; rounds count again from it,
 and a record id resets the count once. A push that only merges <remote>/<main> passes. Unreadable GitHub or record state refuses.
-Usage (from a pre-push hook, once per pushed ref): round-gate.py <local sha> <remote sha or zeros> <branch>
+Usage (from a pre-push hook, once per pushed ref): round-gate.py <local sha> <remote sha or zeros> <branch> [<push url>]
 Config: ROUND_GATE_CONFIG (default ~/.claude/tools/round-gate.json); keys in config/round-gate.example.json, design in the README.
 """
 from __future__ import annotations
@@ -13,20 +13,26 @@ import os
 import re
 import subprocess
 import sys
+import urllib.parse
 
 CONFIG_PATH = os.environ.get("ROUND_GATE_CONFIG") or os.path.expanduser("~/.claude/tools/round-gate.json")
 DEFAULTS = {
-    "gh_repo": "",  # owner/name; empty reads it from the remote's URL
+    "gh_repo": "",  # owner/name holding the PRs; empty uses the push destination
     "remote": "origin",
     "main": "main",
     "max_rounds": 3,  # plain configuration: reviewed heads since the last redesign before fix rounds stop
+    "review_author": "remote-codex-review",  # login of the review app; reviews by anyone else are not counted
     "review_marker": r"<!--\s*remote-codex-review\s+head=([0-9a-f]{7,40})",  # group 1 is the reviewed head
     "trailer": "Redesign-Record",
-    "redesign_check": [],  # argv with {id}; exit 0 and redesign_cite in stdout accept the record; empty accepts any id
-    "redesign_cite": "",  # text the accepted record must contain (for example the rule it implements); empty skips the check
+    "redesign_check": [],  # argv with {id} and {pr}; exit 0 with redesign_cite in stdout accepts; empty accepts no redesign
+    "redesign_cite": "",  # text ({id} and {pr} expanded) the verifier's output must contain to accept
 }
 ZERO = "0" * 40
 REPO_URL = re.compile(r"github\.com[:/]([^/\s]+)/([^/\s]+?)(?:\.git)?/?$")
+
+
+class Unknown(RuntimeError):
+    """A fact the decision needs could not be read."""
 
 
 def load_config() -> dict:
@@ -40,7 +46,6 @@ def load_config() -> dict:
 
 CFG = load_config()
 MARK = re.compile(CFG["review_marker"])
-TRAILER = re.compile(r"^%s:\s*(\S+)\s*$" % re.escape(CFG["trailer"]), re.M)
 MAIN = "%s/%s" % (CFG["remote"], CFG["main"])
 
 
@@ -54,82 +59,109 @@ def gh_json(path: str):
             return json.loads(sh("gh", "api", path, "--paginate", "--slurp"))
         except Exception:
             continue
-    raise RuntimeError(f"GitHub read failed: {path}")
+    raise Unknown(f"GitHub read failed: {path}")
 
 
-def gh_repo() -> str:
-    if CFG["gh_repo"]:
-        return CFG["gh_repo"]
-    m = REPO_URL.search(sh("git", "remote", "get-url", CFG["remote"]).strip())
+def repo_of(url: str) -> str:
+    m = REPO_URL.search(url.strip())
     if not m:
-        raise RuntimeError("gh_repo not set and the remote URL names no GitHub repository")
+        raise Unknown(f"push destination {url.strip()!r} names no GitHub repository")
     return f"{m.group(1)}/{m.group(2)}"
 
 
 def is_ancestor(a: str, b: str) -> bool:
-    return subprocess.run(["git", "merge-base", "--is-ancestor", a, b], capture_output=True).returncode == 0
+    rc = subprocess.run(["git", "merge-base", "--is-ancestor", a, b], capture_output=True).returncode
+    if rc not in (0, 1):
+        raise Unknown(f"cannot compare {a[:12]} with {b[:12]}")
+    return rc == 0
 
 
-def redesign_ok(rid: str) -> bool:
+def own_trailers(*revs: str) -> list:
+    """[(sha, [record ids])] of the PR's own commits (not on main), newest first, read from git's trailer block."""
+    fmt = "%H%x00%(trailers:key=" + CFG["trailer"] + ",valueonly,separator=%x01)"
+    out = sh("git", "log", "--topo-order", "--format=" + fmt, *revs, "^" + MAIN)
+    rows = []
+    for line in out.splitlines():
+        if "\x00" in line:
+            c, ids = line.split("\x00", 1)
+            rows.append((c, [i.strip() for i in ids.split("\x01") if i.strip()]))
+    return rows
+
+
+def redesign_ok(rid: str, pr: int) -> bool:
     if not CFG["redesign_check"]:
-        return bool(rid)
-    try:
-        out = sh(*[os.path.expanduser(x.replace("{id}", rid)) for x in CFG["redesign_check"]])
-    except Exception:
         return False
-    return CFG["redesign_cite"] in out
+    fill = lambda x: x.replace("{id}", rid).replace("{pr}", str(pr))  # noqa: E731
+    try:
+        p = subprocess.run([os.path.expanduser(fill(x)) for x in CFG["redesign_check"]], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Unknown(f"redesign check for {rid} did not run: {e}")
+    if p.returncode != 0:
+        raise Unknown(f"redesign check for {rid} exited {p.returncode}")
+    return fill(CFG["redesign_cite"]) in p.stdout
+
+
+def check_pr(n: int, repo: str, sha: str, remote: str) -> int:
+    author = CFG["review_author"]
+    reviews = [r for page in gh_json(f"repos/{repo}/pulls/{n}/reviews?per_page=100") for r in page]
+    heads = {m.group(1) for r in reviews if ((r.get("user") or {}).get("login") or "").removesuffix("[bot]") == author
+             for m in MARK.finditer(r.get("body") or "")}
+    if len(heads) < CFG["max_rounds"]:  # no redesign can raise the count
+        return 0
+    sh("git", "fetch", "-q", CFG["remote"], f"pull/{n}/head")
+    # rounds since the newest accepted redesign already on the PR; a reused id never moves the reset point
+    hist = own_trailers(remote) if remote != ZERO else []
+    order = [c for c, _ in hist]
+    oldest = {}
+    for c, ids in hist:
+        for r in ids:
+            if redesign_ok(r, n):
+                oldest[r] = c
+    since = min(oldest.values(), key=order.index) if oldest else None
+    rounds = len(heads)
+    if since:
+        full = set()
+        for h in heads:
+            try:
+                full.add(sh("git", "rev-parse", "--verify", f"{h}^{{commit}}").strip())
+            except subprocess.CalledProcessError:
+                raise Unknown(f"reviewed head {h[:12]} of PR #{n} is not available locally")
+        rounds = sum(1 for h in full if h != since and is_ancestor(since, h))
+    if rounds < CFG["max_rounds"]:
+        return 0
+    # only the branch's own new commits count; each must be a two-parent merge of main
+    new = sh("git", "rev-list", sha, f"^{MAIN}", *([f"^{remote}"] if remote != ZERO else [])).split()
+    if new and all(len(sh("git", "rev-list", "--parents", "-n", "1", c).split()) == 3 for c in new) \
+            and all(is_ancestor(sh("git", "rev-parse", f"{c}^2").strip(), MAIN) for c in new):
+        return 0
+    used = {r for _, ids in hist for r in ids}  # one redesign, one reset
+    new_set = set(new)
+    for c, ids in own_trailers(sha):
+        if c in new_set and any(r not in used and redesign_ok(r, n) for r in ids):
+            print(f"pre-push: PR #{n} past {CFG['max_rounds']} review rounds; redesign commit {c[:8]} accepted", file=sys.stderr)
+            return 0
+    print(f"pre-push: PR #{n} has had {rounds} review rounds since its last redesign: stop and redesign. "
+          f"Push only with a commit carrying the trailer '{CFG['trailer']}: <record id>' for an accepted redesign record, "
+          f"or a push that only merges {MAIN}.", file=sys.stderr)
+    return 1
 
 
 def main() -> int:
     sha, remote, branch = sys.argv[1:4]
-    repo = gh_repo()
-    pulls = [p for page in gh_json(f"repos/{repo}/pulls?head={repo.split('/')[0]}:{branch}&state=open&per_page=100") for p in page]
+    push_url = sys.argv[4] if len(sys.argv) > 4 else sh("git", "remote", "get-url", "--push", CFG["remote"])
+    head_repo = repo_of(push_url)
+    repo = CFG["gh_repo"] or head_repo
+    head = urllib.parse.quote(f"{head_repo.split('/')[0]}:{branch}", safe=":/")
+    pulls = [p for page in gh_json(f"repos/{repo}/pulls?head={head}&state=open&per_page=100") for p in page]
     if not pulls:
         return 0
-    n = pulls[0]["number"]
-    reviews = [r for page in gh_json(f"repos/{repo}/pulls/{n}/reviews?per_page=100") for r in page]
-    heads = {m.group(1) for r in reviews for m in MARK.finditer(r.get("body") or "")}
-    sh("git", "fetch", "-q", CFG["remote"], f"pull/{n}/head", CFG["main"])
-    full = set()
-    for h in heads:
-        try:
-            full.add(sh("git", "rev-parse", "--verify", f"{h}^{{commit}}").strip())
-        except Exception:
-            pass
-    # rounds since the newest redesign commit already on the PR
-    base = remote if remote != ZERO else ""
-    since = None
-    oldest = {}  # record id -> its first commit; a reused id never moves the reset point
-    hist = sh("git", "rev-list", "--first-parent", "-n", "400", base or sha).split()
-    for c in hist:
-        for r in TRAILER.findall(sh("git", "log", "-1", "--format=%B", c)):
-            if redesign_ok(r):
-                oldest[r] = c
-    if oldest:
-        since = min(oldest.values(), key=hist.index)
-    rounds = sum(1 for h in full if since is None or (h != since and is_ancestor(since, h)))
-    if rounds < CFG["max_rounds"]:
-        return 0
-    # commits main brought in are not the branch's own; only the branch's own new commits must be merges of main
-    new = sh("git", "rev-list", sha, f"^{remote}", f"^{MAIN}").split() if remote != ZERO else []
-    if new and all(len(sh("git", "rev-list", "--parents", "-n", "1", c).split()) > 2 for c in new) \
-            and all(is_ancestor(sh("git", "rev-parse", f"{c}^2").strip(), MAIN) for c in new):
-        return 0
-    used = set(TRAILER.findall(sh("git", "log", "--format=%B", "-n", "400", remote))) if remote != ZERO else set()
-    for c in new:
-        # a record id already on the PR does not reset the count again: one redesign, one reset
-        if any(redesign_ok(r) and r not in used for r in TRAILER.findall(sh("git", "log", "-1", "--format=%B", c))):
-            print(f"pre-push: PR #{n} past {CFG['max_rounds']} review rounds; redesign commit {c[:8]} accepted", file=sys.stderr)
-            return 0
-    print(f"pre-push: PR #{n} has had {rounds} review rounds since its last redesign: stop and redesign. "
-          f"Push only with a commit carrying '{CFG['trailer']}: <record id>' for an accepted redesign record, "
-          f"or a push that only merges {MAIN}.", file=sys.stderr)
-    return 1
+    sh("git", "fetch", "-q", CFG["remote"], CFG["main"])
+    return max(check_pr(p["number"], repo, sha, remote) for p in pulls)
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as e:  # unreadable state refuses
-        print(f"pre-push: round gate could not read state ({e}); refused. Retry when GitHub is reachable.", file=sys.stderr)
+        print(f"pre-push: round gate could not read state ({e}); refused. Retry when it is readable.", file=sys.stderr)
         sys.exit(1)
