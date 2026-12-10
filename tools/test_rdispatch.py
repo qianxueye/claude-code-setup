@@ -843,7 +843,7 @@ def test_trial_provider_spec_still_runs_its_rungs_first(tmp_path):
     d, prov, cfg = routed(tmp_path, [{"verify_rc": 0}], sol_levels())
     cfg["providers"]["trial"] = {"rungs": [{"model": "t1", "effort": "none"}]}
     d.providers["trial"] = prov
-    s = spec(cfg, provider="trial")
+    s = spec(cfg, provider="trial", provider_reason="trial rungs under test")
     out, _ = d.ladder(s, 0.0)
     assert [(e["model"], e["tier"]) for e in out][:2] == [("t1", "trial"), ("ds", "L3")]
     assert d.run(s, resolve)["attempts"][0]["model"] == "t1"
