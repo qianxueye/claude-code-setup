@@ -9,7 +9,9 @@
   "max_diff_lines": 800,
   "launch_wait_sec": 90,
   "no_capacity_wait_sec": 1800,
-  "stop_block_cap": 2
+  "stop_block_cap": 2,
+  "idle_abort_min": 60,
+  "provider_reason_max_level": 3
  },
  "levels": {
   "L1": {
@@ -18,7 +20,15 @@
      "provider": "deepseek",
      "model": "deepseek-flash",
      "effort": "none",
-     "role": "primary"
+     "role": "primary",
+     "balance": "pool"
+    },
+    {
+     "provider": "deepinfra",
+     "model": "provider-model-id",
+     "effort": "none",
+     "role": "primary",
+     "balance": "pool"
     },
     {
      "provider": "codex",
@@ -123,7 +133,8 @@
    "limits": {
     "max_turns": null,
     "timeout_sec": 1800,
-    "repair_rounds": 1
+    "repair_rounds": 1,
+    "idle_abort_min": 30
    }
   },
   "deepinfra": {
@@ -218,7 +229,12 @@
     ]
    },
    "slots_per_node": 3,
-   "node_slots": {"node-1": [1, 3]}
+   "node_slots": {
+    "node-1": [
+     1,
+     3
+    ]
+   }
   },
   "local-llm-2": {
    "enabled": false,
@@ -329,6 +345,6 @@
   "hooks.direct_codex_wave_open": "plain configuration; while true the pre hook lets a direct codex-local.py run --wave through, for wave fix rounds rdispatch does not take yet; edit hooks.direct_codex_wave_open in this file",
   "levels": "plain configuration (difficulty routing): a task starts at its effective level; an unavailable or peak-window model is replaced by an entry of the same or a higher level; a model failure moves up one level, never down; edit levels in this file",
   "levels.L4.share.fraction": "plain configuration; the fraction of L4 tasks (chosen by the sha256 of the task name) that run on the share model first; edit levels.L4.share in this file",
-  "spec.difficulty": "LLM seat: the dispatching seat sets spec.difficulty (1-5) and states spec.difficulty_reason; spec.review_round lifts the effective level to 4 at rounds 2-3 and to 5 from round 4"
+  "spec.difficulty": "LLM seat: the dispatching seat sets spec.difficulty (1-5) and states spec.difficulty_reason; spec.review_round is recorded only and never lifts the level"
  }
 }
