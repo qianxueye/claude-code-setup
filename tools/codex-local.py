@@ -2723,7 +2723,13 @@ WEB_PY_SYNC = "uv sync --frozen --extra dev --extra structure --extra charts"
 WEB_SYNC_FAIL_EXIT = 70
 
 
-def host_prompt(cfg: Cfg, host: str, rdir: str, repo_dir: str, webapp: bool = False) -> str:
+MERGE_CLAUSE = ("\nMerge dispatch: this run was launched with --merge-ref, the exception to the no-merge rule above. "
+                "The harness already ran `git merge refs/codex/merge-target` in your checkout (output in {rdir}/merge.log): a clean merge is committed; "
+                "conflicts are left in the working tree. Resolve conflicts by editing files, regenerate generated files and re-record hash pins once. "
+                "Git metadata stays read-only, so run no git add or commit; never push.\n")
+
+
+def host_prompt(cfg: Cfg, host: str, rdir: str, repo_dir: str, webapp: bool = False, merge: bool = False) -> str:
     pre = os.path.join(cfg["home"], "preamble.txt")
     try:
         with open(pre, encoding="utf-8") as f:
@@ -2731,9 +2737,10 @@ def host_prompt(cfg: Cfg, host: str, rdir: str, repo_dir: str, webapp: bool = Fa
     except OSError:
         die("host runs need %s (the preamble the launchers prepend); next: restore it" % pre)
     src = "%s/src/%s" % (rdir, repo_dir)
+    tail = MERGE_CLAUSE.format(rdir=rdir) if merge else ""
     if webapp:
-        return text.rstrip("\n") + "\n\n" + WEB_HOST_PREAMBLE.format(host=host, src=src, rdir=rdir)
-    return text.rstrip("\n") + "\n\n" + HOST_PREAMBLE.format(host=host, src=src, parent=rdir + "/src")
+        return text.rstrip("\n") + "\n\n" + WEB_HOST_PREAMBLE.format(host=host, src=src, rdir=rdir) + tail
+    return text.rstrip("\n") + "\n\n" + HOST_PREAMBLE.format(host=host, src=src, parent=rdir + "/src") + tail
 
 
 def atc_env_lines(task: str, src: str) -> List[str]:
@@ -2847,17 +2854,21 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     return "\n".join(L) + "\n"
 
 
-def make_bundle(repo_path: str, sha: str, out: str, tag: str) -> None:
-    """Bundle the history of sha under a temporary ref refs/codex-local/<tag>, deleted afterwards."""
-    ref = "refs/codex-local/" + tag
-    if git(repo_path, "update-ref", ref, sha).returncode:
-        die("cannot create a temporary ref in %s; next: check the repository is writable" % repo_path)
+def make_bundle(repo_path: str, sha: str, out: str, tag: str, extra_sha: str = "") -> None:
+    """Bundle the history of sha under a temporary ref refs/codex-local/<tag>, plus extra_sha under <tag>-merge; refs are deleted afterwards."""
+    refs = ["refs/codex-local/" + tag] + (["refs/codex-local/%s-merge" % tag] if extra_sha else [])
+    made: List[str] = []
     try:
-        r = git(repo_path, "bundle", "create", out, ref, timeout=600)
+        for ref, target in zip(refs, [sha, extra_sha]):
+            if git(repo_path, "update-ref", ref, target).returncode:
+                die("cannot create a temporary ref in %s; next: check the repository is writable" % repo_path)
+            made.append(ref)
+        r = git(repo_path, "bundle", "create", out, *refs, timeout=600)
         if r.returncode:
             die("git bundle failed for %s in %s: %s; next: fix the repository" % (sha, repo_path, trunc(r.stderr)))
     finally:
-        git(repo_path, "update-ref", "-d", ref)
+        for ref in made:
+            git(repo_path, "update-ref", "-d", ref)
 
 
 def parse_sibling(spec: str, repo_dir: str) -> Tuple[str, str, str]:
@@ -2916,6 +2927,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
     if os.path.exists(os.path.join(tdir, "events.jsonl")) or load_meta(tdir).get("host"):
         die("%s already holds a run; next: use a new task name such as %s-fix1" % (tdir, a.task))
     base_sha, requested_sha = resolve_start_sha(cfg["repo"], a.base, a.branch)
+    merge_sha = resolve_run_base(cfg["repo"], a.merge_ref) if getattr(a, "merge_ref", None) else ""
     sibs = [parse_sibling(s, repo_dir) for s in getattr(a, "sibling", None) or []]
     wt = os.path.abspath(a.wt) if a.wt else wt_for(cfg, a.branch)
     wait = True if getattr(a, "wait", None) is None else a.wait
@@ -2976,7 +2988,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
         with open(os.path.join(tdir, "refs-before.txt"), "w", encoding="utf-8") as f:
             f.write("".join("%s %s\n" % (k, v) for k, v in sorted(hs.items())))
         webapp = a.repo == "webapp"
-        preamble = host_prompt(cfg, a.host, rdir, repo_dir, webapp)
+        preamble = host_prompt(cfg, a.host, rdir, repo_dir, webapp, bool(merge_sha))
         gate = assemble_run_prompt(cfg, base_sha, tdir, rdir, preamble)
         prompt = gate[1] if gate else preamble
         script = run_script(h, a, home, rdir, repo_dir)
@@ -2997,7 +3009,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
                      ("run.sh", script.encode("utf-8"), 0o755)] + extra + [(n, b, 0o644) for n, b in sorted(gated.items())]
             for name, path, sha in [(repo_dir, cfg["repo"], base_sha)] + [(n, p, s) for n, p, s in sibs]:
                 out = os.path.join(tmp, name + ".bundle")
-                make_bundle(path, sha, out, "%s-%s-%d" % (a.task, name, os.getpid()))
+                make_bundle(path, sha, out, "%s-%s-%d" % (a.task, name, os.getpid()), merge_sha if name == repo_dir else "")
                 with open(out, "rb") as bf:
                     files.append(("bundles/%s.bundle" % name, bf.read(), 0o644))
             r = ssh_run(h, 'if [ -e %s ]; then echo exists >&2; exit 3; fi; mkdir -p %s && tar -xf - -C %s'
@@ -3034,6 +3046,11 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
                     setup.append("git -C %s apply --binary \"$PWD/seed.patch\"" % d)
                 if webapp:
                     setup.append("git -C %s update-ref refs/remotes/origin/main %s" % (d, sha))
+                if merge_sha:
+                    setup.append("git -C %s fetch -q ../../bundles/%s.bundle refs/codex-local/%s-merge:refs/codex/merge-target"
+                                 % (d, shlex.quote(name), tag))
+                    setup.append("git -C %s -c user.name=codex -c user.email=codex@localhost -c commit.gpgsign=false merge --no-edit "
+                                 "refs/codex/merge-target > merge.log 2>&1 || true" % d)
             else:
                 setup.append("git -c advice.detachedHead=false -C %s checkout -q --detach %s" % (d, sha))
         if "verify.sh" in gated:
@@ -3751,6 +3768,7 @@ def main() -> None:
     p.add_argument("--force", action="store_true", help="start even when %d runs are active" % SLOTS)
     p.add_argument("--dry-run", action="store_true", help="validate and print the launcher command; write nothing")
     p.add_argument("--host", help="run on this build node from %s instead of this Mac" % HOSTS_PATH)
+    p.add_argument("--merge-ref", help="with --host: sha or ref (e.g. origin/main) also shipped and merged on the node from refs/codex/merge-target")
     p.add_argument("--sibling", action="append", help="with --host: <dir-name>@<sha> of a repo under %s shipped next to the checkout, repeatable" % SIBLING_ROOT)
     p.add_argument("--wait", action=argparse.BooleanOptionalAction, default=None,
                    help="with --host: block until the node run exits (default); --no-wait returns once it has started")
