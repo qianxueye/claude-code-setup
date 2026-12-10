@@ -189,6 +189,7 @@ def test_run_refuses_when_host_is_full_counting_foreign_codex(env):
     (env.sd / "probe.out").write_text(BASE_PROBE.replace(
         "PS\n", "RUN /Users/node/work/runs/old\nALIVE 1\nPID 7\nEXIT \nPS\n  900  1 05:00 node /x/bin/codex exec --skip-git-repo-check -m other -o /tmp/o.txt -\n"
         "  901  900 05:00 /x/vendor/codex exec --skip-git-repo-check -m other\n"))
+    env.cl.HOST_LOAD_WAIT_S = 0
     with pytest.raises(SystemExit) as exc:
         env.cl.cmd_run(run_args(env))
     assert exc.value.code == 2

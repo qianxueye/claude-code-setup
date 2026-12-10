@@ -25,7 +25,7 @@ import tarfile
 import tempfile
 import time
 from pathlib import PurePosixPath
-from typing import Any, Dict, Iterator, List, NoReturn, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, NoReturn, Optional, Tuple
 
 Cfg = Dict[str, Any]
 REGISTRY_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "codex-local.repos.json")
@@ -2926,6 +2926,64 @@ def ship_inputs(cfg: Cfg, task: str, text: str, rdir: str) -> Tuple[str, List[Tu
     return text, files
 
 
+HOST_LOAD_WAIT_S = int(os.environ.get("CODEX_HOST_LOAD_WAIT_S") or 900)  # plain configuration: how long run --host waits for load or a slot
+HOST_LOAD_POLL_S = int(os.environ.get("CODEX_HOST_LOAD_POLL_S") or 20)  # plain configuration
+HOST_LOCK_EXTRA_S = 960  # plain configuration: a launch queued on the host lock outwaits the holder's wait, ship and start
+
+
+def wait_for_host_load(name: str, h: Cfg) -> None:
+    """Block while the host's 1-minute load is at or above its core count; die naming the load after HOST_LOAD_WAIT_S."""
+    deadline = time.time() + HOST_LOAD_WAIT_S
+    while True:
+        r = ssh_run(h, "uptime; sysctl -n hw.ncpu 2>/dev/null || nproc", timeout=20)
+        text = ssh_text(r) if r.returncode == 0 else ""
+        m, c = re.search(r"load averages?: ([\d.]+)", text), re.search(r"^(\d+)\s*$", text, re.M)
+        if not (m and c):
+            return
+        load, cores = float(m.group(1)), int(c.group(1))
+        if load < cores:
+            return
+        if time.time() >= deadline:
+            die("host %s load %.1f is at or above its %d cores after waiting %ds; next: retry later, pick another host, or raise CODEX_HOST_LOAD_WAIT_S"
+                % (name, load, cores, HOST_LOAD_WAIT_S))
+        print("host %s load %.1f >= %d cores; waiting (re-measure every %ds, up to %ds)" % (name, load, cores, HOST_LOAD_POLL_S, HOST_LOAD_WAIT_S), flush=True)
+        time.sleep(HOST_LOAD_POLL_S)
+
+
+def run_slot_class(meta: Dict[str, Any]) -> str:
+    """'codex' for a Codex run, else the pi provider name (the model's '<provider>/' prefix)."""
+    model = str(meta.get("model") or "")
+    if (meta.get("engine") or ("pi" if "/" in model else "codex")) == "codex":
+        return "codex"
+    return model.split("/", 1)[0]
+
+
+def live_slot_classes(host: str, live: List[str]) -> Dict[str, str]:
+    """Slot class of each live remote run dir; a dir with no local run record counts as Codex."""
+    metas = host_runs_local().get(host, [])
+    by_dir = {m["remote_dir"].rstrip("/"): m for m in metas}
+    by_task = {os.path.basename(m["remote_dir"].rstrip("/")): m for m in metas}
+    out = {}
+    for d in live:
+        m = by_dir.get(d.rstrip("/")) or by_task.get(os.path.basename(d.rstrip("/")))
+        out[d] = run_slot_class(m) if m else "codex"
+    return out
+
+
+def wait_for_free_slot(name: str, limit: int, count: Callable[[], Tuple[int, str]], deadline: float, label: str) -> None:
+    """Block while the host runs `limit` runs of the launch's slot class; die naming them after the deadline."""
+    while True:
+        n, who = count()
+        if n < limit:
+            return
+        if time.time() >= deadline:
+            die("%d %s runs active on %s (limit %d) after waiting %ds: %s; next: retry later, pass --force, or raise CODEX_HOST_LOAD_WAIT_S"
+                % (n, label, name, limit, HOST_LOAD_WAIT_S, who))
+        print("host %s has %d of %d %s runs; waiting (re-check every %ds, up to %ds)" % (name, n, limit, label, HOST_LOAD_POLL_S, HOST_LOAD_WAIT_S),
+              file=sys.stderr, flush=True)
+        time.sleep(HOST_LOAD_POLL_S)
+
+
 def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: Any, con: Any, text: str, disk: Optional[str],
                  tfile: str, rid: str, warns: List[str], kind: str, triage: bool) -> None:
     if triage or getattr(a, "android", False):
@@ -2935,6 +2993,8 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
         die("host %s is disabled; next: set \"enabled\": true in %s, or pick another host" % (a.host, HOSTS_PATH))
     if getattr(a, "web", False) and h.get("os") == "linux":
         die("--web needs a darwin build node; next: pick a darwin host, or drop --web")
+    if not a.dry_run:
+        wait_for_host_load(a.host, h)
     repo_dir = os.path.basename(cfg["repo"])
     if os.path.exists(os.path.join(tdir, "events.jsonl")) or load_meta(tdir).get("host"):
         die("%s already holds a run; next: use a new task name such as %s-fix1" % (tdir, a.task))
@@ -2957,7 +3017,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
         except OSError as e:
             die("cannot read --%s %s: %s" % (flag.replace("_", "-"), path, e))
     lock_path = SLOT_LOCK + "." + a.host
-    with (contextlib.nullcontext() if a.dry_run else slot_lock(path=lock_path)):
+    with (contextlib.nullcontext() if a.dry_run else slot_lock(wait=HOST_LOAD_WAIT_S + HOST_LOCK_EXTRA_S, path=lock_path)):
         runs = active_runs()
         busy = runs_in_wt(runs, wt)
         if busy:
@@ -2985,12 +3045,31 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
             die("host %s returned no home directory; next: ssh %s 'echo $HOME'" % (a.host, h["ssh"]))
         home = info["home"]
         rdir = "%s/%s" % (remote_path(h["work_root"], home).rstrip("/"), a.task)
-        live = [d for d, r in info["runs"].items() if r["alive"] and not r["exit"]]
-        other = foreign_codex(info["ps"], remote_path(h["work_root"], home))
-        if len(live) + len(other) >= h["max_runs"] and not a.force:
-            die("%d Codex runs active on %s (limit %d): %s; next: wait for one to finish, or pass --force"
-                % (len(live) + len(other), a.host, h["max_runs"],
-                   "; ".join([os.path.basename(d) for d in live] + ["pid %d (not dispatched here)" % o["pid"] for o in other])))
+        pi = getattr(a, "engine", "codex") == "pi"
+        slot_class = str(a.model).split("/", 1)[0] if pi else "codex"
+        limit = (getattr(a, "slot_limit", None) or h["max_runs"]) if pi else h["max_runs"]
+
+        def active() -> Tuple[int, str]:
+            alive = [d for d, r in info["runs"].items() if r["alive"] and not r["exit"]]
+            classes = live_slot_classes(a.host, alive)
+            live = [d for d in alive if classes[d] == slot_class]
+            other = [] if pi else foreign_codex(info["ps"], remote_path(h["work_root"], home))
+            who = "; ".join([os.path.basename(d) for d in live] + ["pid %d (not dispatched here)" % o["pid"] for o in other])
+            return len(live) + len(other), who
+
+        if not a.force:
+            first = [True]
+
+            def count() -> Tuple[int, str]:
+                nonlocal info
+                if first[0]:
+                    first[0] = False
+                    return active()
+                r = ssh_run(h, "bash -s", probe_script(h, [], scan=scan).encode(), timeout=30)
+                if r.returncode == 0:
+                    info = parse_probe(ssh_text(r))
+                return active()
+            wait_for_free_slot(a.host, limit, count, time.time() + HOST_LOAD_WAIT_S, slot_class if pi else "Codex")
         if rdir in info["runs"]:
             die("%s on %s already holds a run; next: use a new task name" % (rdir, a.host))
         rec_mod.render_task(rec)
@@ -3780,6 +3859,7 @@ def main() -> None:
     p.add_argument("--force", action="store_true", help="start even when %d runs are active" % SLOTS)
     p.add_argument("--dry-run", action="store_true", help="validate and print the launcher command; write nothing")
     p.add_argument("--host", help="run on this build node from %s instead of this Mac" % HOSTS_PATH)
+    p.add_argument("--slot-limit", type=int, help="with --engine pi: runs of this provider allowed at once on the host (default the host's max_runs)")
     p.add_argument("--merge-ref", help="with --host: sha or ref (e.g. origin/main) also shipped and merged on the node from refs/codex/merge-target")
     p.add_argument("--sibling", action="append", help="with --host: <dir-name>@<sha> of a repo under %s shipped next to the checkout, repeatable" % SIBLING_ROOT)
     p.add_argument("--wait", action=argparse.BooleanOptionalAction, default=None,
