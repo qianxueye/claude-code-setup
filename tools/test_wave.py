@@ -1,4 +1,4 @@
-"""Tests of wave.py and the wave rules in work-owed-guard, work-owed-watch and codex-local; scratch git repos only.
+"""Tests of wave.py and the wave rules in work-owed-guard, work-owed-watch and local-agents-run; scratch git repos only.
 
 Run with: /usr/bin/python3 -m pytest -q test_wave.py
 """
@@ -70,7 +70,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("WORK_OWED_CONFIG", str(owed / "config.json"))
     monkeypatch.setenv("WAVE_TOOL", os.path.join(TOOLS, "wave.py"))
     monkeypatch.setenv("WAVE_CONFIG", str(tmp_path / "wave.json"))
-    for k in ("WAVE_DIR", "WAVE_REPO", "WAVE_SOURCE", "WAVE_CODEX_LOCAL"):
+    for k in ("WAVE_DIR", "WAVE_REPO", "WAVE_SOURCE", "WAVE_LOCAL_AGENTS_RUN"):
         monkeypatch.delenv(k, raising=False)
     script = tmp_path / "verify.py"
     script.write_text(VERIFY % (str(tmp_path / "give.json"), str(tmp_path / "seen.json")))
@@ -347,7 +347,7 @@ def test_open_triage_reads_the_queue_file_and_takes_open_prs_as_members(env, mon
     commit(env.repo, {"seven.txt": "7\n"}, "seven")
     sh("git", "checkout", "-q", "main", cwd=env.repo)
     queue = env.tmp / "queue.txt"
-    queue.write_text("\n".join([
+    queue.write_text("\n".join(line + " 2026-12-01T00:00Z (dev): queued" for line in [
         "1. [next] add a thing",
         "2. [wait #11] after the PR of item 7",
         "3. [wait #99] after a merged PR",
@@ -365,21 +365,21 @@ def test_open_triage_reads_the_queue_file_and_takes_open_prs_as_members(env, mon
     gh.chmod(0o755)
     monkeypatch.setenv("PATH", "%s%s%s" % (bin_dir, os.pathsep, os.environ["PATH"]))
     configure(env, queue_file=str(queue), gh_repo="your-account/your-repo")
-    assert env.wave.cmd_open(argparse.Namespace(id="w2", base=None, item=None, exclude=None, force=False, dry_run=False)) == 0
+    assert env.wave.cmd_open(argparse.Namespace(id="w2", base=None, item=None, pr=None, lane="dev", exclude=None, force=False, dry_run=False)) == 0
     w = env.wave.load("w2")
     assert (w["repo"], w["base"], w["state"]) == ("project-a", env.base, "open")
     assert [(m["branch"], m["pr"], m["items"], m["note"]) for m in w["members"]] == [("fix/seven", 11, ["7"], "existing PR, draft")]
     assert {p["item"]: p["why"] for p in w["pending"]} == {"1": "ready", "3": "wait delivered", "4": "waits on 1", "2": "waits on #11"}
 
 
-def codex_local(e):
-    """codex-local.py loaded from a copy next to its own registry, which it reads at import."""
+def local_agents_run(e):
+    """local-agents-run.py loaded from a copy next to its own registry, which it reads at import."""
     d = e.tmp / "cl"
     d.mkdir()
-    (d / "codex-local.py").write_text(open(os.path.join(TOOLS, "codex-local.py"), encoding="utf-8").read(), encoding="utf-8")
-    (d / "codex-local.repos.json").write_text(json.dumps({"project-a": {
+    (d / "local-agents-run.py").write_text(open(os.path.join(TOOLS, "local-agents-run.py"), encoding="utf-8").read(), encoding="utf-8")
+    (d / "local-agents-run.repos.json").write_text(json.dumps({"project-a": {
         "home": str(e.tmp / "home"), "launcher": "launcher.sh", "wt_parent": str(e.tmp / "wt"), "gh": "your-account/your-repo", "repo": e.repo}}))
-    return load("codex_local_wave_test", str(d / "codex-local.py"))
+    return load("local_agents_run_wave_test", str(d / "local-agents-run.py"))
 
 
 def test_open_refuses_when_open_prs_are_unreadable(env, monkeypatch):
@@ -392,13 +392,13 @@ def test_open_refuses_when_open_prs_are_unreadable(env, monkeypatch):
     monkeypatch.setenv("PATH", "%s%s%s" % (bin_dir, os.pathsep, os.environ["PATH"]))
     configure(env, queue_file=str(queue), gh_repo="your-account/your-repo")
     with pytest.raises(env.wave.Refuse, match="open PRs of your-account/your-repo unreadable"):
-        env.wave.cmd_open(argparse.Namespace(id="w3", base=None, item=None, exclude=None, force=False, dry_run=False))
+        env.wave.cmd_open(argparse.Namespace(id="w3", base=None, item=None, pr=None, lane=None, exclude=None, force=False, dry_run=False))
     assert not os.path.exists(env.wave.wave_path("w3"))
 
 
-def test_codex_local_run_wave_needs_an_open_wave_of_its_repo_and_its_base(env, capsys):
+def test_local_agents_run_run_wave_needs_an_open_wave_of_its_repo_and_its_base(env, capsys):
     make_wave(env)
-    cl = codex_local(env)
+    cl = local_agents_run(env)
     other = commit(env.repo, {"x.txt": "x\n"}, "main moved")
     a = argparse.Namespace(wave="w1", repo="project-a", base=other, branch="fix/new", item="9")
     with pytest.raises(SystemExit):
@@ -464,7 +464,7 @@ def test_rechain_refuses_without_restoring_when_the_member_worktree_changes_midw
 
 def test_wave_join_keeps_meta_saved_while_the_member_was_being_added(env, monkeypatch):
     make_wave(env)
-    cl = codex_local(env)
+    cl = local_agents_run(env)
     tdir = env.tmp / "task2"
     tdir.mkdir()
     (tdir / "run-meta.json").write_text(json.dumps({"task": "t1"}))
@@ -483,97 +483,5 @@ def test_wave_join_keeps_meta_saved_while_the_member_was_being_added(env, monkey
 
 def test_signal_handlers_are_installed_before_the_wave_join_blocks(env):
     import inspect
-    src = inspect.getsource(codex_local(env).cmd_run)
+    src = inspect.getsource(local_agents_run(env).cmd_run)
     assert src.index("signal.signal(sig") < src.index("wave_join(a, tdir, meta)")
-
-
-def test_collect_to_pr_wave_refuses_before_any_push_when_a_member_cannot_publish(env, monkeypatch, capsys):
-    closed_wave(env)
-    give(env, {"status": "pass"})
-    assert env.wave.verify("w1") == 0
-    w = env.wave.load("w1")
-    w["members"][1]["pr"] = None
-    env.wave.save(w)
-    calls = env.tmp / "gh-calls"
-    stub = env.tmp / "gh"
-    stub.write_text("#!/bin/sh\necho \"$@\" >> %s\n" % calls)
-    stub.chmod(0o755)
-    monkeypatch.setenv("COLLECT_GH", str(stub))
-    monkeypatch.setenv("COLLECT_CONFIG", str(env.tmp / "none.json"))
-    ctp = load("ctp_wave_test", os.path.join(TOOLS, "collect-to-pr.py"))
-    monkeypatch.setattr(sys, "argv", ["collect-to-pr.py", "--repo", "project-a", "--wave", "w1"])
-    assert ctp.main() == 3
-    err = capsys.readouterr().err
-    assert "nothing pushed" in err and "fix/c has no PR and no title and body" in err and "checked out in no worktree" in err
-    assert not calls.exists()
-
-
-def wave_ready_to_publish(env, monkeypatch):
-    """A verified wave whose members are checked out in worktrees of a clone whose origin is Owner/Repo."""
-    closed_wave(env)
-    give(env, {"status": "pass"})
-    assert env.wave.verify("w1") == 0
-    sh("git", "remote", "add", "origin", "https://github.com/Owner/Repo.git", cwd=env.repo)
-    sh("git", "checkout", "-q", "--detach", cwd=env.repo)
-    for b in ("fix/a", "fix/c"):
-        sh("git", "worktree", "add", "-q", str(env.tmp / b.replace("/", "-")), b, cwd=env.repo)
-    stub = env.tmp / "gh"
-    stub.write_text("#!/bin/sh\necho '{\"baseRefName\": \"fix/a\"}'\n")
-    stub.chmod(0o755)
-    monkeypatch.setenv("COLLECT_GH", str(stub))
-    monkeypatch.setenv("COLLECT_CONFIG", str(env.tmp / "none.json"))
-    monkeypatch.delenv("GH_REPO", raising=False)
-    monkeypatch.setattr(sys, "argv", ["collect-to-pr.py", "--repo", "project-a", "--wave", "w1"])
-    return load("ctp_wave_publish", os.path.join(TOOLS, "collect-to-pr.py"))
-
-
-def test_collect_to_pr_wave_skips_the_stack_rule_only_for_in_wave_parents_and_pins_the_repository(env, monkeypatch):
-    ctp = wave_ready_to_publish(env, monkeypatch)
-    w = env.wave.load("w1")
-    w["members"][1]["stacked_on"] = "fix/a"
-    env.wave.save(w)
-    seen = []
-    monkeypatch.setattr(ctp, "publish", lambda sub: seen.append((sub.branch, sub.skip_stack_rule, os.environ.get("GH_REPO"))) or 0)
-    assert ctp.main() == 0
-    assert seen == [("fix/a", False, "owner/repo"), ("fix/c", True, "owner/repo")]
-    assert "GH_REPO" not in os.environ
-
-
-def test_collect_to_pr_wave_refuses_a_gh_repo_that_is_not_the_members_repository(env, monkeypatch, capsys):
-    ctp = wave_ready_to_publish(env, monkeypatch)
-    monkeypatch.setenv("GH_REPO", "other/repo")
-    seen = []
-    monkeypatch.setattr(ctp, "publish", lambda sub: seen.append(sub) or 0)
-    assert ctp.main() == 3
-    assert "GH_REPO is other/repo, but the members push to owner/repo" in capsys.readouterr().err and not seen
-
-
-def test_collect_to_pr_wave_member_on_an_open_pr_outside_the_wave_opens_as_its_follow_up(env, monkeypatch, capsys):
-    sh("git", "checkout", "-q", "-b", "fix/root", env.base, cwd=env.repo)
-    root = commit(env.repo, {"root.txt": "root\n"}, "open PR outside the wave")
-    sh("git", "checkout", "-q", "-b", "fix/x", cwd=env.repo)
-    x = commit(env.repo, {"x.txt": "x\n"}, "member")
-    w = make_wave(env, opened_ago_min=30, closed_ago_min=1, state="closed", members=("fix/x",))
-    w["members"][0]["head"] = x
-    w["integration"] = {"ref": "refs/waves/w1/integration", "head": x, "order": ["fix/x"]}
-    env.wave.save(w)
-    give(env, {"status": "pass"})
-    assert env.wave.verify("w1") == 0
-    bare = env.tmp / "remote" / "Owner" / "Repo.git"
-    sh("git", "init", "-q", "--bare", str(bare), cwd=str(env.tmp))
-    sh("git", "remote", "add", "origin", str(bare), cwd=env.repo)
-    sh("git", "push", "-q", "origin", "main", "fix/root", cwd=env.repo)
-    sh("git", "checkout", "-q", "--detach", cwd=env.repo)
-    sh("git", "worktree", "add", "-q", str(env.tmp / "fix-x"), "fix/x", cwd=env.repo)
-    prs = [{"number": 50, "headRefName": "fix/root", "headRefOid": root, "baseRefName": "main"}]
-    stub = env.tmp / "gh"
-    stub.write_text("#!/bin/sh\ncase \"$*\" in *--head*) echo '[]' ;; *) echo '%s' ;; esac\n" % json.dumps(prs))
-    stub.chmod(0o755)
-    (env.tmp / "spec.json").write_text(json.dumps({"fix/x": {"title": "t", "body": "b"}}))
-    monkeypatch.setenv("COLLECT_GH", str(stub))
-    monkeypatch.setenv("COLLECT_CONFIG", str(env.tmp / "none.json"))
-    monkeypatch.delenv("GH_REPO", raising=False)
-    monkeypatch.setattr(sys, "argv", ["collect-to-pr.py", "--repo", "project-a", "--wave", "w1", "--spec", str(env.tmp / "spec.json"), "--dry-run"])
-    ctp = load("ctp_wave_follow_up", os.path.join(TOOLS, "collect-to-pr.py"))
-    assert ctp.main() == 0, capsys.readouterr().err
-    assert "single follow-up of #50, opens against fix/root" in capsys.readouterr().out

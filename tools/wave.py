@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Waves: every ready queue item in one parallel round from one base commit; one integration and one verify run at close; then publish together.
+"""Waves: every ready queue item in one parallel round from one base commit; one integration at close; then publish together.
 
 Commands: open, add, remove, mark, status, close, verify, passed-heads. State: one JSON file per wave in the wave directory (no report files).
 Config: WAVE_CONFIG (default ~/.claude/tools/wave.json); keys in config/wave.example.json, design in the README section "Wave".
@@ -25,7 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = os.path.expanduser("~")
 CONFIG_PATH = os.environ.get("WAVE_CONFIG") or os.path.join(HOME, ".claude", "tools", "wave.json")
 DEFAULTS = {
-    "repo_key": "",  # codex-local repo key of the wave's runs
+    "repo_key": "",  # local-agents-run repo key of the wave's runs
     "clone": "",  # local clone the wave integrates in
     "remote": "origin",
     "main": "main",
@@ -87,7 +87,7 @@ RISK_HINT = re.compile(CFG["risk_hint"])
 MIGRATIONS = CFG["migrations"] or {}
 VERSIONS = MIGRATIONS.get("dir") or ""
 TRAILER = "\n\n" + CFG["commit_trailer"] if CFG["commit_trailer"] else ""
-CODEX_LOCAL = shlex.split(os.environ.get("WAVE_CODEX_LOCAL") or "") or [sys.executable, os.path.join(HERE, "codex-local.py")]
+LOCAL_AGENTS_RUN = shlex.split(os.environ.get("WAVE_LOCAL_AGENTS_RUN") or "") or [sys.executable, os.path.join(HERE, "local-agents-run.py")]
 SOURCE = os.environ.get("WAVE_SOURCE") or os.path.join(HERE, "work_sources", "gh_queue.py")
 
 
@@ -261,7 +261,7 @@ def member(w, branch):
 
 
 def add_member(wid, branch, task="", owner="", items=(), pr=None, risk="", base=""):
-    """Record one member; called by `wave.py add` and by codex-local run --wave after a successful launch."""
+    """Record one member; called by `wave.py add` and by local-agents-run run --wave after a successful launch."""
     items = [i for i in items if i]
     if risk and risk not in RISKS:
         raise Refuse("risk must be one of %s" % ", ".join(RISKS), 2)
@@ -306,18 +306,20 @@ def read_queue():
         kv = dict(KV_RE.findall(m.group(4) or ""))
         pr = kv.get("pr", "")
         items.append({"id": m.group(1), "mark": m.group(2), "targets": m.group(3).split(), "hold": kv.get("hold", ""),
-                      "pr": int(pr[1:]) if re.fullmatch(r"#\d+", pr) else None, "text": m.group(5), "line": line})
+                      "pr": int(pr[1:]) if re.fullmatch(r"#\d+", pr) else None, "text": m.group(5), "line": line,
+                      "lane": (mod.NOTE_OWNER.search(m.group(5) or "") or [None, ""])[1]})  # the newest note comes first
     return (src, lines), items
 
 
-def triage(src, lines, items, extra=(), exclude=()):
-    """Ready items (ready marks, named ones, waits already resolved) plus waits whose every target is inside the selection; hold excluded."""
+def triage(src, lines, items, extra=(), exclude=(), lane=""):
+    """Named items and the opening lane's own ready items (ready marks, waits already resolved), plus waits whose every target is
+    inside the selection; hold excluded."""
     open_prs = src.open_prs()
     open_nums = None if open_prs is None else [p["number"] for p in open_prs]
     if open_nums is None:
         print("wave: open PRs unreadable; waits on PRs count as not delivered", file=sys.stderr)
     every = items
-    items = [i for i in items if i["id"] not in exclude]
+    items = [i for i in items if i["id"] not in exclude and (i["id"] in extra or (lane and i.get("lane") == lane))]
     held = [i["id"] for i in items if i.get("hold")]
     items = [i for i in items if not i.get("hold")]
     sel = {}
@@ -427,11 +429,11 @@ def member_facts(w, runs=None, queue_items=None):
 
 
 def run_states(repo_key=None):
-    """{task: state} of the codex-local runs of the wave's repo key."""
+    """{task: state} of the local-agents-run runs of the wave's repo key."""
     key = repo_key or CFG["repo_key"]
-    p = subprocess.run(CODEX_LOCAL + ["status", "--json"], capture_output=True, text=True, timeout=180)
+    p = subprocess.run(LOCAL_AGENTS_RUN + ["status", "--json"], capture_output=True, text=True, timeout=180)
     if p.returncode:
-        raise Refuse("codex-local.py status failed: %s" % p.stderr.strip()[-300:])
+        raise Refuse("local-agents-run.py status failed: %s" % p.stderr.strip()[-300:])
     return {r.get("task"): r.get("state") or "" for r in json.loads(p.stdout).get("runs", []) if not key or r.get("repo") == key}
 
 
@@ -445,12 +447,16 @@ def ended(m, f):
 
 def cmd_open(a):
     if not CFG["repo_key"]:
-        raise Refuse('no repo_key: set the codex-local repo key in %s' % CONFIG_PATH, 2)
+        raise Refuse('no repo_key: set the local-agents-run repo key in %s' % CONFIG_PATH, 2)
     got, items = read_queue()
     src, lines = got if got else (None, [])
-    sel = triage(src, lines, items, extra=a.item or [], exclude=a.exclude or []) if src else []
+    named = list(a.item or []) + [i["id"] for i in items if i.get("pr") in set(a.pr or [])]
+    missing = sorted(set(a.pr or []) - {i.get("pr") for i in items})
+    if missing:
+        raise Refuse("--pr %s: no queue item carries that PR; nothing recorded" % ", ".join("#%d" % n for n in missing), 2)
+    sel = triage(src, lines, items, extra=named, exclude=a.exclude or [], lane=a.lane or "") if src else []
     if not src:
-        print("wave: no queue_file configured; triage skipped (members join with codex-local run --wave or wave.py add)")
+        print("wave: no queue_file configured; triage skipped (members join with local-agents-run run --wave or wave.py add)")
     open_list = src.open_prs() if src else []
     if open_list is None:  # unknown never counts as "no open PR": items with a PR would be listed to dispatch again
         if not a.dry_run:
@@ -483,7 +489,7 @@ def cmd_open(a):
     w["members"] = uniq
     print("wave %s: base %s (%s), opened %s, closes by %s, members owed from %s" % (
         wid, base[:10], a.base or "%s/%s" % (REMOTE, MAIN), w["opened_at"], iso(deadline(w)), iso(owed_at(w))))
-    print("triage: %d ready item(s): %d with a PR (members now), %d to dispatch with codex-local run --wave %s"
+    print("triage: %d ready item(s): %d with a PR (members now), %d to dispatch with local-agents-run run --wave %s"
           % (len(sel), len(w["members"]), len(w["pending"]), wid))
     facts = member_facts(w, None, items)
     order, parents = plan_order(w, facts)
@@ -813,10 +819,8 @@ def cmd_close(a):
         if m.get("reason", "").startswith("left out at close"):
             print("  %-40s %s; owed under the normal rule from now" % (m["branch"], m["reason"]))
     print("integration %s at %s; heads check: %s" % (w["integration"]["ref"], head[:10], heads_note or "one head"))
-    if a.no_verify:
-        print("next: wave.py verify %s (long; run it in a background shell)" % w["id"])
-        return 0
-    return verify(w["id"], delta=False)
+    print("next: collect-to-pr.py --wave %s" % w["id"])
+    return 0
 
 
 # ---------------------------------------------------------------- verify
@@ -904,7 +908,7 @@ def verify(wid, delta=False):
             if CFG["pass_marker_dir"]:
                 d = markers_dir()
                 os.makedirs(d, exist_ok=True)
-                for b, h in rec["heads"].items():
+                for h in list(rec["heads"].values()) + [integ]:
                     with open(os.path.join(d, h), "w") as f:
                         f.write("wave %s %s pass on integration %s\n" % (wid, rec["mode"], integ))
         save(w)
@@ -928,35 +932,30 @@ def last_pass(w):
     return v if v and v["status"] == "pass" else None
 
 
+def current_pass(w):
+    """The last pass while it still covers the integration (state verified or published), else None; a rebuild resets the state to closed."""
+    return last_pass(w) if w.get("state") in ("verified", "published") else None
+
+
 def publish_plan(wid):
-    """Members in integration order with their verified heads and PR bases; refuses unless the last decided verify passed on today's heads."""
+    """Members in integration order with their heads and PR bases: the heads of a current pass, else the heads recorded at close."""
     w = load(wid)
-    v = last_pass(w)
-    if w.get("state") not in ("verified", "published") or not v:
-        raise Refuse("wave %s has no recorded pass (state %s); verify it first" % (wid, w.get("state")))
+    if w.get("state") not in ("closed", "verified", "published") or not (w.get("integration") or {}).get("head"):
+        raise Refuse("wave %s is %s and has no integration head; close it first (wave.py close %s)" % (wid, w.get("state"), wid))
+    v = current_pass(w)
+    heads = v["heads"] if v else {m["branch"]: m["head"] for m in w["members"] if m.get("head")}
     order = w["integration"]["order"]
     plan = []
     for b in order:
         m = member(w, b)
-        if b not in v["heads"]:
+        if b not in heads:
             continue
         h = head_of(b)
-        if h != v["heads"][b]:
-            raise Refuse("%s moved to %s after the pass on %s; rebuild and verify again" % (b, h[:10], v["heads"][b][:10]))
+        if h != heads[b]:
+            raise Refuse("%s moved to %s after %s on %s; rebuild with wave.py close" % (b, h[:10], "the pass" if v else "close", heads[b][:10]))
         plan.append({"branch": b, "head": h, "pr": m.get("pr"), "task": m.get("task") or "", "items": m.get("items") or [],
                      "base": m.get("stacked_on") or MAIN, "worktree": worktree_of(b), "risk": m.get("risk") or ""})
     return w, plan
-
-
-def record_published(wid, branch, pr):
-    with locked():
-        w = load(wid)
-        m = member(w, branch)
-        m["pr"] = pr
-        m["published_at"] = iso(time.time())
-        if all(x.get("published_at") for x in w["members"] if x.get("head")):
-            w["state"] = "published"
-        save(w)
 
 
 def passed_heads():
@@ -964,7 +963,9 @@ def passed_heads():
     res = []
     for w in all_waves():
         v = last_pass(w) if w.get("state") in ("verified", "published") else None
-        if v:
+        if v and w.get("pr"):
+            res.append({"wave": w["id"], "prs": {str(w["pr"]): v["integration"]}, "order": [str(w["pr"])], "complete": True})
+        elif v:
             ms = [member(w, b) for b in w["integration"]["order"] if b in v["heads"]]
             prs = {str(m["pr"]): v["heads"][m["branch"]] for m in ms if m.get("pr")}
             res.append({"wave": w["id"], "prs": prs, "order": [str(m["pr"]) for m in ms if m.get("pr")],
@@ -994,11 +995,13 @@ def main(argv=None):
     p.add_argument("--id")
     p.add_argument("--base", help="base ref or sha (default <remote>/<main> after a fetch)")
     p.add_argument("--item", action="append", help="also take this queue item (repeatable)")
+    p.add_argument("--pr", type=int, action="append", help="also take the queue item carrying this PR number (repeatable)")
+    p.add_argument("--lane", help="also take ready queue items whose newest note names this lane")
     p.add_argument("--exclude", action="append", help="leave this queue item out (repeatable)")
     p.add_argument("--force", action="store_true", help="open although another wave is still open or closed")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(fn=cmd_open)
-    p = sub.add_parser("add", help="Record a member branch (codex-local run --wave does this itself).")
+    p = sub.add_parser("add", help="Record a member branch (local-agents-run run --wave does this itself).")
     p.add_argument("wave")
     p.add_argument("--branch", required=True)
     p.add_argument("--task")
@@ -1025,7 +1028,7 @@ def main(argv=None):
     p.add_argument("--all", action="store_true")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_status)
-    p = sub.add_parser("close", help="Check the close rule, build the integration, then run the verify command on it.")
+    p = sub.add_parser("close", help="Check the close rule and build the integration.")
     p.add_argument("wave")
     p.add_argument("--dry-run", action="store_true", help="simulate merges with merge-tree; no worktree, branch or ref changes")
     p.add_argument("--force", action="store_true", help="close before the deadline with runs still going (they are left out)")

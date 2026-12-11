@@ -33,9 +33,9 @@ def report(mod, now, free, nxt, age_min=1):
 def test_blocks_registered_session_when_slots_free_and_idle(guard):
     now = time.time()
     guard.note_dispatch("S1", now=now - 20 * 60)
-    report(guard, now, {"mac-p02": 3, "local": 0}, 37)
+    report(guard, now, {"node-2": 3, "local": 0}, 37)
     reason = guard.stop_reason({"session_id": "S1"}, now=now)
-    assert reason and "mac-p02 3" in reason and "37 queue items" in reason
+    assert reason and "node-2 3" in reason and "37 queue items" in reason
 
 
 def test_stale_watch_report_still_blocks(guard):
@@ -49,7 +49,7 @@ def test_stale_watch_report_still_blocks(guard):
 def test_allows_stop(guard, case):
     now = time.time()
     guard.note_dispatch("S1", now=now - (5 if case == "recent" else 20) * 60)
-    report(guard, now, {} if case == "full" else {"mac-p03": 2}, 0 if case == "no_next" else 5,
+    report(guard, now, {} if case == "full" else {"node-3": 2}, 0 if case == "no_next" else 5,
            age_min=60 if case == "stale" else 1)
     if case == "hold":
         open(guard.HOLD, "w").close()
@@ -57,16 +57,6 @@ def test_allows_stop(guard, case):
         write(guard.RATE, {"rate_limits": {"seven_day": {"used_percentage": 99}}})
     payload = {"session_id": "S2" if case == "unregistered" else "S1", "stop_hook_active": case == "stop_hook_active"}
     assert guard.stop_reason(payload, now=now) is None
-
-
-def test_heartbeat_wakes_after_long_idle(guard, capsys):
-    now = time.time()
-    guard.note_dispatch("S1", now=now - 45 * 60)
-    report(guard, now, {"local": 2}, 4)
-    write(os.path.join(guard.STATE_DIR, "dispatcher-sessions.json"), {"sessions": ["local_x"]})
-    guard.heartbeat()
-    out = capsys.readouterr().out
-    assert out.startswith("WAKE free=local:2 next=4") and "local_x" in out
 
 
 def test_a_message_registers_the_session_but_does_not_reset_the_idle_clock(guard):

@@ -6,12 +6,20 @@
     "run": {"rules": [{"match": ["remote-node"], "role": "collector"}], "default": "collector"},
     "pr": {"rules": [], "default": "closeout"},
     "branch": {"rules": [], "default": "closeout"},
-    "leftover": {"rules": [], "default": "closeout"}
+    "leftover": {"rules": [], "default": "closeout"},
+    "dispatch": {"rules": [], "default": "coordinator"}
   },
   "refusal_cap": 3,
   "stop_budget_s": 20,
   "report_stale_min": 40,
   "branch_min_age_min": 60,
+  "wake_repeat_min": 20,
+  "message_prefix": "[work-owed] ",
+  "week_stop_pct": 99,
+  "rate_limits_file": "",
+  "error_refusal": true,
+  "dispatch_guard": "",
+  "dispatch_wake_idle_min": 20,
   "gh_queue": {
     "repo": "your-account/your-repo",
     "clone": "~/src/your-repo",
@@ -20,6 +28,9 @@
     "stale_pr_min": 60,
     "unpushed_min": 60,
     "uncollected_min": 15,
-    "run_start_grace_min": 90
+    "run_start_grace_min": 90,
+    "wait_stale_min": 1440,
+    "contained_budget_s": 60,
+    "base_ref": "origin/main"
   }
 }

@@ -16,20 +16,24 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from pathlib import PurePosixPath
-from typing import Any, Dict, Iterator, List, NoReturn, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, NoReturn, Optional, Tuple
 
 Cfg = Dict[str, Any]
-REGISTRY_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "codex-local.repos.json")
+PREV_RE = re.compile(r"\.prev-\d{6}$")  # the set-aside name `run` suggests for an occupied task dir
+REGISTRY_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "local-agents-run.repos.json")
 STRUCTURE_RULES_LOG = "structure-rules.log"
 MODELS_CACHE = os.path.expanduser("~/.codex/models_cache.json")
 SLOTS = 2
+RETENTION_H = float(os.environ.get("LOCAL_AGENTS_RUN_RETENTION_H") or 24)  # plain configuration: hours an ended, collected run keeps its work
 SLOT_LOCK = os.path.join(os.path.dirname(os.path.realpath(__file__)), ".codex-local-slots.lock")
 RECORDS_PY = os.path.join(os.path.dirname(os.path.realpath(__file__)), "records.py")
 FILL = "<<FILL"
@@ -277,12 +281,16 @@ def slot_lock(wait: int = 120, path: Optional[str] = None) -> Iterator[None]:
                 break
             except OSError:
                 if time.time() > deadline:
-                    die("another `codex-local.py run` held %s for %d s; next: ps -axww | grep 'codex-local.py run', "
+                    die("another `codex-local.py run` held %s for %d s; next: ps -axww | grep -E '(codex-local|local-agents-run)\\.py run', "
                         "wait for it, then rerun" % (path or SLOT_LOCK, wait))
                 time.sleep(0.5)
         yield
     finally:
         os.close(fd)
+
+
+PG_PORT_BASE = int(os.environ.get("LOCAL_AGENTS_RUN_PG_PORT_BASE") or 55400)  # plain configuration
+PG_PORT_SPAN = int(os.environ.get("LOCAL_AGENTS_RUN_PG_PORT_SPAN") or 400)  # plain configuration
 
 
 def pg_port(task: str) -> int:
@@ -324,10 +332,28 @@ def worktrees(repo_path: str) -> Dict[str, str]:
     return res
 
 
-def exit_line(cfg: Cfg, task: str, tdir: str, memo: Optional[Dict[str, Tuple[float, str]]] = None) -> str:
+_LOG_GLOB: Dict[str, Tuple[float, List[str]]] = {}
+
+
+def home_logs(home: str) -> List[str]:
+    """The home directory's *.log files, listed at most once per 10 s so a status pass does not re-glob per run."""
+    now = time.time()
+    hit = _LOG_GLOB.get(home)
+    if hit is None or now - hit[0] > 10:
+        hit = _LOG_GLOB[home] = (now, glob.glob(os.path.join(home, "*.log")))
+    return hit[1]
+
+
+def ended_before(line: str, since: float) -> bool:
+    """True when the line's end= stamp is older than `since` (an earlier run under the same task name)."""
+    m = re.search(r"(?<!\S)end=(\d+)", line)
+    return bool(since and m and int(m.group(1)) < since)
+
+
+def exit_line(cfg: Cfg, task: str, tdir: str, memo: Optional[Dict[str, Tuple[float, str]]] = None, since: float = 0) -> str:
     pat = re.compile(r"local codex %s (?:exit=\d+|launcher-failed rc=-?\d+)[^\n]*" % re.escape(task))
     best = (-1.0, "")
-    for p in [os.path.join(tdir, "launch.log")] + glob.glob(os.path.join(cfg["home"], "*.log")):
+    for p in [os.path.join(tdir, "launch.log")] + home_logs(cfg["home"]):
         try:
             if os.path.getsize(p) > 1 << 20:
                 continue
@@ -339,12 +365,19 @@ def exit_line(cfg: Cfg, task: str, tdir: str, memo: Optional[Dict[str, Tuple[flo
                     text = f.read()
                 if memo is not None:
                     memo[p] = (mtime, text)
-            hits = pat.findall(text)
+            hits = [h for h in pat.findall(text) if not ended_before(h, since)]
         except OSError:
             continue
         if hits and mtime >= best[0]:
             best = (mtime, hits[-1])
     return best[1]
+
+
+def started_epoch(meta: Dict[str, Any]) -> int:
+    try:
+        return calendar.timegm(time.strptime(meta.get("started") or "", "%Y-%m-%dT%H:%M:%SZ"))
+    except ValueError:
+        return 0
 
 
 def exit_code_of(line: str) -> Optional[int]:
@@ -413,7 +446,7 @@ TEMPLATE_FIX = """# Task: <<FILL: one-line goal>>
 Rulings: <<FILL: record ids, e.g. one id per ruling (Codex reads them with records.py get)>>.
 
 ## Inputs
-GitHub is not reachable from here; use only these files (written by `codex-local.py inputs`):
+GitHub is not reachable from here; use only these files (written by `local-agents-run.py inputs`):
 - `{inputs}/<<FILL: N>>.json`: <<FILL: issue #N, what to read in it>>
 
 ## Files you may change
@@ -441,7 +474,7 @@ Rulings: <<FILL: record ids, e.g. one id per ruling (Codex reads them with recor
 This task only reads. **Do not edit any file in the worktree.** Write only the output files named below.
 
 ## Inputs
-GitHub is not reachable from here; use only these files (written by `codex-local.py inputs`):
+GitHub is not reachable from here; use only these files (written by `local-agents-run.py inputs`):
 - `{inputs}/<<FILL: N>>.json`: <<FILL: what it holds>>
 - `{inputs}/inflight-pr-files.txt`: files that open PRs change, as `#<pr> <path>`.
 
@@ -487,7 +520,7 @@ def cmd_new(a: argparse.Namespace) -> None:
     tpl = TEMPLATE_TRIAGE if a.kind == "triage" else TEMPLATE_FIX
     text = tpl.format(date=datetime.date.today().isoformat(), inputs=os.path.join(real_home, a.task + "-inputs"),
                       outdir=os.path.join(real_home, a.task), red=red)
-    rec_mod.task_put(con, rid, text, rec_mod.default_actor(), "codex-local new", path=tfile, repo=a.repo, task=a.task)
+    rec_mod.task_put(con, rid, text, rec_mod.default_actor(), "local-agents-run new", path=tfile, repo=a.repo, task=a.task)
     if generic:
         os.makedirs(tdir, exist_ok=True)
         with open(os.path.join(tdir, "run-meta.json"), "w", encoding="utf-8") as f:
@@ -580,6 +613,19 @@ def resolve_run_base(repo: str, base: str) -> str:
     return result.stdout.strip()
 
 
+def resolve_start_sha(repo: str, base: str, branch: str) -> Tuple[str, str]:
+    """The commit a run starts from and the requested base: an existing local branch starts at its head, which must descend from the base."""
+    requested = resolve_run_base(repo, base)
+    head = git(repo, "rev-parse", "--verify", "--quiet", "refs/heads/" + branch + "^{commit}")
+    if head.returncode:
+        return requested, requested
+    tip = head.stdout.strip()
+    if git(repo, "merge-base", "--is-ancestor", requested, tip).returncode:
+        die("--base %s is not an ancestor of branch %s (%s); next: pass a base the branch contains, or a new --branch"
+            % (base, branch, tip[:10]))
+    return tip, requested
+
+
 WAVE_TOOL = os.environ.get("WAVE_TOOL") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "wave.py")
 
 
@@ -590,9 +636,24 @@ def wave_module() -> Any:
     return mod
 
 
+def open_wave_of(mod: Any, repo_key: str, branch: str) -> str:
+    """The id of an open wave of this repo that already lists the branch, else an empty string; unreadable wave state counts as none."""
+    try:
+        return next((w["id"] for w in mod.all_waves() if w.get("state") == "open" and w.get("repo") == repo_key
+                     and any(m.get("branch") == branch for m in w["members"])), "")
+    except (OSError, ValueError):
+        return ""
+
+
 def wave_check(a: argparse.Namespace, cfg: Cfg) -> None:
-    """--wave: the wave is open and belongs to this repo key, the branch is new to it, and the run starts from the wave's base."""
+    """--wave: the wave is open and belongs to this repo key; a new branch starts from its base, a member branch is a fix round."""
+    a.fix_round = ""
     if not getattr(a, "wave", None):
+        if a.base and a.branch:
+            try:
+                a.fix_round = open_wave_of(wave_module(), a.repo, a.branch)
+            except Exception:  # noqa: BLE001 - no readable wave state: the run is not a fix round
+                pass
         return
     if not a.base or not a.branch:
         die("--wave needs --base and --branch; next: add them, or drop --wave")
@@ -606,7 +667,8 @@ def wave_check(a: argparse.Namespace, cfg: Cfg) -> None:
     if w.get("state") != "open":
         die("wave %s is %s; next: run without --wave, or open a new wave" % (a.wave, w.get("state")))
     if any(m.get("branch") == a.branch for m in w["members"]):
-        die("branch %s is already a member of wave %s; next: run without --wave for a fix round" % (a.branch, a.wave))
+        a.fix_round = a.wave
+        return
     sha = resolve_run_base(cfg["repo"], a.base)
     if sha != w["base"]:
         die("--base %s is %s, not the base %s of wave %s; next: --base %s" % (a.base, sha[:10], w["base"][:10], a.wave, w["base"]))
@@ -614,7 +676,22 @@ def wave_check(a: argparse.Namespace, cfg: Cfg) -> None:
 
 
 def wave_join(a: argparse.Namespace, tdir: str, meta: Dict[str, Any]) -> None:
-    """Record the started run as a wave member; a failure leaves the run going and names the manual step."""
+    """Record the started run as a wave member, or as a fix round of its wave; a failure leaves the run going and names the manual step."""
+    if getattr(a, "fix_round", ""):
+        meta["fix_round_of"] = a.fix_round
+        save_meta(tdir, meta)
+        try:  # the member's task follows the live run, so wave close waits for the fix round
+            wv = wave_module()
+            with wv.locked():
+                w = wv.load(a.fix_round)
+                for m in w["members"]:
+                    if m.get("branch") == a.branch:
+                        m["task"] = a.task
+                wv.save(w)
+        except Exception as e:  # noqa: BLE001 - the run already started; say how to record it
+            print("warn: wave %s member task not updated (%s); next: edit the member of %s to task %s"
+                  % (a.fix_round, e, a.branch, a.task))
+        return
     if not getattr(a, "wave", None):
         return
     try:
@@ -738,13 +815,14 @@ def note_dispatch(task: str) -> None:
         spec = importlib.util.spec_from_file_location("dispatch_stop_guard", path)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        mod.note_dispatch("", via="codex-local " + task)
+        mod.note_dispatch("", via="local-agents-run " + task)
     except Exception:
         pass
 
 
 def cmd_run(a: argparse.Namespace) -> None:
     cfg, tdir, tfile = task_paths(a.repo, a.task)
+    quota_gate(a)
     if not getattr(a, "dry_run", False):
         note_dispatch(a.task)
     previous = load_meta(tdir)
@@ -763,14 +841,14 @@ def cmd_run(a: argparse.Namespace) -> None:
         if os.path.isfile(tfile):
             die("%s is not in the records store; next: records.py import-task %s --repo %s --task %s"
                 % (tfile, shlex.quote(tfile), a.repo, a.task))
-        die("record %s missing; next: codex-local.py new %s --repo %s, then fill it" % (rid, a.task, a.repo))
+        die("record %s missing; next: local-agents-run.py new %s --repo %s, then fill it" % (rid, a.task, a.repo))
     if os.path.realpath(str(rec_mod.task_path(rec))) != os.path.realpath(tfile):
         die("record %s renders to %s, not %s; next: pick the task name that matches the record" % (rid, rec_mod.task_path(rec), tfile))
     text = rec["data"]["body"]
     if FILL in text:
         die("%s still has %d %s…>> placeholders; next: records.py task-update %s --replace OLD NEW"
             % (rid, text.count(FILL), FILL, rid))
-    if "「" in text or "」" in text:
+    if not getattr(a, "quotes_checked", False) and ("「" in text or "」" in text):  # rdispatch checks only its own text: context slices may quote UI labels
         die("%s quotes text in 「」: rulings, copy and acceptance belong in the records store; "
             "cite their record ids instead (records.py add|update), then run again" % rid)
     try:
@@ -785,11 +863,15 @@ def cmd_run(a: argparse.Namespace) -> None:
     if os.path.expanduser("~/briefs") in text:
         warns.append("task file names ~/briefs (a symlink); Codex can write only under %s"
                      % os.path.realpath(os.path.expanduser("~/briefs")))
-    models = load_models()
-    if a.model not in models:
-        die("model %s not in %s; next: use one of %s" % (a.model, MODELS_CACHE, ", ".join(m for m in models if m)))
-    if models[a.model] and a.effort not in models[a.model]:
-        die("effort %s not supported by %s; next: use one of %s" % (a.effort, a.model, ", ".join(models[a.model])))
+    if getattr(a, "engine", "codex") == "pi":
+        if not a.host or not host_cfg(a.host).get("pi"):
+            die("--engine pi needs --host naming a node whose hosts entry has a pi field; next: add it in %s" % HOSTS_PATH)
+    else:
+        models = load_models()
+        if a.model not in models:
+            die("model %s not in %s; next: use one of %s" % (a.model, MODELS_CACHE, ", ".join(m for m in models if m)))
+        if models[a.model] and a.effort not in models[a.model]:
+            die("effort %s not supported by %s; next: use one of %s" % (a.effort, a.model, ", ".join(models[a.model])))
     mode = ""
     if a.web or a.android:
         mode = "web" if a.web else "android"
@@ -799,6 +881,8 @@ def cmd_run(a: argparse.Namespace) -> None:
         stamp = datetime.datetime.now().strftime("%H%M%S")
         die("%s already holds a run; next: mv %s %s, or use a new task name such as %s-fix1"
             % (tdir, shlex.quote(tdir), shlex.quote(tdir + ".prev-" + stamp), a.task))
+    if not getattr(a, "host", None) and (getattr(a, "verify_file", None) or getattr(a, "seed_patch", None)):
+        die("--verify-file and --seed-patch need --host; next: pick a build node")
     if getattr(a, "host", None):
         return cmd_run_host(a, cfg, tdir, rec_mod, rec, con, text, disk, tfile, rid, warns, kind, triage)
     lock = contextlib.nullcontext() if a.dry_run else slot_lock()
@@ -850,8 +934,8 @@ def cmd_run(a: argparse.Namespace) -> None:
             with open(snap, "w", encoding="utf-8") as f:
                 f.write("".join("%s %s\n" % (k, v) for k, v in sorted(hs.items())))
         meta = {"task": a.task, "repo": a.repo, "base": a.base or "", "branch": a.branch or "", "wt": wt, "model": a.model,
-                "effort": a.effort, "mode": mode, "stall_sec": a.stall_sec or 1800, "cmd": shown,
-                "claude_session": os.environ.get("CLAUDE_CODE_SESSION_ID", ""),
+                "engine": getattr(a, "engine", "codex"), "effort": a.effort, "mode": mode, "stall_sec": a.stall_sec or 1800, "cmd": shown,
+                "claude_session": os.environ.get("CLAUDE_CODE_SESSION_ID", ""), "owner": run_owner(a),
                 "started": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
         if cfg.get("_generic"):
             meta.update(repo_path=cfg["repo"], kind=kind)
@@ -883,7 +967,7 @@ def cmd_run(a: argparse.Namespace) -> None:
             lf.write(msg)
             sys.stdout.write(msg)
     report_run("end", meta, state="done" if rc == 0 else "failed", pid=proc.pid)
-    print("next: codex-local.py report %s --repo %s" % (a.task, a.repo))
+    print("next: local-agents-run.py report %s --repo %s" % (a.task, a.repo))
     sys.exit(rc)
 
 
@@ -1275,16 +1359,109 @@ def launcher_failure_lines(task: str, tdir: str, wt: str) -> List[str]:
     return out
 
 
+def _work_owed_config() -> Dict[str, Any]:
+    """The work-owed guard's config (WORK_OWED_CONFIG, else ~/.claude/work-owed/config.json); empty when unreadable."""
+    path = os.environ.get("WORK_OWED_CONFIG") or os.path.expanduser("~/.claude/work-owed/config.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            got = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def _work_owed_state_dir() -> str:
+    """State directory of the work-owed guard: state_dir of WORK_OWED_CONFIG, else ~/.claude/work-owed."""
+    return os.path.expanduser(_work_owed_config().get("state_dir") or "~/.claude/work-owed")
+
+
+def roles_path() -> str:
+    return os.environ.get("LOCAL_AGENTS_RUN_ROLES_FILE") or os.path.join(_work_owed_state_dir(), "roles.json")
+
+
+def enforce_path() -> str:
+    """Absent file: a foreign collect only warns."""
+    return os.environ.get("LOCAL_AGENTS_RUN_ENFORCE_FILE") or os.path.join(_work_owed_state_dir(), "ENFORCE-ON")
+
+
+def run_owner(a: argparse.Namespace) -> str:
+    """Owner recorded at dispatch: --owner (a session id or a registered role), else this Claude session."""
+    return getattr(a, "owner", None) or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+
+
+def owner_session(owner: str) -> str:
+    """Session id behind an owner: a role in the work-owed roles registry, else the owner itself."""
+    try:
+        with open(roles_path(), encoding="utf-8") as f:
+            ent = (json.load(f).get("roles") or {}).get(owner)
+    except (OSError, ValueError, AttributeError):
+        ent = None
+    return (ent.get("session") if isinstance(ent, dict) else None) or owner
+
+
+def effective_owner(tdir: str, meta: Cfg) -> str:
+    """Owner of a run: the first line of CLAIMED, else run-meta's owner."""
+    try:
+        with open(os.path.join(tdir, "CLAIMED"), encoding="utf-8") as f:
+            claim = f.readline().strip()
+    except OSError:
+        claim = ""
+    return claim or meta.get("owner") or ""
+
+
+def check_owner(task: str, repo: str, tdir: str, meta: Cfg, action: str, coordinator: bool = False) -> str:
+    """Refuse (with ENFORCE-ON, else warn) a caller that is not the run's owner; returns the effective owner.
+
+    With coordinator, the session of the work-owed fallback_role (default coordinator) is also allowed.
+    """
+    owner, me = effective_owner(tdir, meta), os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    allowed = {owner_session(owner)} if owner else set()
+    if coordinator:
+        allowed.add(owner_session(_work_owed_config().get("fallback_role") or "coordinator"))
+    if not owner or (me and me in allowed):
+        return owner
+    if not os.path.exists(enforce_path()):
+        print("warn: run %s is owned by %s, not this session; once enforcement is on this %s is refused" % (task, owner, action))
+        return owner
+    die("run %s is owned by %s, not this session (%s); next: %s it in the owner's session, or have the owner or coordinator record "
+        "a hand-off: local-agents-run.py handoff %s --repo %s --to <owner> --reason TEXT" % (task, owner, me or "no CLAUDE_CODE_SESSION_ID", action, task, repo))
+    return owner
+
+
+def cmd_handoff(a: argparse.Namespace) -> None:
+    _cfg, tdir, _ = task_paths(a.repo, a.task)
+    meta = load_meta(tdir)
+    if not meta:
+        die("%s has no run-meta.json; next: check the task name" % tdir)
+    prev = check_owner(a.task, a.repo, tdir, meta, "handoff", coordinator=True) or meta.get("claude_session") or ""
+    at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    meta["owner"] = a.to
+    save_meta(tdir, meta)
+    with open(os.path.join(tdir, "HANDOFFS.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps({"at": at, "from": prev, "to": a.to, "by": os.environ.get("CLAUDE_CODE_SESSION_ID", ""),
+                            "reason": a.reason}, ensure_ascii=False) + "\n")
+    with open(os.path.join(tdir, "CLAIMED"), "w", encoding="utf-8") as f:
+        f.write(a.to + "\n")
+    print("handoff %s: %s -> %s" % (a.task, prev or "(none)", a.to))
+
+
 def cmd_report(a: argparse.Namespace) -> None:
     cfg, tdir, tfile = task_paths(a.repo, a.task)
     if not os.path.isdir(tdir):
         state = "task file exists, not started" if os.path.exists(tfile) else "no task file either"
-        die("%s does not exist (%s); next: codex-local.py run %s --repo %s ..." % (tdir, state, a.task, a.repo))
+        die("%s does not exist (%s); next: local-agents-run.py run %s --repo %s ..." % (tdir, state, a.task, a.repo))
     meta = load_meta(tdir)
+    check_owner(a.task, a.repo, tdir, meta, "collect")
     triage = cfg["repo"] is None and meta.get("kind") == "triage"
     cfg = task_config(a, cfg, meta, "triage" if triage else "fix")
     running = runs_for(a.repo, a.task)
-    if meta.get("host"):
+    if meta.get("remote_cleaned"):
+        if not meta.get("patch_applied"):
+            die("the retired node directory was removed before its patch was collected; its uncollected changes, if any: %s"
+                % os.path.join(tdir, "node-files", UNCOLLECTED_PATCH))
+        if getattr(a, "wt", None) and os.path.abspath(a.wt) != meta.get("wt"):
+            die("the node patch was already collected in %s; saved patch: %s" % (meta.get("wt"), os.path.join(tdir, "node.patch")))
+    elif meta.get("host"):
         if getattr(a, "wt", None):
             meta = dict(meta, wt=os.path.abspath(a.wt))
             save_meta(tdir, meta)
@@ -1323,6 +1500,212 @@ def cmd_report(a: argparse.Namespace) -> None:
     out += output_lines(tdir)
     out += events_line(tdir)
     print("\n".join(out))
+    if meta and not running:
+        if not meta.get("host") and exit_code_of(line) is not None and not meta.get("reported"):
+            meta["reported"] = True
+            save_meta(tdir, meta)
+        clean_run_work(a.repo, a.task)
+
+
+def run_work_disposable(meta: Cfg, now: Optional[float]) -> Tuple[bool, str]:
+    """Judge observed run state; a sweep supplies its clock to enforce retention."""
+    if not meta.get("reported") and not meta.get("retired"):
+        return False, "uncollected"
+    if not meta.get("ended"):
+        return False, "no end evidence"
+    if meta.get("alive") is not False:
+        return False, "process alive or unknown"
+    if now is not None and now - meta["ended"] <= RETENTION_H * 3600:
+        return False, "within retention"
+    return True, "ended and collected"
+
+
+def run_marker(tdir: str) -> str:
+    """RETIRED or STOPPED for a run ended on purpose, else an empty string."""
+    return next((m for m in RUN_MARKERS if os.path.exists(os.path.join(tdir, m))), "")
+
+
+def clean_run_work(repo: str, task: str, now: Optional[float] = None) -> None:
+    """Remove the local PostgreSQL directory or the node run directory of an ended, collected run older than RETENTION_H."""
+    cfg, tdir, _ = task_paths(repo, task)
+    meta = load_meta(tdir)
+    if meta.get("repo") != repo or meta.get("task") != task or os.path.islink(tdir):
+        return
+    host = meta.get("host")
+    pg = os.path.join(tdir, "pg")
+    if meta.get("remote_cleaned") or (not host and (not os.path.isdir(pg) or os.path.islink(pg))):
+        return
+    if host and (not isinstance(host, str) or not TASK_RE.fullmatch(host)):
+        return
+    lock = SLOT_LOCK + "." + host if host else SLOT_LOCK
+    try:
+        with slot_lock(path=lock):
+            if load_meta(tdir) == meta and not os.path.islink(tdir):
+                _clean_ended_work(cfg, tdir, meta, now)
+    except (OSError, subprocess.SubprocessError, SystemExit) as e:
+        print("cleanup deferred for %s: %s" % (tdir, e), file=sys.stderr)
+
+
+def _clean_ended_work(cfg: Cfg, tdir: str, meta: Cfg, now: Optional[float]) -> None:
+    repo, task = meta["repo"], meta["task"]
+    host, pid = meta.get("host"), meta.get("pid")
+    pg = os.path.join(tdir, "pg")
+    marker = run_marker(tdir)
+    digest = meta.get("patch_applied")
+    reported = bool(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)) if host else meta.get("reported") is True
+    if not (reported or marker) or (host and not reported and os.path.lexists(os.path.join(tdir, "node.patch"))):
+        return
+    if pid is not None and (type(pid) is not int or pid <= 0):
+        return
+
+    line = exit_line(cfg, task, tdir)
+    end = exit_of_line(line)[1] if line else None
+    if line and not end and not host:
+        with contextlib.suppress(OSError):
+            end = int(os.path.getmtime(os.path.join(tdir, "launch.log")))  # an undated exit line: the log's own time
+    if host:
+        h = load_hosts().get(host)
+        rdir = meta.get("remote_dir")
+        if not h or not pid or not isinstance(rdir, str) or os.path.basename(rdir) != task:
+            return
+        probe = ssh_run(h, "bash -s", probe_script(h, [(rdir, "")]).encode())
+        if probe.returncode:
+            print("cleanup deferred on %s: %s" % (host, ssh_err(probe)), file=sys.stderr)
+            return
+        info = parse_probe(ssh_text(probe))
+        root = remote_path(h["work_root"], info["home"]).rstrip("/")
+        if not info["home"] or not os.path.isabs(root) or os.path.normpath(root) != root or rdir != root + "/" + task:
+            return
+        st = info["runs"].get(rdir)
+        if not st or st["missing"] or st["pid"] != str(pid):
+            return
+        alive = st["alive"]
+        if st["exit"]:
+            end = exit_of_line(st["exit"])[1] or end
+    else:
+        if os.path.islink(pg) or not os.path.isdir(pg):
+            return
+        alive = bool((pid and pid_alive(pid)) or runs_for(repo, task, active_runs()))
+
+    if not end and marker:
+        if host and now is not None:
+            # A retire marker can predate the detached process's death.
+            if not alive and not meta.get("observed_end"):
+                meta["observed_end"] = now
+                save_meta(tdir, meta)
+            end = meta.get("observed_end")
+        else:
+            end = os.path.getmtime(os.path.join(tdir, marker))
+    started = meta.get("started")
+    if started is not None and (not isinstance(started, str) or not _parse_iso(started)):
+        return
+    if end is not None and (type(end) not in (int, float) or not end >= _parse_iso(started or "")):
+        return
+    allowed, _ = run_work_disposable(dict(ended=end, alive=alive, reported=reported, retired=bool(marker)), now)
+    if not allowed:
+        return
+    if host:
+        if not reported and not keep_uncollected_diff(h, meta, rdir, tdir):
+            return
+        if not keep_node_files(h, rdir, tdir):
+            return
+        if st["exit"] and not same_run_ended((load_host_cache()["hosts"].get(host) or {}).get("runs", {}).get(rdir) or {}, st["pid"]):
+            report_run("end", meta, state=ended_state(st["exit"]))  # the poll that would report it never sees a deleted dir
+        quoted = shlex.quote(rdir)  # the deleting shell rechecks the directory owner and the process table
+        cmd = f"""set -efu
+d={quoted}
+[ ! -L "$d" ] && [ "$(cat "$d/pid")" = {pid} ] || exit 1
+pids=$(ps -A -o pid=)
+set -- $pids
+[ "$#" -gt 0 ] || exit 1
+for p; do
+    [[ $p =~ ^[0-9]+$ && $p != {pid} ]] || exit 1
+done
+rm -rf {quoted}
+"""
+        result = ssh_run(h, "bash -s", cmd.encode(), timeout=60)
+        if result.returncode:
+            print("cleanup deferred for %s on %s: %s" % (task, host, ssh_err(result)), file=sys.stderr)
+            return
+        current = load_meta(tdir)
+        if current.get("pid") == pid and current.get("remote_dir") == rdir:
+            current["remote_cleaned"] = True
+            save_meta(tdir, current)
+    else:
+        if os.path.lexists(os.path.join(pg, "postmaster.pid")):
+            stop = sh(["pg_ctl", "-D", pg, "-m", "fast", "stop"])
+            if stop.returncode and sh(["pg_ctl", "-D", pg, "status"]).returncode != 3:
+                print("cleanup deferred for %s: %s" % (pg, trunc(stop.stderr)), file=sys.stderr)
+                return
+        shutil.rmtree(pg)
+
+
+UNCOLLECTED_PATCH = "uncollected.patch"
+
+
+def node_diff(h: Cfg, src: str, base: str, missing_ok: bool = False) -> subprocess.CompletedProcess:
+    """The node checkout's binary diff against base, untracked files included; missing_ok gives an empty diff for no checkout."""
+    cmd = "cd %s && git add -N . && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.quotepath GIT_CONFIG_VALUE_0=false git diff --binary %s" % (
+        shlex.quote(src), shlex.quote(base))
+    return ssh_run(h, ("[ -d %s ] || exit 0; " % shlex.quote(src) if missing_ok else "") + cmd, timeout=300)
+
+
+def keep_uncollected_diff(h: Cfg, meta: Cfg, rdir: str, tdir: str) -> bool:
+    """Save the diff of a never-collected node checkout to tdir/node-files before deletion; False defers the deletion."""
+    base = meta.get("base_sha") or meta.get("base")
+    src = "%s/src/%s" % (rdir, meta.get("repo_dir") or "")
+    if not base or not meta.get("repo_dir"):
+        return False
+    got = node_diff(h, src, base, missing_ok=True)
+    if got.returncode or not isinstance(got.stdout, bytes):
+        print("cleanup deferred: changes in %s not saved: %s" % (src, ssh_err(got)), file=sys.stderr)
+        return False
+    if not got.stdout.strip():
+        return True
+    return _write_verified(os.path.join(tdir, "node-files", UNCOLLECTED_PATCH), got.stdout, rdir)
+
+
+def _write_verified(path: str, data: bytes, rdir: str) -> bool:
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        with open(path, "rb") as back:
+            if back.read() != data:
+                raise OSError("read-back of %s differs" % path)
+    except OSError as e:
+        print("cleanup deferred: node files of %s not saved: %s" % (rdir, e), file=sys.stderr)
+        return False
+    return True
+
+
+def keep_node_files(h: Cfg, rdir: str, tdir: str) -> bool:
+    """Copy the top-level files of a node run directory into tdir/node-files before it is deleted.
+
+    Any failure to list, copy or verify a file returns False, which defers the deletion.
+    """
+    cmd = "set -o pipefail; cd %s && find . -maxdepth 1 -type f ! -name pid -size -20000k -print0 | tar --null -T - -cf -" % shlex.quote(rdir)
+    got = ssh_run(h, "bash -c %s" % shlex.quote(cmd), timeout=120)
+    if got.returncode or not isinstance(got.stdout, bytes) or not got.stdout:
+        print("cleanup deferred: node files of %s not copied: %s" % (rdir, ssh_err(got) if got.returncode else "empty archive"), file=sys.stderr)
+        return False
+    dest = os.path.join(tdir, "node-files")
+    try:
+        with tarfile.open(fileobj=io.BytesIO(got.stdout)) as tf:
+            for m in tf.getmembers():
+                name = m.name[2:] if m.name.startswith("./") else m.name
+                src = tf.extractfile(m) if m.isfile() else None
+                if src is None or not name or "/" in name or name in (".", ".."):
+                    raise tarfile.TarError("unexpected archive member %r" % m.name)
+                data = src.read()
+                if len(data) != m.size or not _write_verified(os.path.join(dest, name), data, rdir):
+                    return False
+    except (tarfile.TarError, OSError) as e:
+        print("cleanup deferred: node files of %s not saved: %s" % (rdir, e), file=sys.stderr)
+        return False
+    return True
 
 
 # ---------------------------------------------------------------- status
@@ -1462,7 +1845,7 @@ def run_state(cfg: Cfg, task: str, tdir: str, running: List[Dict[str, str]],
     """State and exit code of a run, from the process list, stderr.log BLOCKED and the exit line."""
     if running:
         return ("running" if running[0]["phase"] == "codex" else "setup"), None
-    code = exit_code_of(exit_line(cfg, task, tdir, memo))
+    code = exit_code_of(exit_line(cfg, task, tdir, memo, since=started_epoch(load_meta(tdir))))
     if blocked_reason(tdir):
         return "blocked", code
     if code == 124:
@@ -1595,6 +1978,144 @@ def newest_limits(c: Dict[str, Any], nodes: Optional[Dict[str, Any]] = None) -> 
             "observed_at": max(f["at"] for f in acc.values())}
 
 
+QUOTA_GATE_PCT = int(os.environ.get("LOCAL_AGENTS_RUN_QUOTA_GATE_PCT") or 98)  # plain configuration: weekly use that stops new launches
+QUOTA_DROP_PCT = int(os.environ.get("LOCAL_AGENTS_RUN_QUOTA_DROP_PCT") or 20)  # plain configuration: drop that counts as a reset
+QUOTA_TTL_S = int(os.environ.get("LOCAL_AGENTS_RUN_QUOTA_TTL_S") or 60)  # plain configuration: reuse a reading this long
+
+
+def quota_state_path() -> str:
+    return os.environ.get("LOCAL_AGENTS_RUN_QUOTA_FILE") or os.path.join(STATUS_CACHE, "quota.json")
+
+
+def local_weekly(now: float) -> Optional[Dict[str, Any]]:
+    """Weekly window of the newest rate_limits event in the newest local rollouts."""
+    files = sorted(rollouts_since(now - 86400), key=lambda p: os.path.getmtime(p), reverse=True)[:3]
+    for path in files:
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - 400000))
+                lines = [l for l in f.read().decode("utf-8", "replace").splitlines() if '"rate_limits"' in l]
+        except OSError:
+            continue
+        for line in reversed(lines):
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            w = account_fields((ev.get("payload") or {}).get("rate_limits")).get("weekly")
+            if w:
+                return {"used_percent": float(w["used_percent"]), "resets_at": w.get("resets_at"),
+                        "observed_at": _parse_iso(str(ev.get("timestamp") or "")), "source": "local"}
+    return None
+
+
+def quota_reading(now: float) -> Dict[str, Any]:
+    """Newest weekly {used_percent, resets_at, observed_at, source} from local rollouts and node reports; raises LookupError if none."""
+    best = local_weekly(now)
+    for name, n in node_limits(now).items():
+        w = (n.get("fields") or {}).get("weekly")
+        if w and (best is None or n.get("at", 0) > best["observed_at"]):
+            best = {"used_percent": float(w["used_percent"]), "resets_at": w.get("resets_at"),
+                    "observed_at": n.get("at", 0), "source": "node:" + name}
+    if best is None:
+        raise LookupError("no rate_limits event found locally or on nodes")
+    return best
+
+
+def load_quota_state() -> Dict[str, Any]:
+    try:
+        with open(quota_state_path(), encoding="utf-8") as f:
+            st = json.load(f)
+        if isinstance(st, dict):
+            return st
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_quota_state(st: Dict[str, Any]) -> None:
+    os.makedirs(os.path.dirname(quota_state_path()), exist_ok=True)
+    tmp = "%s.%d.tmp" % (quota_state_path(), os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, indent=1)
+    os.replace(tmp, quota_state_path())
+
+
+def apply_reading(st: Dict[str, Any], r: Dict[str, Any], now: float) -> bool:
+    """Fold a reading into the state; a new resets_at or a drop of QUOTA_DROP_PCT points marks the reset once. Returns True if state changed."""
+    last = st.get("last")
+    if last and r["observed_at"] < last["observed_at"]:
+        return False
+    base = st.get("baseline")
+    if not base:
+        st["baseline"] = {"used_percent": r["used_percent"], "resets_at": r["resets_at"], "at": r["observed_at"]}
+    else:
+        why = ""
+        if r["resets_at"] != base["resets_at"]:
+            why = "resets_at changed %s -> %s" % (base["resets_at"], r["resets_at"])
+        elif base["used_percent"] - r["used_percent"] >= QUOTA_DROP_PCT:
+            why = "used_percent fell %s -> %s" % (base["used_percent"], r["used_percent"])
+        if why:
+            if not (st.get("reset") or {}).get("active"):
+                st["reset"] = {"active": True, "detected_at": _iso(now), "reason": why}
+            st["baseline"] = {"used_percent": r["used_percent"], "resets_at": r["resets_at"], "at": r["observed_at"]}
+        else:
+            base["used_percent"] = max(base["used_percent"], r["used_percent"])
+    st["last"] = dict(r)
+    return True
+
+
+def quota_check(now: float) -> Dict[str, Any]:
+    """State with a reading no older than QUOTA_TTL_S folded in; the cached observation is reused inside the TTL."""
+    st = load_quota_state()
+    if now - float(st.get("fetched_at") or 0) >= QUOTA_TTL_S or "last" not in st:
+        apply_reading(st, quota_reading(now), now)
+        st["fetched_at"] = now
+        save_quota_state(st)
+    return st
+
+
+def quota_gate(a: argparse.Namespace) -> None:
+    """Refuse a new Codex-engine launch at or above the weekly gate; pi-engine runs spend no Codex quota and pass."""
+    if getattr(a, "engine", "codex") != "codex" or getattr(a, "dry_run", False):
+        return
+    try:
+        last = quota_check(time.time())["last"]
+        used, resets = last["used_percent"], last.get("resets_at")
+    except Exception as e:  # fail open: the quota is a courtesy gate, not a launch dependency
+        try:
+            os.makedirs(STATUS_CACHE, exist_ok=True)
+            with open(os.path.join(STATUS_CACHE, "quota-gate.log"), "a", encoding="utf-8") as log:
+                print("%s quota read failed, launch allowed: %s" % (_iso(time.time()), e), file=log)
+        except OSError:
+            pass
+        return
+    if isinstance(resets, (int, float)) and resets <= time.time():
+        return  # the reading's window has ended, so its usage says nothing about the current one
+    if used >= QUOTA_GATE_PCT:
+        # Past the weekly gate, credits carry the run until spent.
+        try:
+            cr = (newest_limits(load_ucache(), node_limits(time.time())) or {}).get("credits") or {}
+        except Exception:
+            cr = {}
+        if cr.get("unlimited") or (cr.get("has_credits") and (cr.get("balance") or 0) > 0):
+            print("Codex weekly quota at %d%%: launching on credits (balance %s)" % (used, cr.get("balance")), file=sys.stderr)
+            return
+        print("Codex weekly quota at %d%% (>=%d) and no credits left: no new dispatch; let running tasks finish" % (used, QUOTA_GATE_PCT), file=sys.stderr)
+        sys.exit(2)
+
+
+def quota_summary(now: float) -> Dict[str, Any]:
+    """Quota block for status --json; a failed read leaves the last cached state."""
+    try:
+        st = quota_check(now)
+    except Exception:
+        st = load_quota_state()
+    return {"weekly": st.get("last"), "baseline": st.get("baseline"), "reset_revert_active": bool((st.get("reset") or {}).get("active")),
+            "reset": st.get("reset")}
+
+
 NODE_LIMITS_TTL_S = 60
 NODE_LIMITS_CMD = ("f=$(find \"$HOME/.codex/sessions\" -name 'rollout-*.jsonl' -print0 2>/dev/null | xargs -0 ls -t 2>/dev/null | head -1);"
                    " [ -n \"$f\" ] && tail -c 400000 \"$f\" | grep '\"rate_limits\"' | tail -1")
@@ -1611,7 +2132,7 @@ def node_limits(now: float) -> Dict[str, Any]:
     if not isinstance(cache, dict):
         cache = {}
     try:
-        hosts = load_hosts()
+        hosts = enabled_hosts()
     except SystemExit:
         return {}
     changed = False
@@ -1857,7 +2378,7 @@ def status_runs(now: float, running: List[Dict[str, str]], active_only: bool,
             continue
         for task in names:
             tdir = os.path.join(cfg["home"], task)
-            if not TASK_RE.match(task) or not os.path.isdir(tdir):
+            if not TASK_RE.match(task) or PREV_RE.search(task) or not os.path.isdir(tdir):
                 continue
             act = [r for r in running if (r["repo"], r["task"]) == (repo, task)]
             ev = os.path.join(tdir, "events.jsonl")
@@ -1886,6 +2407,7 @@ def status_runs(now: float, running: List[Dict[str, str]], active_only: bool,
             if session is not None and meta.get("claude_session") != session:
                 continue
             state, code = run_state(cfg, task, tdir, act, memo)
+            state = run_status_state(state, meta)
             sc = scan_events(ev) if mt is not None else _blank_scan()
             started = meta.get("started") or ""
             try:
@@ -2050,7 +2572,7 @@ def status_snapshot(active_only: bool = False, session: Optional[str] = None) ->
             at = datetime.datetime.fromtimestamp(w["resets_at"])
             w["resets_label"] = at.strftime("%a %H:%M" if 0 <= w["resets_at"] - now < 7 * 86400 else "%d %b %H:%M")
     ids = {r["thread_id"] for r in runs if r["thread_id"]}
-    return {"generated_at": _iso(now), "limits": limits, "runs": runs, "hosts": host_summaries(now),
+    return {"generated_at": _iso(now), "limits": limits, "quota": quota_summary(now), "runs": runs, "hosts": host_summaries(now),
             "node_checks": node_checks(now, session),
             "threads": [] if active_only or session is not None else status_threads(now, ids)}
 
@@ -2213,14 +2735,15 @@ def cmd_commit(a: argparse.Namespace) -> None:
 
 # ---------------------------------------------------------------- node hosts
 
-HOSTS_PATH = os.environ.get("CODEX_LOCAL_HOSTS_FILE") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "codex-local.hosts.json")
+HOSTS_PATH = os.environ.get("LOCAL_AGENTS_RUN_HOSTS_FILE") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "local-agents-run.hosts.json")
 SIBLING_ROOT = "/Volumes/WORK/GitHub"
 HOST_TTL_S = 60
 HOST_STALE_S = 180
 HOST_STAMP_S = 15
-SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
+SSH_CONNECT_TIMEOUT_S = int(os.environ.get("LOCAL_AGENTS_RUN_SSH_CONNECT_TIMEOUT_S") or 12)  # plain configuration
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=%d" % SSH_CONNECT_TIMEOUT_S, "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
 EXEC_CMD_RE = re.compile(r"^(?:\S*node\s+)?\S*codex\s+exec\s")
-HOST_KEYS = ("ssh", "codex", "stall_watch", "path_prefix", "env", "work_root", "writable_roots", "max_runs")
+HOST_KEYS = ("ssh", "codex", "stall_watch", "path_prefix", "env", "work_root", "writable_roots", "max_runs", "os", "enabled", "note", "pi")
 
 
 def load_hosts() -> Dict[str, Cfg]:
@@ -2245,6 +2768,8 @@ def load_hosts() -> Dict[str, Cfg]:
             for k in ("ssh", "codex", "work_root"):
                 if not isinstance(h.get(k), str) or not h[k]:
                     raise ValueError("%s.%s must be a non-empty string" % (name, k))
+            if "pi" in h and (not isinstance(h["pi"], str) or not h["pi"]):
+                raise ValueError("%s.pi must be a non-empty string" % name)
             h = dict(h)
             h.setdefault("stall_watch", "~/codex-work/codex-stall-watch.py")
             for k in ("path_prefix", "writable_roots"):
@@ -2255,6 +2780,13 @@ def load_hosts() -> Dict[str, Cfg]:
             if not isinstance(h["env"], dict) or not all(isinstance(k, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k)
                                                          and isinstance(v, str) for k, v in h["env"].items()):
                 raise ValueError("%s.env must map names to strings" % name)
+            h.setdefault("os", "darwin")
+            if h["os"] not in ("darwin", "linux"):
+                raise ValueError("%s.os must be darwin or linux" % name)
+            if not isinstance(h.setdefault("enabled", True), bool):
+                raise ValueError("%s.enabled must be true or false" % name)
+            if not isinstance(h.setdefault("note", ""), str):
+                raise ValueError("%s.note must be a string" % name)
             h.setdefault("max_runs", 2)
             if not isinstance(h["max_runs"], int) or isinstance(h["max_runs"], bool) or h["max_runs"] < 1:
                 raise ValueError("%s.max_runs must be a positive integer" % name)
@@ -2262,6 +2794,11 @@ def load_hosts() -> Dict[str, Cfg]:
         return out
     except ValueError as e:
         die("invalid hosts file %s: %s; next: fix it" % (HOSTS_PATH, e))
+
+
+def enabled_hosts() -> Dict[str, Cfg]:
+    """Hosts that status, refresh and limit polling include; a disabled host is refused for `run --host`."""
+    return {n: h for n, h in load_hosts().items() if h.get("enabled", True)}
 
 
 def host_cfg(name: str) -> Cfg:
@@ -2301,10 +2838,18 @@ def dq(v: str) -> str:
     return '"' + re.sub(r'(["\\`])', r"\\\1", v) + '"'
 
 
-def probe_script(h: Cfg, specs: List[Tuple[str, str]], scan: str = "") -> str:
+def probe_script(h: Cfg, specs: List[Tuple[str, str]], scan: str = "", recorded_pids: Optional[Dict[str, Any]] = None) -> str:
     """Bash for a host: HOME, process list, and per-run state lines for (remote dir, repo dir) specs."""
     lines = ["export LC_ALL=C", 'echo "HOME $HOME"', 'echo "NOW $(date +%s)"',
-             "probe() { d=$1; repo=$2; echo \"RUN $d\"; [ -d \"$d\" ] || { echo MISSING; return; }",
+             'probe() { d=$1; repo=$2; echo "RUN $d"',
+             '  if [ ! -d "$d" ]; then',
+             '    echo MISSING',
+             '    if [ -n "$3" ] && pids=$(ps -A -o pid= 2>/dev/null) && [ -n "$pids" ]; then',
+             '      alive=0; printf "%s\\n" "$pids" | grep -qE "^[[:space:]]*$3[[:space:]]*$" && alive=1',
+             '      echo "PID $3"; echo "ALIVE $alive"',
+             '    fi',
+             '    return',
+             '  fi',
              "  pid=$(cat \"$d/pid\" 2>/dev/null); alive=0",
              "  if [ -n \"$pid\" ] && ps -p \"$pid\" -o command= 2>/dev/null | grep -qF \"$d/run.sh\"; then alive=1; fi",
              "  echo \"ALIVE $alive\"; echo \"PID $pid\"; echo \"EXIT $(head -1 \"$d/exit-status\" 2>/dev/null)\"",
@@ -2312,7 +2857,8 @@ def probe_script(h: Cfg, specs: List[Tuple[str, str]], scan: str = "") -> str:
              "  if [ $alive = 1 ]; then echo \"CHANGED $(git -C \"$d/src/$repo\" status --porcelain 2>/dev/null | wc -l | tr -d ' ')\"; fi",
              "}"]
     for d, repo in specs:
-        lines.append("probe %s %s" % (shlex.quote(d), shlex.quote(repo)))
+        pid = (recorded_pids or {}).get(d)
+        lines.append("probe %s %s %s" % (shlex.quote(d), shlex.quote(repo), str(pid) if type(pid) is int and pid > 0 else "''"))
     if scan:
         lines.append("for d in %s; do [ -f \"$d/pid\" ] || continue; probe \"${d%%/}\" _ | sed -n '1,4p'; done" % scan)
     lines.append("echo PS")
@@ -2377,7 +2923,7 @@ def foreign_codex(ps: List[Dict[str, str]], work_root: str) -> List[Dict[str, An
 def exit_of_line(line: str) -> Tuple[Optional[int], Optional[int], Optional[int]]:
     """(exit code, end epoch, dirty count) of a node exit line."""
     code = exit_code_of(line)
-    e = re.search(r"\bend=(\d+)", line)
+    e = re.search(r"(?<!\S)end=(\d+)", line)
     d = re.search(r"\bdirty=(\d+)", line)
     return code, int(e.group(1)) if e else None, int(d.group(1)) if d else None
 
@@ -2405,7 +2951,13 @@ WEB_PY_SYNC = "uv sync --frozen --extra dev --extra structure --extra charts"
 WEB_SYNC_FAIL_EXIT = 70
 
 
-def host_prompt(cfg: Cfg, host: str, rdir: str, repo_dir: str, webapp: bool = False) -> str:
+MERGE_CLAUSE = ("\nMerge dispatch: this run was launched with --merge-ref, the exception to the no-merge rule above. "
+                "The harness already ran `git merge refs/codex/merge-target` in your checkout (output in {rdir}/merge.log): a clean merge is committed; "
+                "conflicts are left in the working tree. Resolve conflicts by editing files, regenerate generated files and re-record hash pins once. "
+                "Git metadata stays read-only, so run no git add or commit; never push.\n")
+
+
+def host_prompt(cfg: Cfg, host: str, rdir: str, repo_dir: str, webapp: bool = False, merge: bool = False) -> str:
     pre = os.path.join(cfg["home"], "preamble.txt")
     try:
         with open(pre, encoding="utf-8") as f:
@@ -2413,17 +2965,18 @@ def host_prompt(cfg: Cfg, host: str, rdir: str, repo_dir: str, webapp: bool = Fa
     except OSError:
         die("host runs need %s (the preamble the launchers prepend); next: restore it" % pre)
     src = "%s/src/%s" % (rdir, repo_dir)
+    tail = MERGE_CLAUSE.format(rdir=rdir) if merge else ""
     if webapp:
-        return text.rstrip("\n") + "\n\n" + WEB_HOST_PREAMBLE.format(host=host, src=src, rdir=rdir)
-    return text.rstrip("\n") + "\n\n" + HOST_PREAMBLE.format(host=host, src=src, parent=rdir + "/src")
+        return text.rstrip("\n") + "\n\n" + WEB_HOST_PREAMBLE.format(host=host, src=src, rdir=rdir) + tail
+    return text.rstrip("\n") + "\n\n" + HOST_PREAMBLE.format(host=host, src=src, parent=rdir + "/src") + tail
 
 
-def atc_env_lines(task: str, src: str) -> List[str]:
+def webapp_env_lines(task: str, src: str) -> List[str]:
     """run.sh lines giving an webapp node run the node-check Python and PostgreSQL environment, or ending the run."""
     status = ('echo "local codex %s exit=%d wt=%s dirty=0 end=$(date +%%s)" > "$D/exit-status.tmp" && mv "$D/exit-status.tmp" "$D/exit-status"'
               % (task, WEB_SYNC_FAIL_EXIT, src.replace("%", "%%")))
     return [
-        'envfail() { echo "codex-local: environment setup failed ($1); Codex was not started; see $D/sync.log" >> "$D/stderr.log"; '
+        'envfail() { echo "local-agents-run: environment setup failed ($1); Codex was not started; see $D/sync.log" >> "$D/stderr.log"; '
         'pg_ctl -D "$D/pg" -m fast stop >/dev/null 2>&1; : > "$D/events.jsonl"; ' + status + "; exit %d; }" % WEB_SYNC_FAIL_EXIT,
         'NC="$HOME/node-check"',
         'export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8  # postmaster refuses to start with LC_ALL unset on a zh_CN node',
@@ -2436,10 +2989,18 @@ def atc_env_lines(task: str, src: str) -> List[str]:
         '%s >>"$D/sync.log" 2>&1 || envfail "uv sync rc=$?"' % WEB_PY_SYNC,
         'export PATH=%s:"$PATH"' % shlex.quote(src + "/.venv/bin"),
         # The repository refuses to start PostgreSQL inside the Codex sandbox, so the server runs here and tests get its DSN.
-        'port=$(( 55400 + $(cksum <<< %s | cut -d" " -f1) %% 400 ))' % shlex.quote(task),
         '[ -d "$D/pg" ] || initdb -D "$D/pg" -U codex --auth=trust -E UTF8 >>"$D/sync.log" 2>&1 || envfail "initdb"',
-        'pg_ctl -D "$D/pg" -w -t 30 -l "$D/pg.log" -o "-p $port -h 127.0.0.1 -k \'\' -c fsync=off -c full_page_writes=off '
-        '-c synchronous_commit=off -c max_connections=200" start >>"$D/sync.log" 2>&1 || envfail "pg_ctl start on port $port"',
+        # Hash start, then probe upward inside the range; a lost bind race retries the next port (3 starts at most).
+        'off=$(( $(cksum <<< %s | cut -d" " -f1) %% %d )); n=0; starts=0; port=""' % (shlex.quote(task), PG_PORT_SPAN),
+        'while [ -z "$port" ]; do\n'
+        '  [ $n -ge %d ] && envfail "no free PostgreSQL port in %d-%d"\n'
+        '  p=$(( %d + (off + n) %% %d )); n=$((n + 1))\n'
+        '  nc -z 127.0.0.1 $p >/dev/null 2>&1 && continue\n'
+        '  [ $starts -ge 3 ] && envfail "pg_ctl start failed 3 times (last port $p)"\n'
+        '  starts=$((starts + 1))\n'
+        '  if pg_ctl -D "$D/pg" -w -t 30 -l "$D/pg.log" -o "-p $p -h 127.0.0.1 -k \'\' -c fsync=off -c full_page_writes=off '
+        '-c synchronous_commit=off -c max_connections=200" start >>"$D/sync.log" 2>&1; then port=$p; fi\n'
+        'done' % (PG_PORT_SPAN, PG_PORT_BASE, PG_PORT_BASE + PG_PORT_SPAN - 1, PG_PORT_BASE, PG_PORT_SPAN),
         'createdb -h 127.0.0.1 -p $port -U codex app_test >>"$D/sync.log" 2>&1 || envfail "createdb"',
         'export TEST_PG_DSN="postgresql+asyncpg://codex@127.0.0.1:$port/app_test"',
     ]
@@ -2461,6 +3022,33 @@ def web_browser_lines(src: str) -> List[str]:
     ]
 
 
+VERIFY_TIMEOUT_PY = ("import os,signal,subprocess,sys\n"
+                     "p=subprocess.Popen(sys.argv[2:],start_new_session=True)\n"
+                     "try:\n sys.exit(p.wait(timeout=int(sys.argv[1])))\n"
+                     "except subprocess.TimeoutExpired:\n os.killpg(p.pid,signal.SIGKILL); sys.exit(124)\n")
+
+
+def gate_dir(h: Cfg, home: str) -> str:
+    """Control files of a gated verify; under work_root, which is not a sandbox writable root (only the run dir is)."""
+    return remote_path(h["work_root"], home).rstrip("/") + "/.rdispatch"
+
+
+def verify_gate_lines(h: Cfg, a: argparse.Namespace, home: str, src: str) -> List[str]:
+    """run.sh lines: after a clean Codex exit, wait for the dispatcher's go file, then run the verify script with the environment still up."""
+    g = shlex.quote(gate_dir(h, home) + "/" + a.task)
+    return [
+        'if [ "$rc" = 0 ] && [ -f %s.verify.sh ] && [ ! -e %s.abort ]; then' % (g, g),
+        '  : > %s.wait; go=skip' % g,
+        '  for _ in $(seq %d); do if [ -s %s.go ]; then go=$(head -c 16 %s.go); break; fi; [ -e %s.abort ] && break; sleep 1; done'
+        % (a.verify_gate_sec, g, g, g),
+        '  if [ "$go" = verify ]; then',
+        '    (cd %s && python3 -c %s %d bash %s.verify.sh) > "$D/verify.log" 2>&1; echo $? > %s.verify-rc.tmp && mv %s.verify-rc.tmp %s.verify-rc'
+        % (shlex.quote(src), shlex.quote(VERIFY_TIMEOUT_PY), a.verify_timeout, g, g, g, g),
+        '  else echo skip > %s.verify-rc; fi' % g,
+        'fi',
+    ]
+
+
 def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: str) -> str:
     """The detached launcher: exports, stall watchdog around codex, then the exit-status file."""
     src = "%s/src/%s" % (rdir, repo_dir)
@@ -2469,7 +3057,7 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     if webapp:
         roots += [remote_path(r, home) for r in WEB_NC_ROOTS]
     watch = remote_path(h["stall_watch"], home)
-    codex = remote_path(h["codex"], home)
+    codex = remote_path(h["pi"] if getattr(a, "engine", "codex") == "pi" else h["codex"], home)
     L = ["#!/bin/bash", "set -uo pipefail", "D=%s" % shlex.quote(rdir)]
     L += ["export %s=%s" % (k, dq(remote_path(v, home))) for k, v in h["env"].items()]
     prefix = ":".join(remote_path(p, home) for p in h["path_prefix"])
@@ -2481,7 +3069,7 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
           "mkdir -p \"$D/tmp\"", "cd %s" % shlex.quote(src)]
     web = webapp and bool(getattr(a, "web", False))
     if webapp:
-        L += atc_env_lines(a.task, src)
+        L += webapp_env_lines(a.task, src)
     if web:
         L += web_browser_lines(src)
     L.append("python3 %s --events \"$D/events.jsonl\" --stall-sec %d -- %s exec --json -C %s -m %s -s workspace-write "
@@ -2490,6 +3078,8 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
              % (shlex.quote(watch), a.stall_sec or 1800, shlex.quote(codex), shlex.quote(src), shlex.quote(a.model),
                 shlex.quote("sandbox_workspace_write.writable_roots=" + json.dumps(roots)), shlex.quote(a.effort)))
     L.append("rc=$?")
+    if getattr(a, "verify_file", None):
+        L += verify_gate_lines(h, a, home, src)
     if web:
         L.append('kill -TERM "$pwpid" 2>/dev/null')
     if webapp:
@@ -2500,17 +3090,21 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     return "\n".join(L) + "\n"
 
 
-def make_bundle(repo_path: str, sha: str, out: str, tag: str) -> None:
-    """Bundle the history of sha under a temporary ref refs/codex-local/<tag>, deleted afterwards."""
-    ref = "refs/codex-local/" + tag
-    if git(repo_path, "update-ref", ref, sha).returncode:
-        die("cannot create a temporary ref in %s; next: check the repository is writable" % repo_path)
+def make_bundle(repo_path: str, sha: str, out: str, tag: str, extra_sha: str = "") -> None:
+    """Bundle the history of sha under a temporary ref refs/codex-local/<tag>, plus extra_sha under <tag>-merge; refs are deleted afterwards."""
+    refs = ["refs/codex-local/" + tag] + (["refs/codex-local/%s-merge" % tag] if extra_sha else [])
+    made: List[str] = []
     try:
-        r = git(repo_path, "bundle", "create", out, ref, timeout=600)
+        for ref, target in zip(refs, [sha, extra_sha]):
+            if git(repo_path, "update-ref", ref, target).returncode:
+                die("cannot create a temporary ref in %s; next: check the repository is writable" % repo_path)
+            made.append(ref)
+        r = git(repo_path, "bundle", "create", out, *refs, timeout=600)
         if r.returncode:
             die("git bundle failed for %s in %s: %s; next: fix the repository" % (sha, repo_path, trunc(r.stderr)))
     finally:
-        git(repo_path, "update-ref", "-d", ref)
+        for ref in made:
+            git(repo_path, "update-ref", "-d", ref)
 
 
 def parse_sibling(spec: str, repo_dir: str) -> Tuple[str, str, str]:
@@ -2556,21 +3150,99 @@ def ship_inputs(cfg: Cfg, task: str, text: str, rdir: str) -> Tuple[str, List[Tu
     return text, files
 
 
+HOST_LOAD_WAIT_S = int(os.environ.get("CODEX_HOST_LOAD_WAIT_S") or 900)  # plain configuration: how long run --host waits for load or a slot
+HOST_LOAD_POLL_S = int(os.environ.get("CODEX_HOST_LOAD_POLL_S") or 20)  # plain configuration
+HOST_LOCK_EXTRA_S = 960  # plain configuration: a launch queued on the host lock outwaits the holder's wait, ship and start
+
+
+def wait_for_host_load(name: str, h: Cfg, deadline: Optional[float] = None) -> None:
+    """Block while the host's 1-minute load is at or above its core count; die naming the load after the deadline."""
+    deadline = time.time() + HOST_LOAD_WAIT_S if deadline is None else deadline
+    while True:
+        r = ssh_run(h, "uptime; sysctl -n hw.ncpu 2>/dev/null || nproc", timeout=20)
+        text = ssh_text(r) if r.returncode == 0 else ""
+        m, c = re.search(r"load averages?: ([\d.]+)", text), re.search(r"^(\d+)\s*$", text, re.M)
+        if not (m and c):
+            return
+        load, cores = float(m.group(1)), int(c.group(1))
+        if load < cores:
+            return
+        if time.time() >= deadline:
+            die("host %s load %.1f is at or above its %d cores after waiting %ds; next: retry later, pick another host, or raise CODEX_HOST_LOAD_WAIT_S"
+                % (name, load, cores, HOST_LOAD_WAIT_S))
+        print("host %s load %.1f >= %d cores; waiting (re-measure every %ds, up to %ds)" % (name, load, cores, HOST_LOAD_POLL_S, HOST_LOAD_WAIT_S), flush=True)
+        time.sleep(HOST_LOAD_POLL_S)
+
+
+def run_slot_class(meta: Dict[str, Any]) -> str:
+    """'codex' for a Codex run, else the pi provider name (the model's '<provider>/' prefix)."""
+    model = str(meta.get("model") or "")
+    if (meta.get("engine") or ("pi" if "/" in model else "codex")) == "codex":
+        return "codex"
+    return model.split("/", 1)[0]
+
+
+def live_slot_classes(host: str, live: List[str]) -> Dict[str, str]:
+    """Slot class of each live remote run dir; a dir with no local run record counts as Codex."""
+    metas = host_runs_local().get(host, [])
+    by_dir = {m["remote_dir"].rstrip("/"): m for m in metas}
+    by_task = {os.path.basename(m["remote_dir"].rstrip("/")): m for m in metas}
+    out = {}
+    for d in live:
+        m = by_dir.get(d.rstrip("/")) or by_task.get(os.path.basename(d.rstrip("/")))
+        out[d] = run_slot_class(m) if m else "codex"
+    return out
+
+
+def wait_for_free_slot(name: str, limit: int, count: Callable[[], Tuple[int, str]], deadline: float, label: str) -> None:
+    """Block while the host runs `limit` runs of the launch's slot class; die naming them after the deadline."""
+    while True:
+        n, who = count()
+        if n < limit:
+            return
+        if time.time() >= deadline:
+            die("%d %s runs active on %s (limit %d) after waiting %ds: %s; next: retry later, pass --force, or raise CODEX_HOST_LOAD_WAIT_S"
+                % (n, label, name, limit, HOST_LOAD_WAIT_S, who))
+        print("host %s has %d of %d %s runs; waiting (re-check every %ds, up to %ds)" % (name, n, limit, label, HOST_LOAD_POLL_S, HOST_LOAD_WAIT_S),
+              file=sys.stderr, flush=True)
+        time.sleep(HOST_LOAD_POLL_S)
+
+
 def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: Any, con: Any, text: str, disk: Optional[str],
                  tfile: str, rid: str, warns: List[str], kind: str, triage: bool) -> None:
     if triage or getattr(a, "android", False):
         die("--host runs fix tasks and webapp --web only; next: run triage and --android locally")
     h = host_cfg(a.host)
+    if not h.get("enabled", True):
+        die("host %s is disabled; next: set \"enabled\": true in %s, or pick another host" % (a.host, HOSTS_PATH))
+    if getattr(a, "web", False) and h.get("os") == "linux":
+        die("--web needs a darwin build node; next: pick a darwin host, or drop --web")
+    wait_until = time.time() + HOST_LOAD_WAIT_S  # one budget for the load and the slot waits
+    if not a.dry_run:
+        wait_for_host_load(a.host, h, wait_until)
     repo_dir = os.path.basename(cfg["repo"])
     if os.path.exists(os.path.join(tdir, "events.jsonl")) or load_meta(tdir).get("host"):
         die("%s already holds a run; next: use a new task name such as %s-fix1" % (tdir, a.task))
-    base_sha = resolve_run_base(cfg["repo"], a.base)
+    base_sha, requested_sha = resolve_start_sha(cfg["repo"], a.base, a.branch)
+    merge_sha = resolve_run_base(cfg["repo"], a.merge_ref) if getattr(a, "merge_ref", None) else ""
     sibs = [parse_sibling(s, repo_dir) for s in getattr(a, "sibling", None) or []]
     wt = os.path.abspath(a.wt) if a.wt else wt_for(cfg, a.branch)
     wait = True if getattr(a, "wait", None) is None else a.wait
-    poll = float(os.environ.get("CODEX_LOCAL_POLL_S") or 20)
+    poll = float(os.environ.get("LOCAL_AGENTS_RUN_POLL_S") or 20)
+    gated: Dict[str, bytes] = {}
+    for flag, name in (("verify_file", "verify.sh"), ("seed_patch", "seed.patch")):
+        path = getattr(a, flag, None)
+        if not path:
+            continue
+        if h.get("cloud") or h.get("local_shell"):
+            die("--%s needs an ssh build node" % flag.replace("_", "-"))
+        try:
+            with open(path, "rb") as f:
+                gated[name] = f.read()
+        except OSError as e:
+            die("cannot read --%s %s: %s" % (flag.replace("_", "-"), path, e))
     lock_path = SLOT_LOCK + "." + a.host
-    with (contextlib.nullcontext() if a.dry_run else slot_lock(path=lock_path)):
+    with (contextlib.nullcontext() if a.dry_run else slot_lock(wait=HOST_LOAD_WAIT_S + HOST_LOCK_EXTRA_S, path=lock_path)):
         runs = active_runs()
         busy = runs_in_wt(runs, wt)
         if busy:
@@ -2598,12 +3270,31 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
             die("host %s returned no home directory; next: ssh %s 'echo $HOME'" % (a.host, h["ssh"]))
         home = info["home"]
         rdir = "%s/%s" % (remote_path(h["work_root"], home).rstrip("/"), a.task)
-        live = [d for d, r in info["runs"].items() if r["alive"] and not r["exit"]]
-        other = foreign_codex(info["ps"], remote_path(h["work_root"], home))
-        if len(live) + len(other) >= h["max_runs"] and not a.force:
-            die("%d Codex runs active on %s (limit %d): %s; next: wait for one to finish, or pass --force"
-                % (len(live) + len(other), a.host, h["max_runs"],
-                   "; ".join([os.path.basename(d) for d in live] + ["pid %d (not dispatched here)" % o["pid"] for o in other])))
+        pi = getattr(a, "engine", "codex") == "pi"
+        slot_class = str(a.model).split("/", 1)[0] if pi else "codex"
+        limit = getattr(a, "slot_limit", None) or h["max_runs"]
+
+        def active() -> Tuple[int, str]:
+            alive = [d for d, r in info["runs"].items() if r["alive"] and not r["exit"]]
+            classes = live_slot_classes(a.host, alive)
+            live = [d for d in alive if classes[d] == slot_class]
+            other = [] if pi else foreign_codex(info["ps"], remote_path(h["work_root"], home))
+            who = "; ".join([os.path.basename(d) for d in live] + ["pid %d (not dispatched here)" % o["pid"] for o in other])
+            return len(live) + len(other), who
+
+        if not a.force:
+            first = [True]
+
+            def count() -> Tuple[int, str]:
+                nonlocal info
+                if first[0]:
+                    first[0] = False
+                    return active()
+                r = ssh_run(h, "bash -s", probe_script(h, [], scan=scan).encode(), timeout=30)
+                if r.returncode == 0:
+                    info = parse_probe(ssh_text(r))
+                return active()
+            wait_for_free_slot(a.host, limit, count, wait_until, slot_class if pi else "Codex")
         if rdir in info["runs"]:
             die("%s on %s already holds a run; next: use a new task name" % (rdir, a.host))
         rec_mod.render_task(rec)
@@ -2613,13 +3304,13 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
         with open(os.path.join(tdir, "refs-before.txt"), "w", encoding="utf-8") as f:
             f.write("".join("%s %s\n" % (k, v) for k, v in sorted(hs.items())))
         webapp = a.repo == "webapp"
-        preamble = host_prompt(cfg, a.host, rdir, repo_dir, webapp)
+        preamble = host_prompt(cfg, a.host, rdir, repo_dir, webapp, bool(merge_sha))
         gate = assemble_run_prompt(cfg, base_sha, tdir, rdir, preamble)
         prompt = gate[1] if gate else preamble
         script = run_script(h, a, home, rdir, repo_dir)
         require_stall_watch_text(script)
         import tempfile
-        with tempfile.TemporaryDirectory(prefix="codex-local-bundles-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="local-agents-run-bundles-") as tmp:
             shipped_text = text
             extra: List[Tuple[str, bytes, int]] = []
             if webapp:
@@ -2631,10 +3322,10 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
                 with open(os.path.join(tdir, STRUCTURE_RULES_LOG), "rb") as f:
                     extra.append((STRUCTURE_RULES_LOG, f.read(), 0o644))
             files = [("task.md", shipped_text.encode("utf-8"), 0o644), ("prompt.txt", prompt.encode("utf-8"), 0o644),
-                     ("run.sh", script.encode("utf-8"), 0o755)] + extra
+                     ("run.sh", script.encode("utf-8"), 0o755)] + extra + [(n, b, 0o644) for n, b in sorted(gated.items())]
             for name, path, sha in [(repo_dir, cfg["repo"], base_sha)] + [(n, p, s) for n, p, s in sibs]:
                 out = os.path.join(tmp, name + ".bundle")
-                make_bundle(path, sha, out, "%s-%s-%d" % (a.task, name, os.getpid()))
+                make_bundle(path, sha, out, "%s-%s-%d" % (a.task, name, os.getpid()), merge_sha if name == repo_dir else "")
                 with open(out, "rb") as bf:
                     files.append(("bundles/%s.bundle" % name, bf.read(), 0o644))
             r = ssh_run(h, 'if [ -e %s ]; then echo exists >&2; exit 3; fi; mkdir -p %s && tar -xf - -C %s'
@@ -2643,9 +3334,17 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
             die("shipping to %s failed (%s); next: ssh %s and check %s" % (a.host, ssh_err(r), h["ssh"], rdir))
         started = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         meta = {"task": a.task, "repo": a.repo, "base": a.base, "base_sha": base_sha, "branch": a.branch, "wt": wt, "model": a.model,
-                "effort": a.effort, "mode": "web" if getattr(a, "web", False) else "", "stall_sec": a.stall_sec or 1800, "host": a.host, "remote_dir": rdir,
+                "engine": getattr(a, "engine", "codex"), "effort": a.effort, "mode": "web" if getattr(a, "web", False) else "", "stall_sec": a.stall_sec or 1800, "host": a.host, "remote_dir": rdir,
                 "repo_dir": repo_dir, "pid": None, "siblings": ["%s@%s" % (n, s) for n, _, s in sibs],
-                "cmd": "run --host %s" % a.host, "claude_session": os.environ.get("CLAUDE_CODE_SESSION_ID", ""), "started": started}
+                "cmd": "run --host %s" % a.host, "claude_session": os.environ.get("CLAUDE_CODE_SESSION_ID", ""),
+                "owner": run_owner(a), "started": started}
+        if requested_sha != base_sha:
+            meta["requested_base_sha"] = requested_sha
+        if merge_sha:
+            meta["merge_sha"] = merge_sha
+        if gated:
+            meta.update(gate_dir=gate_dir(h, home), run_sh_sha256=hashlib.sha256(script.encode("utf-8")).hexdigest(),
+                        verify=bool(gated.get("verify.sh")), seeded=bool(gated.get("seed.patch")))
         if cfg.get("_generic"):
             meta.update(repo_path=cfg["repo"], kind=kind)
         save_meta(tdir, meta)
@@ -2661,10 +3360,23 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
                       % (d, shlex.quote(name), tag)]
             if name == repo_dir:
                 setup.append("git -C %s checkout -q -b %s %s" % (d, shlex.quote(a.branch), sha))
+                if "seed.patch" in gated:
+                    setup.append("git -C %s apply --binary \"$PWD/seed.patch\"" % d)
                 if webapp:
                     setup.append("git -C %s update-ref refs/remotes/origin/main %s" % (d, sha))
+                if merge_sha:
+                    setup.append("git -C %s fetch -q ../../bundles/%s.bundle refs/codex-local/%s-merge:refs/codex/merge-target"
+                                 % (d, shlex.quote(name), tag))
+                    setup.append("git -C %s -c user.name=codex -c user.email=codex@localhost -c commit.gpgsign=false merge --no-edit "
+                                 "refs/codex/merge-target > merge.log 2>&1 || git -C %s rev-parse -q --verify MERGE_HEAD >/dev/null "
+                                 "|| { cat merge.log >&2; exit 1; }" % (d, d))
             else:
                 setup.append("git -c advice.detachedHead=false -C %s checkout -q --detach %s" % (d, sha))
+        if "verify.sh" in gated:
+            g = shlex.quote(gate_dir(h, home))
+            t = shlex.quote(gate_dir(h, home) + "/" + a.task)
+            setup += ["mkdir -p %s" % g, "rm -f %s.go %s.wait %s.abort %s.verify-rc" % (t, t, t, t),
+                      "mv verify.sh %s.verify.sh" % t, "chmod 0444 %s.verify.sh" % t]
         setup += ["nohup python3 -c 'import os; os.setsid(); os.execvp(\"bash\", [\"bash\", \"%s/run.sh\"])' >/dev/null 2>&1 </dev/null &" % rdir,
                   "echo $! > pid", "echo PID $!"]
         r = ssh_run(h, "bash -s", ("\n".join(setup) + "\n").encode(), timeout=300)
@@ -2683,7 +3395,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
     print("start %s: %s %s on %s, host %s pid %s, remote dir %s, log %s" % (a.task, a.model, a.effort, a.branch, a.host, pid.group(1), rdir, log))
     sys.stdout.flush()
     if not wait:
-        print("running on %s; next: codex-local.py status, then report %s --repo %s" % (a.host, a.task, a.repo))
+        print("running on %s; next: local-agents-run.py status, then report %s --repo %s" % (a.host, a.task, a.repo))
         return
     lost = 0
     grace = 0
@@ -2694,7 +3406,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
         if r.returncode:
             lost += 1
             if lost >= 8:
-                die("lost contact with %s (%s); the run continues there; next: codex-local.py report %s --repo %s when it is back"
+                die("lost contact with %s (%s); the run continues there; next: local-agents-run.py report %s --repo %s when it is back"
                     % (a.host, ssh_err(r), a.task, a.repo))
             continue
         lost = 0
@@ -2712,7 +3424,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
     with open(log, "a", encoding="utf-8") as lf:
         lf.write(line + "\n")
     print(line)
-    print("next: codex-local.py report %s --repo %s" % (a.task, a.repo))
+    print("next: local-agents-run.py report %s --repo %s" % (a.task, a.repo))
     sys.exit(exit_code_of(line) or 0)
 
 
@@ -2776,13 +3488,16 @@ def apply_node_patch(h: Cfg, a: argparse.Namespace, cfg: Cfg, tdir: str, meta: D
     pfile = os.path.join(tdir, "node.patch")
     src = "%s/src/%s" % (rdir, repo_dir)
     base = meta.get("base_sha") or meta.get("base")
-    r = ssh_run(h, "cd %s && git add -N . && git diff --binary %s" % (shlex.quote(src), shlex.quote(base)), timeout=300)
+    r = node_diff(h, src, base)
     if r.returncode:
         die("cannot read the node checkout's changes (%s); next: retry report" % ssh_err(r))
     patch = r.stdout
     digest = hashlib.sha256(patch).hexdigest()
     with open(pfile, "wb") as f:
         f.write(patch)
+    expect = getattr(a, "expect_sha256", None)
+    if expect and digest != expect:
+        die("the node patch (sha256 %s) differs from the verified one (%s); nothing applied; saved: %s" % (digest[:12], expect[:12], pfile))
     if meta.get("patch_applied") == digest:
         return
     if not patch.strip():
@@ -2800,20 +3515,38 @@ def apply_node_patch(h: Cfg, a: argparse.Namespace, cfg: Cfg, tdir: str, meta: D
         if r2.returncode:
             die("cannot create worktree %s: %s; next: create it at %s and rerun report --wt" % (wt, trunc(r2.stderr), base))
     head = git(wt, "rev-parse", "HEAD").stdout.strip()
-    if head != base:
-        die("worktree %s is at %s, not the run's base %s; the node patch was saved to %s; next: check out the base there "
-            "(or use a new worktree with --wt), then rerun report" % (wt, head[:12], base[:12], pfile))
+    if head != base and git(wt, "merge-base", "--is-ancestor", base, head).returncode:
+        die("worktree %s is at %s, which does not descend from the run's base %s; the node patch was saved to %s; next: check out "
+            "the base or a descendant there (or use a new worktree with --wt), then rerun report" % (wt, head[:12], base[:12], pfile))
     ents = status_entries(wt)
     dirty = split_artifacts(cfg, ents)[0] if ents else []
     if ents is None or dirty:
         die("worktree %s is not clean (%d changed paths, e.g. %s); the node patch was saved to %s and is not applied; next: "
             "commit or discard those changes, then rerun report" % (wt, len(dirty), trunc(", ".join(p for _, p, _ in dirty[:3]), 80), pfile))
-    chk = git(wt, "apply", "--check", "--binary", pfile)
+    way = ["--binary"] if head == base else ["--binary", "--3way"]
+    chk = git(wt, "apply", "--check", *way, pfile)
     if chk.returncode:
-        die("the node patch does not apply to %s: %s; patch kept at %s" % (wt, trunc(chk.stderr), pfile))
-    ap = git(wt, "apply", "--binary", pfile)
+        die("the node patch does not apply to %s (HEAD %s): %s; the worktree is unchanged and the patch kept at %s"
+            % (wt, head[:12], trunc(chk.stderr), pfile))
+    ap = git(wt, "apply", *way, pfile)
     if ap.returncode:
-        die("git apply failed in %s: %s; patch kept at %s" % (wt, trunc(ap.stderr), pfile))
+        git(wt, "reset", "-q", "--hard", head)
+        die("git apply failed in %s: %s; the worktree was reset and the patch kept at %s" % (wt, trunc(ap.stderr), pfile))
+    if "--3way" in way:
+        git(wt, "reset", "-q")
+    target = meta.get("merge_sha")
+    if target and git(wt, "merge-base", "--is-ancestor", target, head).returncode == 1:
+        # The node merged target: leave the worktree mid-merge so the next commit records it as a parent.
+        for name, text in (("MERGE_HEAD", target), ("MERGE_MSG", "Merge %s" % target)):
+            gp = git(wt, "rev-parse", "--git-path", name)
+            try:
+                if gp.returncode or not gp.stdout.strip():
+                    raise OSError(trunc(gp.stderr) or "no git path")
+                with open(os.path.join(wt, gp.stdout.strip()), "w", encoding="utf-8") as f:
+                    f.write(text + "\n")
+            except OSError as e:
+                print("warn: %s not written in %s (%s); the next commit will not record %s as a parent" % (name, wt, e, target[:12]), file=sys.stderr)
+                break
     meta["patch_applied"] = digest
     save_meta(tdir, meta)
     print("applied node patch %s to %s" % (pfile, wt))
@@ -2833,7 +3566,7 @@ def report_run(kind: str, meta: Dict[str, Any], **fields: Any) -> None:
     """Hand a run's start or end to the inflight board's uploader; never fails or delays the dispatch."""
     try:
         at = datetime.datetime.now(datetime.timezone.utc)
-        run = {k: meta.get(k) for k in ("repo", "task", "branch", "wt", "model", "effort", "base", "host", "remote_dir", "pid", "started")}
+        run = {k: meta.get(k) for k in ("repo", "task", "branch", "wt", "model", "engine", "effort", "base", "host", "remote_dir", "pid", "started")}
         if kind == "end" and "elapsed_s" not in fields:
             with contextlib.suppress(ValueError):
                 fields["elapsed_s"] = int(at.timestamp()) - calendar.timegm(time.strptime(meta.get("started") or "", "%Y-%m-%dT%H:%M:%SZ"))
@@ -2888,16 +3621,16 @@ def host_runs_local() -> Dict[str, List[Dict[str, Any]]]:
             continue
         for task in names:
             tdir = os.path.join(cfg["home"], task)
-            if not TASK_RE.match(task) or not os.path.isfile(os.path.join(tdir, "run-meta.json")):
+            if not TASK_RE.match(task) or PREV_RE.search(task) or not os.path.isfile(os.path.join(tdir, "run-meta.json")):
                 continue
             meta = load_meta(tdir)
-            if not meta.get("host") or not meta.get("remote_dir"):
+            if not meta.get("host") or not meta.get("remote_dir") or meta.get("remote_cleaned"):
                 continue
             try:
                 age = now - calendar.timegm(time.strptime(meta.get("started", ""), "%Y-%m-%dT%H:%M:%SZ"))
             except ValueError:
                 age = 0
-            if age > 3 * 86400 or exit_line(cfg, task, tdir):
+            if age > 3 * 86400 or exit_line(cfg, task, tdir, since=started_epoch(meta)):
                 continue
             by_host.setdefault(meta["host"], []).append(dict(meta, _tdir=tdir, _repo=repo))
     return by_host
@@ -2907,9 +3640,14 @@ def mirror_path(host: str, rdir: str) -> str:
     return os.path.join(STATUS_CACHE, "hostevents", hashlib.sha1(("%s:%s" % (host, rdir)).encode("utf-8")).hexdigest()[:24] + ".jsonl")
 
 
+def same_run_ended(cached: Dict[str, Any], pid: Any) -> bool:
+    """True when the cache already holds the exit of this pid's run (a reused task name reuses the remote dir)."""
+    return bool(cached.get("exit")) and (not pid or not cached.get("pid") or str(cached["pid"]) == str(pid))
+
+
 def refresh_hosts() -> None:
     """Poll every configured host once (one ssh each, plus an events tail per live run) and rewrite the host cache."""
-    hosts = load_hosts()
+    hosts = enabled_hosts()
     os.makedirs(STATUS_CACHE, exist_ok=True)
     lock = os.open(os.path.join(STATUS_CACHE, "hosts.lock"), os.O_CREAT | os.O_RDWR, 0o644)
     try:
@@ -2925,8 +3663,9 @@ def refresh_hosts() -> None:
             ent["attempt_at"] = now
             mine = runs.get(name, [])
             specs = [(m["remote_dir"], m.get("repo_dir") or "") for m in mine
-                     if not (ent["runs"].get(m["remote_dir"]) or {}).get("exit")]
-            r = ssh_run(h, "bash -s", probe_script(h, specs).encode(), timeout=20)
+                     if not same_run_ended(ent["runs"].get(m["remote_dir"]) or {}, m.get("pid"))]
+            pids = {m["remote_dir"]: m.get("pid") for m in mine}
+            r = ssh_run(h, "bash -s", probe_script(h, specs, recorded_pids=pids).encode(), timeout=20)
             if r.returncode:
                 ent.update(ok=False, error=ssh_err(r))
                 save_host_cache(cache)
@@ -2935,13 +3674,16 @@ def refresh_hosts() -> None:
             work = remote_path(h["work_root"], info["home"] or "")
             ent.update(ok=True, error="", checked_at=now, other=foreign_codex(info["ps"], work))
             for d, st in info["runs"].items():
+                previous = ent["runs"].get(d) or {}
                 # A run dispatched without --wait has no process left to report its end; the first poll that sees it does.
-                if st["exit"] and not (ent["runs"].get(d) or {}).get("exit"):
+                if st["exit"] and not same_run_ended(previous, st["pid"]):
                     for m in mine:
                         if m["remote_dir"] == d:
                             report_run("end", m, state=ended_state(st["exit"]))
                 ent["runs"][d] = {"alive": st["alive"], "pid": st["pid"], "exit": st["exit"], "size": st["size"],
-                                  "changed": st["changed"], "missing": st["missing"], "seen_at": now}
+                                  "changed": st["changed"], "missing": st["missing"], "seen_at": now,
+                                  "last_alive_at": now if st["alive"] else previous.get("last_alive_at") or
+                                  (previous.get("seen_at") if previous.get("alive") else None)}
                 if st["size"]:
                     mirror_events(h, name, d, st["size"])
             save_host_cache(cache)
@@ -2966,7 +3708,7 @@ def mirror_events(h: Cfg, host: str, rdir: str, size: int) -> None:
 
 def trigger_host_refresh(now: float) -> None:
     """Start a detached refresh when any host's cache is older than HOST_TTL_S; never waits for ssh."""
-    hosts = load_hosts()
+    hosts = enabled_hosts()
     if not hosts:
         return
     cache = load_host_cache()
@@ -2991,7 +3733,7 @@ def trigger_host_refresh(now: float) -> None:
 def host_summaries(now: float) -> List[Dict[str, Any]]:
     cache = load_host_cache()
     out = []
-    for name in load_hosts():
+    for name in enabled_hosts():
         ent = cache["hosts"].get(name) or {}
         checked = float(ent.get("checked_at") or 0)
         if not checked:
@@ -3008,26 +3750,42 @@ def host_summaries(now: float) -> List[Dict[str, Any]]:
     return out
 
 
+def run_status_state(state: str, meta: Cfg) -> str:
+    """Status word of a run: cancelled wins, and a done run whose result was taken reads collected."""
+    if meta.get("cancelled"):
+        return "cancelled"
+    if state == "done":
+        digest = meta.get("patch_applied")
+        taken = bool(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)) if meta.get("host") else meta.get("reported") is True
+        return "collected" if taken else state
+    return state
+
+
 def host_status_entry(repo: str, task: str, cfg: Cfg, tdir: str, meta: Dict[str, Any], now: float, active_only: bool,
                       session: Optional[str], summaries: Dict[str, Dict[str, Any]], cache: Dict[str, Any],
                       memo: Dict[str, Tuple[float, str]]) -> Optional[Dict[str, Any]]:
     if session is not None and meta.get("claude_session") != session:
         return None
     host, rdir = meta.get("host"), meta.get("remote_dir") or ""
-    try:
-        started_ts = calendar.timegm(time.strptime(meta.get("started") or "", "%Y-%m-%dT%H:%M:%SZ"))
-    except ValueError:
-        started_ts = 0
-    line = exit_line(cfg, task, tdir, memo)
+    started_ts = started_epoch(meta)
     ent = (cache["hosts"].get(host) or {})
     rs = (ent.get("runs") or {}).get(rdir) or {}
+    if meta.get("pid") and rs.get("pid") and str(rs["pid"]) != str(meta["pid"]):
+        rs = {}  # the cache entry belongs to an earlier run under this task name
     summ = summaries.get(host) or {"state": "unknown"}
+    # A dated exit line from this run wins (the cache may lag); a live process wins over an undated line,
+    # which may be an earlier run's under a reused task name.
+    live = summ["state"] == "ok" and rs.get("alive") is True and (not meta.get("pid") or str(rs.get("pid")) == str(meta.get("pid")))
+    missing_run = summ["state"] == "ok" and rs.get("missing") and rs.get("alive") is False and str(rs.get("pid")) == str(meta.get("pid"))
+    line = exit_line(cfg, task, tdir, memo, since=started_ts)
+    if live and not re.search(r"(?<!\S)end=\d+", line):
+        line = ""
     code: Optional[int] = None
     end: Optional[int] = None
     dirty: Optional[int] = None
     if line:
         code, end, dirty = exit_of_line(line)
-    elif rs.get("exit"):
+    elif rs.get("exit") and not live and not ended_before(rs["exit"], started_ts):
         code, end, dirty = exit_of_line(rs["exit"])
         line = rs["exit"]
     if line:
@@ -3039,20 +3797,26 @@ def host_status_entry(repo: str, task: str, cfg: Cfg, tdir: str, meta: Dict[str,
             state = "timeout"
         else:
             state = "failed"
-    elif rs and not rs.get("alive") and not rs.get("missing") and summ["state"] == "ok":
+    elif missing_run:
+        state = "lost"
+    elif meta.get("remote_cleaned") or (rs and not rs.get("alive") and not rs.get("missing") and summ["state"] == "ok"):
         state, code = "failed", 1
     else:
         state = "running"
+    state = run_status_state(state, meta)
     active = state == "running"
     if active_only and not active:
         return None
-    ref = end or started_ts
+    ref = end or (rs.get("seen_at") if missing_run else started_ts)
     if not active and (not ref or now - ref > STATUS_RECENT_S):
         return None
     local_ev = os.path.join(tdir, "events.jsonl")
     ev = local_ev if line and os.path.exists(local_ev) else mirror_path(host or "", rdir)
     sc = scan_events(ev) if os.path.exists(ev) else _blank_scan()
-    elapsed = max(0, int((end or (now if active else rs.get("seen_at") or now)) - started_ts)) if started_ts else 0
+    elapsed_at = end or (now if active else rs.get("seen_at") or now)
+    if missing_run and not line and not active:
+        elapsed_at = rs.get("last_alive_at") or started_ts
+    elapsed = max(0, int(elapsed_at - started_ts)) if started_ts else 0
     stale = active and (summ["state"] != "ok" or not rs)
     checked = float(ent.get("checked_at") or 0)
     return {
@@ -3073,13 +3837,59 @@ def host_status_entry(repo: str, task: str, cfg: Cfg, tdir: str, meta: Dict[str,
 RUN_MARKERS = ("RETIRED", "STOPPED")
 
 
-def write_retired(tdir: str, reason: str) -> None:
-    """Mark a run as handled: write RETIRED through a temp file and a rename."""
+def cmd_retire(a: argparse.Namespace) -> None:
+    _cfg, tdir, tfile = task_paths(a.repo, a.task)
+    if not os.path.isdir(tdir):
+        rec_mod, con = records_store()
+        written = os.path.isfile(tfile) or rec_mod.get_record(con, task_rid(a.repo, a.task)) is not None
+        con.close()
+        if not written:
+            die("%s does not exist; next: check the task name" % tdir)
+        os.makedirs(tdir)  # a written task that never ran: the marker in its own dir closes it for status and the watchers
+    if runs_for(a.repo, a.task):
+        die("task %s is still running; next: stop it first, then retire it" % a.task)
+    name = "STOPPED" if getattr(a, "stopped", False) else "RETIRED"
+    write_retired(tdir, a.reason, name)
+    if load_meta(tdir):
+        clean_run_work(a.repo, a.task)
+    print("%s %s: %s" % (name.lower(), a.task, a.reason))
+
+
+def cmd_cancel(a: argparse.Namespace) -> None:
+    cfg, tdir, _ = task_paths(a.repo, a.task)
+    meta = load_meta(tdir)
+    pid, host = meta.get("pid"), meta.get("host")
+    if not (type(pid) is int and pid > 0):
+        die("task %s has no started run to cancel; next: check the task name" % a.task)
+    if host:
+        h = host_cfg(host)
+        script = "\n".join(["set -u", "d=%s" % shlex.quote(meta.get("remote_dir") or ""),
+                            '[ "$(cat "$d/pid" 2>/dev/null)" = %d ] && ps -p %d -o command= 2>/dev/null | grep -qF "$d/run.sh" || { echo NOT_RUNNING; exit 0; }' % (pid, pid),
+                            "kill -TERM -- -%d" % pid,
+                            "for i in 1 2 3 4 5 6 7 8 9 10; do ps -p %d >/dev/null 2>&1 || break; sleep 0.5; done" % pid,
+                            "ps -p %d >/dev/null 2>&1 && kill -KILL -- -%d" % (pid, pid), "echo STOPPED", ""])
+        r = ssh_run(h, "bash -s", script.encode(), timeout=60)
+        if r.returncode:
+            die("cannot stop %s on %s: %s; next: check the host with ssh %s true" % (a.task, host, ssh_err(r), h["ssh"]))
+        if "STOPPED" not in ssh_text(r):
+            die("task %s is not running on %s; next: report it" % (a.task, host))
+    else:
+        if not runs_for(a.repo, a.task):
+            die("task %s is not running; next: report it" % a.task)
+        os.kill(pid, signal.SIGTERM)
+    meta["cancelled"] = True
+    save_meta(tdir, meta)
+    report_run("end", meta, state="cancelled")  # a killed run.sh writes no exit line, so no poll would report the end
+    print("cancelled %s" % a.task)
+
+
+def write_retired(tdir: str, reason: str, name: str = "RETIRED") -> None:
+    """Mark a run as handled: write RETIRED (or STOPPED) through a temp file and a rename."""
     at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    fd, tmp = tempfile.mkstemp(prefix="RETIRED.", suffix=".tmp", dir=tdir)
+    fd, tmp = tempfile.mkstemp(prefix=name + ".", suffix=".tmp", dir=tdir)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write("%s | by %s | %s\n" % (reason, os.environ.get("CLAUDE_CODE_SESSION_ID", "") or "cli", at))
-    os.replace(tmp, os.path.join(tdir, "RETIRED"))
+    os.replace(tmp, os.path.join(tdir, name))
 
 
 def _git_out(path: str, *args: str, stdin: Optional[str] = None) -> str:
@@ -3181,7 +3991,7 @@ def _ended_unclaimed_runs(cfg: Cfg, repo: str, since_h: float) -> List[Tuple[str
     cutoff = time.time() - since_h * 3600
     for task in sorted(os.listdir(cfg["home"])):
         tdir = os.path.join(cfg["home"], task)
-        if any(os.path.exists(os.path.join(tdir, m)) for m in RUN_MARKERS):
+        if PREV_RE.search(task) or any(os.path.exists(os.path.join(tdir, m)) for m in RUN_MARKERS):
             continue
         meta = load_meta(tdir)
         try:
@@ -3249,7 +4059,7 @@ def cmd_auto_collect(a: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(prog="codex-local.py", description=__doc__,
+    ap = argparse.ArgumentParser(prog="local-agents-run.py", description=__doc__,
                                  epilog="flow: inputs -> new -> edit task -> run (background) -> report -> review diff -> commit")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -3281,6 +4091,8 @@ def main() -> None:
     p.add_argument("--kind", choices=["fix", "triage"], help="task kind; defaults to the stored kind, or fix")
     p.add_argument("--model", default="gpt-6.2-sol", help="model slug from ~/.codex/models_cache.json")
     p.add_argument("--effort", default="high", help="reasoning effort supported by the model")
+    p.add_argument("--engine", choices=["codex", "pi"], default="codex",
+                   help="with --host: pi runs the node's pi wrapper (hosts field pi) with --model <provider>/<model>; no Codex model check")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--web", action="store_true", help="webapp: link webui/node_modules")
     g.add_argument("--android", action="store_true", help="mobile: JDK, Gradle and SDK env")
@@ -3289,17 +4101,40 @@ def main() -> None:
     p.add_argument("--force", action="store_true", help="start even when %d runs are active" % SLOTS)
     p.add_argument("--dry-run", action="store_true", help="validate and print the launcher command; write nothing")
     p.add_argument("--host", help="run on this build node from %s instead of this Mac" % HOSTS_PATH)
+    p.add_argument("--slot-limit", type=int, help="runs of this launch's slot class (Codex, or the pi provider) allowed at once on the host (default the host's max_runs)")
+    p.add_argument("--merge-ref", help="with --host: sha or ref (e.g. origin/main) also shipped and merged on the node from refs/codex/merge-target")
     p.add_argument("--sibling", action="append", help="with --host: <dir-name>@<sha> of a repo under %s shipped next to the checkout, repeatable" % SIBLING_ROOT)
     p.add_argument("--wait", action=argparse.BooleanOptionalAction, default=None,
                    help="with --host: block until the node run exits (default); --no-wait returns once it has started")
+    p.add_argument("--owner", help="session id or registered role that collects this run (default: this Claude session)")
     p.add_argument("--wave", help="record the run as a member of this open wave (wave.py); --base must resolve to the wave's base")
+    p.add_argument("--verify-file", help="with --host: script run in the checkout after a clean Codex exit, once <work_root>/.rdispatch/<task>.go says verify (rdispatch.py)")
+    p.add_argument("--verify-timeout", type=int, default=1200, help="seconds the verify script may run (default 1200)")
+    p.add_argument("--verify-gate-sec", type=int, default=900, help="seconds run.sh waits for the go file before skipping verify (default 900)")
+    p.add_argument("--seed-patch", help="with --host: patch applied to the checkout before Codex starts (repair rounds)")
+    p.add_argument("--quotes-checked", action="store_true",
+                   help="the dispatcher already checked the text it wrote for 「」; skip the whole-body check (repository context may quote UI text)")
     p.add_argument("--item", help="queue item id the run carries; recorded with --wave")
     p.set_defaults(fn=cmd_run)
+
+    p = add("cancel", "Stop a running run and mark it cancelled in run-meta.")
+    p.set_defaults(fn=cmd_cancel)
 
     p = add("report", "Print a compact (about 40 lines) summary of a run; reads only.")
     p.add_argument("--wt", help="worktree path when the run predates run-meta.json")
     p.add_argument("--branch", help="branch, to derive the worktree path")
+    p.add_argument("--expect-sha256", help="apply the node patch only if its sha256 equals this (the bytes a caller verified)")
     p.set_defaults(fn=cmd_report)
+
+    p = add("handoff", "Record that another session or role now owns a run; only the owner's session may report (collect) it.")
+    p.add_argument("--to", required=True, help="new owner: a session id or a role in the work-owed roles registry")
+    p.add_argument("--reason", required=True, help="why the run changes owner")
+    p.set_defaults(fn=cmd_handoff)
+
+    p = add("retire", "Mark an ended run RETIRED (handled; dropped from status) or, with --stopped, STOPPED on purpose.")
+    p.add_argument("--reason", required=True, help="why the run is retired or stopped")
+    p.add_argument("--stopped", action="store_true", help="write STOPPED instead of RETIRED")
+    p.set_defaults(fn=cmd_retire)
 
     p = add("commit", "Stage the changed files and make one signed commit; never pushes.")
     p.add_argument("-m", "--message", action="append", required=True, help="subject, then optional body paragraphs")

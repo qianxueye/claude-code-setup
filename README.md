@@ -13,46 +13,58 @@
 - `.claude-plugin/marketplace.json`：把上面三个插件列成一个本地 marketplace。
 
 ### Hooks `hooks/`
-- `block-git-stash.py`：拦截 `git stash`。
+- `block-git-stash.py`：拦截 `git stash`，并拦截用补丁复制搬运工作的 `git cherry-pick`、`git am`、`git apply` 和接 `git diff`/`git show` 管道的 `patch`（只看 `--` 之前的参数：`cherry-pick`、`am` 只带 `--abort`、`--quit`、`--skip` 时放行；`apply` 带 `--check`、`--stat`、`--numstat`、`--summary` 且没有 `--apply` 时放行）；应合并原分支。
 - `block-gh-body-path.py`：拦截把文件路径当正文发出的 `gh` 命令，并检查 PR 和 issue 文字是否为中文。
-- `block-record-files.py`：禁止把报告、笔记之类的文字写进临时目录。
+- `block-record-files.py`：禁止把报告、笔记之类的文字写进临时目录。`local-agents-run.repos.json` 中各仓库根目录下的 `preamble.txt` 除外。
 - `chinese-reply-guard.py`、`chinese-narration-guard.py`：检查回复是否为中文、有没有多余的过程旁白。
 - `require-remote-review.py`、`require-pre-tag-record.py`：合并和打 tag 之前检查远程审查与记录。
 - `subagent-records-context.py`、`project-map-write-guard.sh`：给子 agent 补规则、保护项目地图目录。
 - `dispatch-stop-guard.py`：派工 Stop 守卫，由 `chinese-reply-guard.py` 的同一个 Stop 入口调用。会话近期派过活，而监控报告显示有空闲 worker、队列里有待办、已有 `IDLE_MIN` 分钟没派新活时（监控报告过期同样算），拒绝结束这一轮（每次停止只拒绝一次）。
-  - 会话由 `note_dispatch()` 登记：在派工前的 hook 或启动器里调用（`codex-local.py run` 已调用）。
+  - 会话由 `note_dispatch()` 登记：在派工前的 hook 或启动器里调用（`local-agents-run.py run` 已调用）。
   - 在 `DISPATCH_GUARD_STATE_DIR` 下建 `HOLD-DISPATCH` 文件即可停止拦截；周用量到 99% 也会放行。
-  - `--heartbeat` 给定时任务用：输出 `OK`，或 `WAKE` 加要唤醒的会话。
+  - `owed()` 也由欠账守卫的唤醒器读取，用来唤醒负责派工的会话（见「唤醒与全局通知」）。
   - 路径可用 `DISPATCH_GUARD_STATE_DIR`、`DISPATCH_GUARD_REPORT`、`DISPATCH_GUARD_RATE_FILE`、`DISPATCH_GUARD_LOG` 覆盖。
 - `main-merge-guard.py`：PreToolUse（Bash）守卫。分支里已经有一次未落地的「合入基线」提交（`BASE..HEAD` 中第二个及之后的父提交可从基线到达）时，拒绝再次 `git merge <base>` 或 `git pull [origin] <base>`，退出码 2。基线只合一次，放在推送前的落地步骤。
   - 识别 `git [-C dir] merge origin/main|main|origin/master|master` 和 `git pull [origin] main|master`，也识别 `cd dir && git ...`；echo、提交说明里出现这些词不算。当前分支就是基线时放行。
   - 命令前加 `MAIN_MERGE_GUARD_ALLOW=1`（或环境里设同名变量）可有意放行。`MAIN_MERGE_GUARD_BASES`（逗号分隔）覆盖基线名。git 出错时放行，并在 stderr 写一行。
   - 测试：`python3 -m unittest discover -s hooks/tests -p 'test_main_merge_guard.py'`。
-- `role-autoregister.py`：UserPromptSubmit 钩子。提示里每一行形如 `atc-role: <名字>`（不分大小写，名字为小写字母、数字和连字符）就为本会话登记该角色，并输出 `additionalContext`：`registered role X -> session Y`。没有标记时什么也不输出，任何错误只写一行 stderr 并退出 0。
-  - 标记用环境变量 `ROLE_MARKER` 改（默认 `atc-role`）。登记函数取自同目录的 `dispatch-stop-guard.py`，或 `STOP_GUARD_PATH` 指定的文件：优先导入并调用其中的 `register_role(name)`，导入失败则运行 `<文件> --role <名字>`。会话号和消息套接字来自 hook 自身环境里的 `CLAUDE_CODE_SESSION_ID`、`CLAUDE_CODE_MESSAGING_SOCKET`。
+- `role-autoregister.py`：UserPromptSubmit 钩子。提示里每一行形如 `lane-role: <名字>`（不分大小写，名字为小写字母、数字和连字符）就为本会话登记该角色，并输出 `additionalContext`：`registered role X -> session Y`。没有标记时什么也不输出，任何错误只写一行 stderr 并退出 0。
+  - 标记用环境变量 `ROLE_MARKER` 改（默认 `lane-role`）。登记函数取自同目录的 `dispatch-stop-guard.py`，或 `STOP_GUARD_PATH` 指定的文件：优先导入并调用其中的 `register_role(name)`，导入失败则运行 `<文件> --role <名字>`。会话号和消息套接字来自 hook 自身环境里的 `CLAUDE_CODE_SESSION_ID`、`CLAUDE_CODE_MESSAGING_SOCKET`。
   - 本仓库的 `dispatch-stop-guard.py` 没有 `register_role`，需要你自己的守卫提供该函数，并用 `STOP_GUARD_PATH` 指向它；状态目录由该守卫自己的环境变量决定。
   - 测试：`python3 -m unittest discover -s hooks/tests -p 'test_role_autoregister.py'`。
 - `work-owed-guard.py`：欠账 Stop 守卫，见下文「欠账 Stop 守卫」。
+- `remote-dispatch-guard.py`：`rdispatch.py` 周边的 hook，见下文「远程派工 rdispatch」。
 - `tests/`：hook 的测试，单独能跑。
 
 ### 派工给 Codex `tools/` 和 `skills/`
-- `codex-local.py`：把任务派给本机或 SSH 节点上的 Codex，之后收报告、提交改动。
+- `local-agents-run.py`：把任务派给本机或 SSH 节点上的 Codex，之后收报告、提交改动。
   - 每次派工在开始和结束时各写一条运行上报到 `INFLIGHT_EVENTS_DIR`（默认 `~/.cache/inflight/events`），供 inflight 看板的采集器读取；写入失败不影响派工。
+  - 归属与交接：`run` 把 `--owner`（会话 id 或欠账守卫角色表里的角色）或 `CLAUDE_CODE_SESSION_ID` 记入 run-meta 的 `owner`。`handoff <任务> --repo <键> --to <新 owner> --reason <原因>` 追加 `HANDOFFS.jsonl` 并写 `CLAIMED`。运行的 owner 以 `CLAIMED` 第一行为准，没有 `CLAIMED` 时取 run-meta 的 `owner`。`report` 只允许 owner 的会话执行，`handoff` 另外允许欠账守卫 `fallback_role`（默认 `coordinator`）的会话执行；调用方不是这些会话或没有 `CLAUDE_CODE_SESSION_ID` 时，没有 `ENFORCE-ON` 只警告，有则拒绝。角色表和 `ENFORCE-ON` 取自欠账守卫配置的 `state_dir`（`WORK_OWED_CONFIG`，默认 `~/.claude/work-owed`），可用 `LOCAL_AGENTS_RUN_ROLES_FILE`、`LOCAL_AGENTS_RUN_ENFORCE_FILE` 覆盖。`retire --stopped` 写 `STOPPED`（有意停止）而不是 `RETIRED`。
+  - 收取后清理：`report` 收取或 `retire` 之后，对已结束且已收取的运行，停掉本机 `pg_ctl` 并删除 `pg` 目录；节点运行则先把运行目录顶层的小文件（小于 20 MB，不含 `pid`，含点号开头的文件）复制到 `<运行目录>/node-files` 并逐个核对，未收取过补丁的运行还把节点检出的改动存为 `node-files/uncollected.patch`，再在节点上复核 pid 和进程表后删除远端目录。列出、复制、核对或删除任一步失败时推迟清理。`LOCAL_AGENTS_RUN_RETENTION_H`（默认 24）只在调用方传入当前时间时才限制清理，`report` 和 `retire` 不传，所以收取后立即清理。
+  - 状态：`<任务>.prev-<时间>` 旧运行目录不进状态和上报扫描；节点上的运行目录消失且记录的 pid 已不在时，状态为 `lost`。
+  - 节点主机条目新增字段 `os`（`darwin` 或 `linux`，默认 `darwin`）、`enabled`（默认 `true`）、`note`；`enabled` 为 `false` 的节点不进状态、刷新和额度轮询，`run --host` 拒绝使用它。`--web` 需要 `darwin` 节点。
+  - `run --host` 新参数：`--merge-ref <sha>` 把该提交一并打包为 `refs/codex/merge-target`，在节点上 `git merge --no-edit`（输出写入 `merge.log`；合并没有开始时启动失败），提示词追加合并说明；`report` 应用补丁后让本地工作树处于合并中，下一次提交把该提交记为父提交。`--slot-limit N` 限制本次运行所属类别（Codex，或 pi 的同一 provider）在该节点上同时运行的数量，默认 `max_runs`；pi 运行只与同 provider 的运行共用名额。
+  - 等待：`run --host` 在节点 1 分钟负载不低于核数时等待，节点运行数到达 `--slot-limit`（默认 `max_runs`）时等空位，总等待不超过 `CODEX_HOST_LOAD_WAIT_S`（默认 900）秒，每 `CODEX_HOST_LOAD_POLL_S`（默认 20）秒复查；仍不满足则退出。`--dry-run` 不等待，`--force` 不等空位。
+  - 周额度闸门：新的 Codex 引擎运行在周用量不低于 `LOCAL_AGENTS_RUN_QUOTA_GATE_PCT`（默认 98）时被拒绝（退出码 2），除非额度信息显示不限额度或余额大于 0；读数缓存 `LOCAL_AGENTS_RUN_QUOTA_TTL_S`（默认 60）秒，读不到或读数的周窗口已过 `resets_at` 时放行。周窗口的 `resets_at` 变化或用量下降 `LOCAL_AGENTS_RUN_QUOTA_DROP_PCT`（默认 20）个百分点记为重置。pi 引擎和 `--dry-run` 不受限。状态文件默认 `<状态缓存目录>/quota.json`，可用 `LOCAL_AGENTS_RUN_QUOTA_FILE` 指定；`status --json` 多一个 `quota` 块。
+  - 节点配置：SSH 连接超时默认 12 秒（`LOCAL_AGENTS_RUN_SSH_CONNECT_TIMEOUT_S`）；节点上的测试用 PostgreSQL 从任务名哈希出的端口起向上用 `nc -z` 探测空闲端口，范围 `LOCAL_AGENTS_RUN_PG_PORT_BASE`（默认 55400）起 `LOCAL_AGENTS_RUN_PG_PORT_SPAN`（默认 400）个端口，最多启动三次，仍失败则以环境失败结束。
 - `conflict-matrix.py`：找出一组分支相对基线的真实合并冲突，派工前用。测试：`python3 -m unittest tools/test_conflict_matrix.py`。
   - 对每个分支取 `git diff --name-only BASE...REF`，对共享文件的分支两两运行 `git merge-tree --write-tree --name-only`，解析冲突文件，再按冲突关系求连通分组。冲突分组共用一棵树和一个 PR；只有文件重叠、没有冲突的组合可以并行。
   - 来源可叠加：`--ref 名字=REF`（可重复）、`--open-prs`（`gh pr list` 的开放 PR，取 `origin/<headRefName>`）、`--local-ahead [--branch-glob GLOB]`。`--exclude GLOB` 排除合并队列会重新生成的文件；仓库根目录的 `.conflict-matrix.json`（`{"exclude": [...]}`，示例见 `config/conflict-matrix.example.json`）提供默认排除。`--base` 默认 `origin/main`，其次 `origin/master`；`--fetch` 先 `git fetch -q origin`；`--json` 输出结构化结果。
   - 退出码 0；用法或 git 错误为 2；读不出的分支只报告，不中断。示例：`python3 ~/.claude/tools/conflict-matrix.py --open-prs --exclude 'uv.lock'`。
 - `work-owed-watch.py`、`work_sources/gh_queue.py`：欠账守卫的报告生成器和一个示例工作来源（`gh` 加队列文件）。
-- `wave.py`：wave 的分拣、集成、验证和状态，见下文「Wave」。`codex-local.py run --wave <id>` 把运行登记为成员。
+- `wave.py`：wave 的分拣、集成、验证和状态，见下文「Wave」。`rdispatch.py run` 的规格带 `wave` 时，把分支登记为成员。
+- `round-gate.py`：pre-push 时检查审查轮次上限，见下文「审查轮次上限」。
 - `codex-stall-watch.py`：Codex 卡住时发现并处理。
-- `node-check.py`：在空闲的构建节点上跑定向测试、预检和前端检查。节点名用 `NODE_CHECK_NODES`（逗号分隔）、本机名用 `NODE_CHECK_LOCAL` 设定。
+- `pi-exec.py`：节点上代替 `codex exec` 运行 pi，用于 Codex 以外的模型，见下文「pi 节点」。
+- `rdispatch.py`：远程派工的统一入口，包在 `local-agents-run.py run --host` 外面，自己做验收，只交回一张简短回执，见下文「远程派工 rdispatch」。
+- `node-check.py`：在空闲的构建节点上跑定向测试、预检和前端检查。节点名用 `NODE_CHECK_NODES`（逗号分隔）、本机名用 `NODE_CHECK_LOCAL` 设定。检查不按耗时停止，`--timeout` 会被拒绝；只有进程树连续 `--stall-sec` 秒（默认 1800）既没有输出又没有 CPU 时才停止，退出码 124，结论为 `STALLED`（未验证，不算红）。测试：`python3 -m pytest -q tools/test_node_check_stall.py`。
   - 每次运行在同步前清理该节点的工作目录：删除闲置超过 `NODE_CHECK_WT_IDLE_HOURS`（默认 12）小时的目录；剩余空间低于 `NODE_CHECK_WT_MIN_FREE_GB`（默认 100）GB 时，从最久未用的开始删。当前运行和其他运行正在用的目录不删。
   - 本机只在显式 `--node` 时使用；设 `NODE_CHECK_LOCAL_AUTO=1` 后也参与自动挑选。自动挑选跳过负载达到或超过自身核数的远程节点。
   - 定向通过标记：干净的已提交 HEAD 上，`test --clean` 或 `web` 通过时写 `.git/targeted-ok/<sha>`；同一 HEAD 的任何一组选择失败时，在 `.git/targeted-fail/<sha>/<组>` 记红并撤掉通过标记，该组之后通过时才清除。没有跑任何测试的运行（`--collect-only`、pytest 退出码 4 或 5、选中 0 个测试且退出码 0、vitest 找不到测试文件）既不记红也不记通过。
   - 预检前启动一个临时 PostgreSQL，DSN 写入 `NODE_CHECK_PG_DSN_VAR`（默认 `TEST_PG_DSN`）和 `DATABASE_URL`。
-  - 测试：`python3 -m pytest -q tools/test_node_check_runs.py`（需关闭提交签名，并在 `tools/` 放一个 `codex-local.repos.json`）。
+  - 测试：`python3 -m pytest -q tools/test_node_check_runs.py`（需关闭提交签名，并在 `tools/` 放一个 `local-agents-run.repos.json`）。
 - `codex-sandbox-deny.py`、`codex-sandbox-deny.txt`：Codex 沙箱不许读的路径清单。
-- `skills/codex-local`：告诉 Claude 什么时候、怎么用上面这个工具。
+- `skills/local-agents-run`：告诉 Claude 什么时候、怎么用上面这个工具。
 - `skills/board-coordinator`：协调者循环：每轮填满空闲 worker、并行清理积压，直到看板清空。
 
 ### 记录库 `tools/records.py`
@@ -61,13 +73,15 @@
   - `memory-update` 换正文时必须同时给 `--description`；原说明仍然成立时加 `--keep-description`。`--label` 改链接文字。
   - `records.py check` 会报告没有 description 的索引条目，以及旧格式里残留的说明文字；用 `memory-index --normalize` 改成新格式。
   - `memory-index --check` 在 MEMORY.md 超过字节或行数预算的 80% 时多输出一行 `WARNING`，退出码不变；可以放进每日任务，提前提醒清理索引。
-- 路径默认在家目录下，可用环境变量覆盖：`RECORDS_HOME`（默认 `~/records-store`）、`RECORDS_MEMORY_ROOT`（默认 `~/.claude/projects`）、`RECORDS_DEFAULT_SLUG`（默认由当前目录推出）。写入时要设 `RECORDS_ACTOR`。
+- 路径默认在家目录下，可用环境变量覆盖：`RECORDS_HOME`（默认 `~/records-store`）、`RECORDS_MEMORY_ROOT`（默认 `~/.claude/projects`）、`RECORDS_DEFAULT_SLUG`（默认由当前目录推出）。写入时要设 `RECORDS_ACTOR`。队列任务防重号：`RECORDS_QUEUE_TASKS`（逗号分隔的任务记录 id，默认空，即不检查）列出的记录在 `task-add`/`task-update` 时，若有两行以同一个条目 id 开头就拒绝；行首格式由 `RECORDS_QUEUE_ITEM_RE` 指定（默认 `^\s*-?\s*(\S+)\. \[`，与欠账守卫示例来源读取队列行的写法相同，第 1 组为条目 id）。`RECORDS_NO_REF_REPOS`（逗号分隔的 Codex 仓库键，默认空）列出的仓库里，分支已删除的运行也可按已合并的 PR 关闭。
 - 权限：库目录 0700，数据库和 `-wal`/`-shm` 0600，打开已有的库时也会收紧到这个权限；生成的 Markdown 一律是 0400；从旧版本升级后运行一次 `records.py render`，把内容没变的旧文件也收紧到 0400，`check` 会报告仍能被其他用户读取的生成文件。`backup` 先写临时文件并校验，目标已存在时拒绝，不会覆盖。`--dry-run` 和不带 `--apply` 的命令以只读方式打开库，不建库也不迁移。
 
 ### 配置 `config/`
 - `statusline.py`、`statusline-command.sh`：状态栏。
 - `work-owed.example.json`：欠账守卫的配置示例。
 - `wave.example.json`：`wave.py` 的配置示例。
+- `rdispatch.example.json`：`rdispatch.py` 的配置示例，复制为 `~/.claude/tools/rdispatch.json`。
+- `round-gate.example.json`：`round-gate.py` 的配置示例。
 - `conflict-matrix.example.json`：`conflict-matrix.py` 默认排除文件的示例，复制到仓库根目录并改名为 `.conflict-matrix.json`。
 - `settings.example.json`：主题、状态栏、hooks 和插件启用项的示例，自己合并进 `~/.claude/settings.json`。
 - `codex/AGENTS.md`：Codex 任务运行的通用说明。装到每台运行 Codex 的主机上（见「安装」里的「Codex 主机」）；仓库自己的 `AGENTS.md` 在它之上补充本仓库的细则。
@@ -92,13 +106,13 @@ cp config/statusline.py ~/.claude/
 
 ### Codex 主机
 
-每台运行 Codex 的主机（本机和 `codex-local.hosts.json` 里的每个节点）都要有 `~/.codex/AGENTS.md`，Codex 把它当作所有运行的全局说明；设了 `CODEX_HOME` 的主机放到 `$CODEX_HOME/AGENTS.md`。只装这一个文件，不要改各仓库自己的 `AGENTS.md`。
+每台运行 Codex 的主机（本机和 `local-agents-run.hosts.json` 里的每个节点）都要有 `~/.codex/AGENTS.md`，Codex 把它当作所有运行的全局说明；设了 `CODEX_HOME` 的主机放到 `$CODEX_HOME/AGENTS.md`。只装这一个文件，不要改各仓库自己的 `AGENTS.md`。
 
 ```bash
 mkdir -p ~/.codex && test ! -e ~/.codex/AGENTS.md && cp config/codex/AGENTS.md ~/.codex/AGENTS.md
 ```
 
-远端节点（`<节点>` 换成 `codex-local.hosts.json` 里的主机名）：
+远端节点（`<节点>` 换成 `local-agents-run.hosts.json` 里的主机名）：
 
 ```bash
 ssh <节点> 'mkdir -p ~/.codex && test ! -e ~/.codex/AGENTS.md' && scp config/codex/AGENTS.md <节点>:.codex/AGENTS.md
@@ -107,6 +121,24 @@ ssh <节点> 'mkdir -p ~/.codex && test ! -e ~/.codex/AGENTS.md' && scp config/c
 两条命令只在目标文件还不存在时复制；目标已存在时不复制，并以非零状态退出。这时先备份原文件（例如 `cp -p ~/.codex/AGENTS.md ~/.codex/AGENTS.md.bak`），把其中要保留的规则合并进新文件，再替换。
 
 装好后用 `shasum -a 256` 核对各主机上的副本与仓库里的文件一致。`config/codex/AGENTS.md` 更新后，每台主机都要按同样的方法重新装一次：先备份旧文件，再替换。
+
+### pi 节点
+
+Codex 以外的模型（例如 DeepSeek）在节点上由 pi 运行。`local-agents-run.py run --host <节点> --engine pi` 在节点上调用 `pi-exec.py`；它接受 `codex exec` 的参数，输出 Codex 格式的事件，所以收取、验收和状态命令都不用改。
+
+- 只在 macOS 节点上运行：pi 本身没有沙箱，`pi-exec.py` 用 `sandbox-exec` 把写入限制在 Codex 的可写目录、`/tmp` 和 `$TMPDIR` 内（与 Codex 的 workspace-write 相同），并禁止读取任何 `~/.<名称>/api_key`。没有 `sandbox-exec` 时以退出码 70 拒绝运行。
+- 密钥：每个 provider 一个文件 `~/.<provider>/api_key`，权限 0600，沙箱禁止 pi 及其子进程读这个目录。`pi-exec.py` 读取密钥后只留在自己的进程里：它在 127.0.0.1 上为本次运行开一个代理，把 pi 的模型配置指向这个代理，并给 pi 一个随机令牌代替密钥。代理只转发带这个令牌的 `POST /chat/completions`（其他请求回 401 或 403），转发时换上真正的密钥；上游地址取自 pi 自带的模型数据，沙箱写不到。pi 的环境里没有任何 `*_API_KEY` 变量，所以 pi 启动的命令读不到密钥。令牌写在本次运行的 pi 配置目录里，沙箱内的命令能读到，它只在本次运行期间对这个代理有效。代理日志 `pi-proxy.log` 只记方法、路径、请求头名称和状态码。密钥出现在事件、最后消息或 stderr 里时替换为 `[redacted]`；出现在检出的改动里时，重置检出，以退出码 3 结束。
+- pi 在 JSON 模式下请求失败也返回 0，`pi-exec.py` 按最后一条模型消息的 `stopReason` 判定：`error`、`aborted`、`length` 或没有消息都算失败（退出码 1），错误文字写进 stderr，派工器据此区分 API 故障。
+- 节点上的 `~/.codex/AGENTS.md` 也作为追加的系统提示传给 pi。
+- pi 不认识的 provider（例如自建的 OpenAI 兼容服务）由 rdispatch 在每次运行前写入的模型文件定义：`<work_root>/.rdispatch/<任务名>.pi-models.json`，内容是 pi `models.json` 的格式。`pi-exec.py` 把它复制进本次运行的 pi 配置目录；有这个文件时可以没有密钥文件。运行结束时 rdispatch 删除它。
+
+安装（在节点上；版本号写成你核对过的版本）：
+
+```bash
+mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > package.json && npm install --ignore-scripts --save-exact @earendil-works/pi-coding-agent@<版本>
+```
+
+然后把 `tools/pi-exec.py` 复制到节点的 `~/pi-cli/pi-exec.py`（`chmod 0755`），在 `local-agents-run.hosts.json` 的节点条目里加 `"pi": "~/pi-cli/pi-exec.py"`。`pi-exec.py` 默认使用同目录下的 `node_modules/.bin/pi`，也可以用 `PI_EXEC_BIN` 指定；代理的上游地址总是从同目录下 `node_modules` 里 pi 的模型数据读取。
 
 ### 注册 main-merge-guard 和 role-autoregister
 
@@ -127,7 +159,7 @@ ssh <节点> 'mkdir -p ~/.codex && test ! -e ~/.codex/AGENTS.md' && scp config/c
 
 ### 按仓库配置结构检查
 
-在 `codex-local.repos.json` 的对应仓库条目里加入 `structure`。`rule_globs` 填相对仓库根目录的 Python 模块路径模式，`static_checks` 按顺序填写命令，每条命令从 `python` 开始。
+在 `local-agents-run.repos.json` 的对应仓库条目里加入 `structure`。`rule_globs` 填相对仓库根目录的 Python 模块路径模式，`static_checks` 按顺序填写命令，每条命令从 `python` 开始。
 
 ```json
 "structure": {
@@ -138,7 +170,7 @@ ssh <节点> 'mkdir -p ~/.codex && test ! -e ~/.codex/AGENTS.md' && scp config/c
 
 带 `--base` 的任务从该提交提取模块说明，写入 `structure-rules.log`，并在本机和节点的任务提示里附上检查命令。节点会收到同一份日志。省略 `structure` 即跳过这一步。
 
-用 `codex-local.py static-checks --repo project-a --wt <dir>` 列出命令。加 `--run` 会在该目录依次执行，优先使用 `.venv/bin/python`，否则用 `python3`。输出包含每条命令的退出码和耗时，任一检查失败时命令退出码为 1。
+用 `local-agents-run.py static-checks --repo project-a --wt <dir>` 列出命令。加 `--run` 会在该目录依次执行，优先使用 `.venv/bin/python`，否则用 `python3`。输出包含每条命令的退出码和耗时，任一检查失败时命令退出码为 1。
 
 ## 欠账 Stop 守卫
 
@@ -154,7 +186,7 @@ ssh <节点> 'mkdir -p ~/.codex && test ! -e ~/.codex/AGENTS.md' && scp config/c
 - 读取失败不丢项：来源某个采集器失败时，报告保留它上一轮的项并标 `unverified`，在 `suppressed` 里列出。
 - 可见性：报告里的 `suppressed` 列出所有被隐藏的项和原因，`escalations` 列出所有升级项。
 - 年龄：从首次看到起算（`age_min`），`minutes` 是来源报告的距上次动作的时间。
-- 未知不放行：`gh` 或 `git` 读取失败时来源返回 `None` 或 `0`，该项保持阻拦。守卫自身异常时放行并记入 `guard-errors.log`，报告列在 `suppressed`。
+- 未知不放行：`gh` 或 `git` 读取失败时来源返回 `None` 或 `0`，该项保持阻拦。守卫自身异常时记入 `guard-errors.log`，报告列在 `suppressed`；对已登记、已启用（`ENFORCE-ON`）的会话，`error_refusal` 为真时这一轮拒绝一次并写明「could not check owed work」，续停（`stop_hook_active`）放行，不因故障而放走欠账。
 
 ### 文件
 
@@ -165,9 +197,17 @@ ssh <节点> 'mkdir -p ~/.codex && test ! -e ~/.codex/AGENTS.md' && scp config/c
 
 ### 配置（都是普通配置，有默认值）
 
-`state_dir`、`report`、`runs_dir`、`source`、`fallback_role`、`routing`（按工作项类型分发：`rules` 里 `match` 文字出现在路由键中则用该 `role`，否则用 `default`）、`refusal_cap`（3，一轮内最多拒绝的次数）、`stop_budget_s`（20，一次停止用于核实的总时间，超出的项按「无法核实」拒绝而不是放行）、`report_stale_min`（40）、`branch_min_age_min`（60，分支和遗留项从首次看到起算）、`seen_keep_min`（45）。示例来源的 `gh_queue` 段：`repo`、`clone`、`queue_file`、`rulings_file`、`stale_pr_min`、`unpushed_min`、`uncollected_min`、`run_start_grace_min`、`gh_budget_s`（8）、`git_budget_s`（5）。
+`state_dir`、`report`、`runs_dir`、`source`、`fallback_role`、`routing`（按工作项类型分发：`rules` 里 `match` 文字出现在路由键中则用该 `role`，否则用 `default`）、`refusal_cap`（3，一轮内最多拒绝的次数）、`stop_budget_s`（20，一次停止用于核实的总时间，超出的项按「无法核实」拒绝而不是放行）、`report_stale_min`（40）、`branch_min_age_min`（60，分支和遗留项从首次看到起算）、`seen_keep_min`（45）、`wake_repeat_min`（20，同一负责人、同一批项最多这么久唤醒一次）、`message_prefix`（`[work-owed] `，唤醒消息的开头）、`week_stop_pct`（99）、`rate_limits_file`（空表示不检查；JSON，含 `seven_day.used_percentage`，也可在 `rate_limits` 下）、`error_refusal`（true）、`dispatch_guard`（空表示同目录的 `dispatch-stop-guard.py`）、`dispatch_wake_idle_min`（20）。示例来源的 `gh_queue` 段：`repo`、`clone`、`queue_file`、`rulings_file`、`stale_pr_min`、`unpushed_min`、`uncollected_min`、`run_start_grace_min`、`gh_budget_s`（8）、`git_budget_s`（5）、`wait_stale_min`（1440，等一个仍在动的基础 PR 时最多搁置这么久，超过后按欠账列出并写明「waits on moving #N for H h」）、`contained_budget_s`（60，一次采集比较补丁的时间上限，没来得及检查的分支仍算欠账）、`base_ref`（`origin/main`）。
 
 守卫在停止时会调用来源的 `pr_state`、`branch_tip`、`branch_activity`。这些调用的超时之和要明显小于 hook 超时（示例为 30 秒），否则 hook 被杀掉就无法拒绝。
+
+### 唤醒与全局通知
+
+报告写出后，`work-owed-watch.py` 调用守卫的 `wake`：向每个逾期项负责人会话的收件 socket 发一条 JSON 用户消息（socket 路径取自环境变量 `CLAUDE_CODE_MESSAGING_SOCKET`，在 `--role` 登记时和每次 Stop 时记入 `sockets.json`；socket 文件必须存在）。同一负责人、同一批项每 `wake_repeat_min` 分钟最多发一次，只有发送成功才计入；没有 `ENFORCE-ON` 时只在 `guard.log` 写 `would-wake`。多个报告生成器同时运行时，唤醒状态的读取、发送和写回在 `wake.lock` 下进行，锁被占用时本次跳过唤醒；`sockets.json` 的更新同样加锁（`sockets.lock`）。
+
+唤醒器还读取派工守卫（`dispatch_guard`）的 `owed()`：记录过派工、有空闲槽位和待办项、并且 `dispatch_wake_idle_min` 分钟没有派工（或派工监控报告已过期）时，加一项 `dispatch`，按 `routing.dispatch` 分派，没有规则时发给 `fallback_role`。派工守卫文件不存在或出错时跳过这一项，不影响其他唤醒；它自己的 `HOLD-DISPATCH` 和周用量上限同样让这一项不出现。
+
+全局通知只发给 `fallback_role` 的会话，条件成立期间每个 key 只发一次，条件确认消失后再出现会再发（输入读不到时不算消失：`rate_limits_file` 没有可读的数值，或没有新鲜报告时的来源通知）：`HOLD` 文件存在；`rate_limits_file` 里的周用量达到 `week_stop_pct`；来源 `collect()` 返回的 `notices`。
 
 `state_dir` 下的开关文件：`ENFORCE-ON` 存在时才真正拒绝（缺失时只写日志 `would-refuse`）；`HOLD` 存在时暂停全部拒绝。
 
@@ -175,14 +215,16 @@ ssh <节点> 'mkdir -p ~/.codex && test ! -e ~/.codex/AGENTS.md' && scp config/c
 
 `source` 指向一个 Python 文件，里面的 `Source(cfg)` 提供：
 
-- `collect(now)`：返回 `{"items": [...], "suppressed": [(规则, 项)], "failed": [采集器名]}`。项含 `id`、`kind`（`run`、`pr`、`branch`、`leftover`、`wait`）、`minutes`、`branch`、`sha`、`pr`、`head`、`draft`、`busy`、`owner_hint`、`route_key`、`next`。
+- `collect(now)`：返回 `{"items": [...], "suppressed": [(规则, 项)], "failed": [采集器名]}`。项含 `id`、`kind`（`run`、`pr`、`branch`、`leftover`、`wait`）、`minutes`、`branch`、`sha`、`pr`、`head`、`draft`、`busy`、`owner_hint`、`owner_fallback`（`owner_hint` 没有在线会话时再试的角色）、`route_key`、`next`。返回值可另含 `notices`：`[{"key": ..., "text": ...}]`，写入报告，由唤醒器发给 `fallback_role` 的会话。
 - `pr_state(number)`：`{"state": "OPEN"|"CLOSED", "isDraft", "headRefOid"}`，未知返回 `None`。
 - `branch_tip(branch)`：sha；分支已不存在返回 `""`；未知返回 `None`。
 - `branch_activity(branch)`：最新提交或推送的 epoch 秒，未知返回 `0`。
 
-示例来源读取的队列文件，每行一项：`<id>. [<标记> <目标>] {k=v} <时间> (<角色>): <备注> | <更早的备注>`。标记为 `run`、`wait`、`ask`（等协调者回答）、`later`、`done`；目标是 `#N`（PR）或别的行 id。运行目录 `runs_dir/<名字>/` 里：`run-meta.json` 含 `branch`、`started`、`ended_at`（epoch 秒）；`CLAIMED` 写当前负责人，交接就是改写它；`RETIRED` 或 `STOPPED` 表示这次运行已退役。
+示例来源读取的队列文件，每行一项：`<id>. [<标记> <目标>] {k=v} <时间> (<角色>): <备注> | <更早的备注>`。标记为 `run`、`wait`、`ask`（等协调者回答）、`later`、`done`；目标是 `#N`（PR）或别的行 id。`{pr=#N}` 记这一项的开放 PR，`{owner=<角色>}` 指定负责人。运行目录 `runs_dir/<名字>/` 里：`run-meta.json` 含 `branch`、`started`、`ended_at`（epoch 秒）；`CLAIMED` 写当前负责人，交接就是改写它；`RETIRED` 或 `STOPPED` 表示这次运行已退役。
 
-示例来源没有做的事：不设置 `busy`（守卫支持，来源可自行设置）；`[wait]` 只搁置分支，不搁置 PR；没有唤醒、心跳、合并队列搁置和运行事件上报。
+没推送的分支按下列顺序确定负责人：分支上最近一次 Codex 运行的负责人（`CLAIMED`，其次 `run-meta.json` 的 `owner`）；点名该分支的队列行，或点名该分支开放 PR（`pr=#N`）的队列行上的 `owner=`；该行最新备注里的角色（`owner=` 的角色没有在线会话时也会试它）；`routing`。PR 关联只认同一仓库的 PR，来自 fork 的同名分支不算；`[later]` 裁定写在 `pr=#N` 队列行上时同样作用于该分支。开放 PR 列表读不到时，没推送分支的检查记为失败，沿用上一次的项。所以给 PR 分支的队列行写上 `owner=<角色>`，否则这个分支上没推送的提交（例如合并基础分支）被拦下时，按 `routing` 分派。
+
+示例来源还做这几件事：没推送的分支若与某个开放 PR 的 head 是同一提交（即使远端跟踪引用没拉取）则搁置；分支的提交全部已在 `base_ref` 或某个开放 PR 的 head 里（先看祖先关系；含合并提交的分支只认祖先关系；其余用 `git cherry` 判断补丁等价，结果按各 tip 的 sha 缓存在 `state_dir/contained-cache.json`）则不列为没推送或遗留项；停滞 PR 的负责人先取队列行 `{pr=#N}` 花括号里的 `owner=`，再取备注里的角色；最近 `run_start_grace_min` 分钟内有提交、并流入该 PR 的本地分支（PR 的 head 分支、`pr=#N` 队列行点名的分支、PR head 的祖先）使该 PR 被搁置。示例来源没有做的事：不设置 `busy`（守卫支持，来源可自行设置）；`[wait]` 只搁置分支，不搁置 PR；没有心跳、合并队列搁置和运行事件上报。
 
 ### 运行前必须具备
 
@@ -220,17 +262,17 @@ ssh <节点> 'mkdir -p ~/.codex && test ! -e ~/.codex/AGENTS.md' && scp config/c
 
 ## Wave
 
-一次分拣选出所有就绪的队列项，从同一个基础提交并行开发。成员分支在 wave 收尾前不推送；收尾时整批集成一次、验证一次，然后一起发布。
+一次分拣选出点名的队列项和本 lane 的就绪项，从同一个基础提交并行开发。成员分支在 wave 收尾前不推送；收尾时整批集成一次、验证一次，然后一起发布。
 
 ### 流程
 
-1. `wave.py open`：读队列文件，选出就绪项，记录基础提交（先 fetch，默认取 `<remote>/<main>`）和收尾期限。已有开放 PR 的项直接成为成员，其余列为待派。
-2. 派工：`codex-local.py run <task> --repo <repo_key> --base <基础提交> --branch <分支> --wave <id> [--item <队列项>]`。`--base` 解析出的提交必须等于 wave 的基础提交，运行启动后自动登记为成员。没有 Codex 运行的分支用 `wave.py add` 登记，用 `wave.py mark --branch <分支> --ended` 标记结束。
+1. `wave.py open`：读队列文件，选出点名的项和本 lane 的就绪项（见下面「就绪」），记录基础提交（先 fetch，默认取 `<remote>/<main>`）和收尾期限。已有开放 PR 的项直接成为成员，其余列为待派。
+2. 派工：`rdispatch.py run` 的规格写 `"wave": "<id>"`，可省略 `base`，默认取 wave 的基础提交；写了 `base` 时，它解析出的提交必须等于 wave 的基础提交。派工开始时分支登记为成员，派工结束（通过、交回、拒绝或被 `reap` 收尾）时标记为已结束。已是成员的分支再修一轮，仍用 `local-agents-run.py run <task> --repo <repo_key> --base <基础提交> --branch <分支> --wave <id>`。没有 Codex 运行的分支用 `wave.py add` 登记，用 `wave.py mark --branch <分支> --ended` 标记结束。
 3. 收尾 `wave.py close <id>`：所有成员运行都已结束，或开启后已满 `close_after_h` 小时，才能收尾。到期仍在运行的成员移出 wave，按普通规则处理。`--dry-run` 用 `git merge-tree` 预演合并顺序和冲突，不写任何引用或工作树。
    - 带迁移的成员先合，按迁移链排序：先把链上前一个成员合进来，再运行 `migrations.rechain` 重新编号。
    - 所有成员按顺序合进基础提交上的集成引用 `refs/waves/<id>/integration`。只在 `generated_files` 上冲突时取本方并运行 `regenerate`；其他冲突的成员不进集成。全部合完后再运行一次 `regenerate`。
-4. 验证 `wave.py verify <id>`（`close` 不带 `--no-verify` 时接着运行）：在集成提交的临时工作树里运行 `verify.command`。失败按成员归因；修好成员分支后重新 `close`，再用 `verify --delta` 只重跑上次失败的部分。通过时记录各成员的 head，并在 git 公共目录的 `pass_marker_dir` 下为每个 head 写一个标记。
-5. 发布 `collect-to-pr.py --repo <repo_key> --wave <id> [--spec <json>]`：先检查全部成员，有一个不能发布就拒绝，什么都不推送；全部可以发布时按集成顺序逐个发布，迁移链上的成员叠在链上前一个成员上。已有 PR 的成员推到原 PR；没有 PR 的成员用 `--spec`（`{分支: {title, body, draft}}`，`-` 表示从标准输入读）里的标题和正文新开 PR。每发布一个成员就把 PR 号写回 wave 文件；中途失败可以重跑，已发布的成员不会重复推送。`wave.py passed-heads` 列出验证通过覆盖的 PR head，供合并队列整批合并。
+4. 验证 `wave.py verify <id>`：在集成提交的临时工作树里运行 `verify.command`。失败按成员归因；修好成员分支后重新 `close`，再用 `verify --delta` 只重跑上次失败的部分。通过时记录各成员的 head 和集成 head，并在 git 公共目录的 `pass_marker_dir` 下为每个 head 写一个标记。
+5. 发布 `collect-to-pr.py --repo <repo_key> --wave <id> [--spec <json>]`：整个 wave 只发布一个 PR。从收尾时建好的集成提交建分支 `wave/<id>` 并推送；集成引用已不是记录的提交时，拒绝发布。首次发布用 `--spec`（`{title, body, draft}`，`-` 表示从标准输入读）里的标题和正文开 PR，PR 号写回 wave 文件；之后重跑会推到同一个 PR。成员分支不各自开 PR。`wave.py passed-heads` 列出这个 PR 和它的集成 head，供合并队列整批合并。
 
 ### 欠账规则
 
@@ -240,7 +282,7 @@ ssh <节点> 'mkdir -p ~/.codex && test ! -e ~/.codex/AGENTS.md' && scp config/c
 
 `WAVE_CONFIG`（默认 `~/.claude/tools/wave.json`），示例见 `config/wave.example.json`。下面的时长和数量都是普通配置：
 
-- `repo_key`：成员运行用的 codex-local 仓库键。`clone`：集成用的本地克隆（`WAVE_REPO` 可覆盖）。`remote`、`main`：默认 `origin`、`main`。
+- `repo_key`：成员运行用的 local-agents-run 仓库键。`clone`：集成用的本地克隆（`WAVE_REPO` 可覆盖）。`remote`、`main`：默认 `origin`、`main`。
 - `wave_dir`：状态目录，每个 wave 一个 JSON 文件（`WAVE_DIR` 可覆盖）。
 - `close_after_h`（4）：开启多久后到收尾期限。`grace_min`（240）：收尾后多久成员分支开始算欠账。
 - `queue_file`、`gh_repo`、`ready_marks`（`["next"]`）：分拣来源，见下面「就绪」。不设 `queue_file` 时跳过分拣，成员只经 `run --wave` 或 `wave.py add` 加入。
@@ -252,7 +294,7 @@ ssh <节点> 'mkdir -p ~/.codex && test ! -e ~/.codex/AGENTS.md' && scp config/c
 
 ### 就绪
 
-队列文件沿用欠账守卫示例来源的格式（见上文「工作来源接口」），由 `tools/work_sources/gh_queue.py` 读取。下列行会被选中：标记属于 `ready_marks`；被 `open --item` 点名；`[wait]` 行的依赖都已解决（判断与欠账守卫相同）；`[wait]` 行的每个目标都在本次选中的项或它们的 PR 里。带 `{hold=…}` 的行和标记为 `done`、`later`、`ask` 的行不选。行上的 `{pr=#N}` 指向开放 PR 时，该 PR 的分支直接成为成员。
+队列文件沿用欠账守卫示例来源的格式（见上文「工作来源接口」），由 `tools/work_sources/gh_queue.py` 读取。候选行只有两类：被 `open --item` 点名、或其 `{pr=#N}` 被 `open --pr` 点名的行；最新备注里的角色等于 `open --lane` 的行。候选行中下列行会被选中：被点名；标记属于 `ready_marks`；`[wait]` 行的依赖都已解决（判断与欠账守卫相同）；`[wait]` 行的每个目标都在本次选中的项或它们的 PR 里。不给 `--item`、`--pr`、`--lane` 时什么都不选。`--pr` 给出的编号没有对应的队列行时拒绝，不建波次。带 `{hold=…}` 的行和标记为 `done`、`later`、`ask` 的行不选。行上的 `{pr=#N}` 指向开放 PR 时，该 PR 的分支直接成为成员。
 
 ### 验证命令约定
 
@@ -260,12 +302,98 @@ ssh <节点> 'mkdir -p ~/.codex && test ! -e ~/.codex/AGENTS.md' && scp config/c
 
 测试：`python3 -m pytest tools/test_wave.py`（只用临时 git 仓库，不需要注册表文件）。
 
+## 远程派工 rdispatch
+
+`tools/rdispatch.py` 把一次编码任务派到构建节点上的模型，由派工器自己验收，主会话只收到一张简短回执。派工引擎仍是 `local-agents-run.py`：rdispatch 只给 `run --host` 加了 `--verify-file`、`--seed-patch` 和 `--engine` 三个参数；不带这些参数时，节点上的 `run.sh` 与原来逐字节相同。
+
+### 用法
+
+```bash
+/usr/bin/python3 ~/.claude/tools/rdispatch.py run <<'EOF'
+{"task": "fix-x-1", "difficulty": 3, "difficulty_reason": "边界处理明确，改动限于一个模块", "goal": "修正 x 的边界处理并补一个回归测试",
+ "allowed_write_paths": ["src/x.py", "tests/x/"], "verify_cmd": "python -m pytest -q tests/x/test_x.py",
+ "base": "origin/main", "branch": "fix/x-1"}
+EOF
+```
+
+- 必填：`difficulty`（1 到 5 的整数，由派工的会话判断）、`difficulty_reason`（一句话说明为什么是这个难度）、`goal`、`allowed_write_paths`、`verify_cmd`、`base`（带 `wave` 时可省略）、`branch`。`branch` 已在本地存在且 `apply` 为 true 时，这次派工是该分支的修复轮：从分支头开始，`base` 必须是分支头的祖先；分支已签出的工作树必须干净，验收通过的补丁应用到那个工作树。`allowed_write_paths` 的每一项是仓库内的相对路径或 glob；不含通配符的路径同时覆盖它下面的所有文件。不能是绝对路径，不能含 `..`，也不能是 `*` 或 `**`。不填 `repo` 时取配置里的 `default_repo`。
+- 可选：`provider`（指定试用某个 provider）与 `provider_reason`：有效级别不高于 `limits.provider_reason_max_level`（默认 3）时，指定 `provider` 必须同时给出非空的 `provider_reason`，否则拒绝；省略 `provider` 由梯级自己挑选。`review_round`（这次派工是第几轮审查修复，非负整数，只记入回执和遥测，不改变有效级别）、`package`（`slim` 或 `refactor`：各自有最低难度，有效级别取 `difficulty` 与该最低难度中较大者，且必须写 `steps`）、`wave`（见上文「Wave」）、`allow_duplicate`（原因字符串，传给 `local-agents-run.py run --allow-duplicate`：队列项已由别的分支、PR 或运行承载时仍然派工）、`steps`、`context`（`{"interfaces": [路径], "slices": [{"path": 路径, "lines": "A-B"}]}`）、`timeout_sec`、`max_turns`、`max_diff_lines`、`repair_rounds`、`max_rungs`、`apply`（默认 true，验收通过后把补丁应用到本地 worktree）、`fallback_provider`（另一个配了 `rungs` 的 provider，只在 `provider` 也指定了配有 `rungs` 的 provider 时可写：梯级在指定 provider 的 `rungs` 之后接上它的 `rungs`，同属试用级；指定的 provider 不可用或运行时出现基础设施故障，派工转到它，两者都不可用才交回；不写时照旧交回，指定试用某个模型的派工不会被悄悄换掉；回执的标题行和每次尝试都写明实际运行的 provider）、`run_checks`（默认 true；为 false 时任务说明要求模型不跑任何测试和检查，包括仓库自己的说明要求的那些，验收命令只由派工进程在运行结束后执行；用于只读或只写报告的任务，例如识读图片）、`seed_dispatch`（一次已结束派工的 id：取它最后保留的补丁，经 `--seed-patch` 放进每一级第一次尝试的工作区，任务说明让模型先跑验收命令；两次派工的基础提交必须相同。用于交回的补丁只差修正规格，例如 `verify_cmd` 写错）。交回回执的 `next:` 按情况指路：验收已通过、只是应用失败的，用 `local-agents-run.py report <task> --repo <repo> --wt <基础提交上的干净 worktree>` 应用；没通过的，带上 `seed_dispatch` 重新派工。
+- 结构化字段（可选）：
+  - `red_test`：pytest 节点 id 的列表，相对仓库根，形如 `tests/test_x.py::test_y`。`verify_cmd` 通过后，同一个验收脚本再跑两遍：在改动后的检出上，每个都必须通过；在基础提交的副本上，只放进补丁里测试文件的改动（`test_*.py`、`*_test.py`、`conftest.py`、`tests/` 或 `test/` 下的文件，以及这些 id 所在的文件），每个都必须以失败结束。结果从 pytest 的 junit XML 读取，error、skipped 和没有收集到的测试都不算失败。副本用 `git read-tree` 和 `git checkout-index` 建在运行的 `$TMPDIR` 下，不登记为 worktree；运行时把副本放在 `PYTHONPATH` 最前面，让它的代码排在已安装的包之前。pytest 命令取配置项 `pytest`（默认 `python3 -m pytest -p no:cacheprovider -q`）。
+  - `must_not_change`：路径、目录前缀或 `路径::函数`（类方法写 `类.方法`）的列表。它和白名单一起在验收前检查，补丁碰到任一项就拒绝。`路径::函数` 在派工开始时按基础提交用 `ast` 求出函数的行范围（含装饰器），只有改动的行落在范围内才拒绝；基础提交里没有这个函数时，规格不合格。
+- 每次派工都要求模型在任务文件所在目录写 `report.json`，形如 `{"changed": [{"file", "line", "reason"}], "red": [{"test", "base_outcome", "evidence_line"}], "green": {"cmd", "passed", "failed"}, "pins_to_rerecord": [], "not_done": []}`；没跑测试时 `green` 写空命令和 0。派工器只检查结构和类型，回执打印精简的一行；`last-message.md` 照旧保留。验收已通过、但 `report.json` 缺失或不是 JSON 对象时，派工器不再修复，而是按补丁和验收结果自己写一份最小的 `report.json`（带 `synthesized: true`，`changed` 取自补丁，`pins_to_rerecord` 为空，`not_done` 注明未知），回执的报告行标 `report=synth`；执行方留下的原文改存为 `report.executor.json`。
+- `goal` 写一句话，细节放进 `steps`。超过 `limits.goal_sentences` 句（默认 2）时规格不合格，拒绝信息写明句数。
+- 「」检查只看主会话自己写的 `goal`、`steps`、`allow_duplicate` 和 `rulings`。local-agents-run 的 `run` 提供 `--quotes-checked` 时，rdispatch 传这个参数，local-agents-run 就不再检查整份任务正文，因为正文里的仓库内容片段和日志可能引用界面文字。
+- 退出码：0 表示通过；3 表示交回主会话；2 表示规格不合格或环境不允许，没有派工。`run --dry-run` 只打印任务正文和模型梯级。
+- 其他子命令：`status [--all]`、`receipt <id>`、`ack <id>`（接手交回的任务后确认）、`abort <id>`、`collect <id>`（派工进程已经不在、远端运行还在时接管：照常走闸门、验证和完整性检查，写出回执；不做修复轮，也不换下一级模型）、`reap [<id>]`（派工进程已经不在时收尾，会中止仍在跑的远端运行；节点可达但运行目录已不存在时视为已消失，wave 工具报分支「不是成员」时视为无需收尾）。派工进程只在启动时载入一次 local-agents-run；启动后读到的主机条目留在句柄里，之后的轮询不再重读主机文件。local-agents-run 拒绝它的配置文件时，派工进程重新载入 local-agents-run 再试一次。
+
+### 一次派工的过程
+
+1. 按有效级别排出模型梯级：有效级别取 `difficulty` 与 `package` 的最低难度中较大者，梯级是配置里 `levels` 从这一级到 L5 的条目，每级主选（`primary`）在前、备选（`fallback`）在后，同一模型在多个级别出现时只排一次。同一级里相邻、`balance` 值相同的条目属于一个均衡组：组内按各 provider 当前活动运行数从少到多排序，相同时最久未被派工的在前（顺序取自最近的派工状态，读不到时保持配置顺序）；活动运行数由 local-agents-run 登记的运行按 provider 统计，排序前先刷新一次节点状态，节点上已经结束的运行不计入。均衡组内某个 provider 没有可用节点而同组后面的另一个有时，转到那一个，不占用梯级数。某级配了 `share` 时，任务名的 sha256 前 8 位十六进制数除以 `0xffffffff` 小于 `share.fraction` 的任务，把 `share` 的模型排在该级最前。`spec.pool` 已不再接受，写了会被拒绝。不可用的 provider 跳过，并写进回执。`codex` 以外的 provider 都经 pi 运行（见「pi 节点」）；它在 `enabled` 为 false 或处于 `peak_utc` 时段时不可用，配了 `tunnel` 的 provider 在服务端没有空闲槽位或答 5xx 时也不可用；local-agents-run 的周额度闸门关闭时 `codex` 不可用，梯级转到经 pi 运行的 provider。spec 用 `provider` 指定一个配了 `rungs` 的 provider 时，梯级先是它自己的 `rungs`，之后照常接各级的梯级（各级里该 provider 的条目除外）；它的 `rungs` 都不可用，或者在这一级运行时出现基础设施故障（服务端出错、没有可用节点）时，派工直接交回；只有模型做了但没通过验收，才接着走下一级：模型没通过验收时，派工跳到第一个属于更高级别的条目，同级的备选只在主选不可用（出错、高峰时段、节点忙）时顶上，不因验收失败而尝试。
+2. 选有空位、未在冷却期的节点，按 `base` 建独立检出；local-agents-run 的 `run` 支持 `--slot-limit` 时，启动命令带上该节点生效的槽位上限（与选节点时用的同一个值）。local-agents-run 的 `run` 提供 `--gate-only` 时，派工器先用它跑一遍启动闸门，再写任务记录；闸门拒绝时不留下任务记录，回执写明拒绝原因。已经写下却从未启动的任务，用 `local-agents-run.py retire <任务> --reason <原因>` 收尾：它为该任务建目录并写入 `RETIRED`，状态列表和看门程序就不再把它列为未开始。任务正文只含目标、步骤、允许路径、验收命令、限额和指定的接口摘要与文件切片，不带主会话的历史。
+3. 模型退出后，派工器取回补丁，检查改动路径是否都在白名单内、是否碰到 `must_not_change`、改动行数是否超过上限。都通过后才写 go 文件，节点趁环境还在时运行 `verify_cmd`，带 `red_test` 时接着跑红绿两遍测试。验收通过后，派工器读取 `report.json`。验收脚本和 `run.sh` 用 sha256 校验，验收前后补丁摘要必须一致。
+4. 处理结果：
+   - 验收退出码非 0：以失败补丁为种子，附上压缩后的错误，最多修 `repair_rounds` 轮；同一错误指纹出现两次就停止修复。同一次派工里，两个不同的补丁验收失败、压缩后的错误输出相同（且不为空；只忽略耗时和内存地址，其他数字都要相同）时，判为规格或环境问题，以 `verify_same_failure` 交回主会话，不换下一级模型；补丁相同时照原规则处理。
+   - 红测试在改动上没通过、在基础副本上没失败，或 `report.json` 是 JSON 对象但结构不合格：以这次的补丁为种子，附上原因再修一轮（共 `limits.check_repairs` 轮，默认 1）；仍不满足就交回主会话，不换下一级模型。
+   - 路径越界、碰到 `must_not_change`、超过改动上限或补丁为空：保存失败补丁，写一条不超过 `hint_chars` 字的提示，只重置这个节点的检出，换梯级上的下一个模型；梯级用完后交回主会话。
+   - 基础设施故障（ssh 不通、节点忙、API 错误、卡死）：节点进入冷却，冷却时间逐次加倍；本机自己的 ssh 报 `No user exists for uid` 时是本机的用户查询失败，节点不进入冷却；换节点或同级模型重试，不算升级。
+   - 超过 `timeout_sec` 或 `max_turns`（按完成的工具调用计数）时中止；运行中的工作区相对基础提交的差异（含未跟踪文件）连续 `limits.idle_abort_min` 分钟（默认 60，可在 `providers.<名>.limits.idle_abort_min` 覆盖）没有变化时也中止，原因写作 idle。读不到差异（没有检出、基础提交不可解析或有未跟踪文件读取失败）时这一项不起作用。
+5. 回执不超过 `receipt_lines` 行，完整日志在 `<state_dir>/runs/<id>/`。每次派工在 `<state_dir>/telemetry.jsonl` 追加一行，含 task_id、level（有效级别，如 `L3`；走了 `share` 的写 `L4+share`）、model、effort、node、status、escalated、tokens、wall_time 等字段。
+
+### Hooks（`hooks/remote-dispatch-guard.py`）
+
+- PreToolUse（Bash）`pre`：拒绝直接启动 Codex 的命令 `local-agents-run.py run`、`codex-queue.py submit` 和 `codex-queue.py drain`，派工一律走 `rdispatch.py run`；`--help`、`--dry-run` 和只读、收尾命令（`status`、`report`、`retire`、`cancel`、`list`）不受影响。`hooks.direct_codex_wave_open` 为 true（默认）时放行 `local-agents-run.py run --wave`，留给成员分支的修复轮。这项拦截不看 `ENFORCE`，单独的关闭开关是 `<state_dir>/hooks-off/direct-launch`。拒绝 force-push（`--force`、`-f`、`--force-with-lease`、`+refspec`，只认命令位置上的 `git ... push`）；拒绝递归删除 `/`、家目录、`~/.claude`、`local-agents-run.repos.json` 里的仓库根目录和 worktree 父目录，以及 `hooks.protected_paths` 里的路径。在构建节点上用裸 ssh 启动编码 agent、派工规格缺 `verify_cmd` 或 `allowed_write_paths` 这两种情况默认只记日志，`<state_dir>/ENFORCE` 存在时才拦截。
+- PostToolUseFailure（Bash）`post-failure`：派工命令异常结束时，提示用 `status` 查看、用 `reap` 收尾。
+- PostToolUse（Edit|Write|MultiEdit）`post-edit`：改完 .py 做编译检查，改完 .json 做解析检查；失败时退出码 2。hook 自身的解释器编译 .py 报错时，用本机更新的 python3 复核；没有更新的解释器就放行。
+- PostToolBatch `batch`：同一批有两个以上派工时，汇总各自的回执首行，并指出允许路径重叠的组合。
+- SessionEnd `session-end`：给本会话还没结束的派工打上 `session_ended` 标记。
+- Stop：`dispatch-stop-guard.py` 调用 `stop_reason()`。本会话有派工进程已消失的派工，或有未确认的交回时，拒绝结束这一轮；同一组欠账最多拒绝 `stop_block_cap` 次。
+- 关闭开关：环境变量 `REMOTE_DISPATCH_HOOKS_OFF=1`，或建 `<state_dir>/hooks-off/all`、`<state_dir>/hooks-off/<模式>`（模式名同上，Stop 检查为 `stop`）。任何异常都放行（退出 0），并写进 `<state_dir>/hooks.log`。
+- 注册：`config/settings.example.json` 里有这五个条目。
+
+### 配置
+
+- `levels`（`L1` 到 `L5`）按难度路由：每级的 `entries` 列出 `provider`、`model`、`effort` 和 `role`（`primary` 或 `fallback`），可选的 `share` 给出 `fraction` 和一个模型。`packages` 里的每一项用 `min_difficulty` 设定该类任务的最低难度，`require_steps` 要求必须写 `steps`。示例配置里这些都是普通配置，按自己的模型和节点调整。
+- 把 `config/rdispatch.example.json` 复制为 `~/.claude/tools/rdispatch.json`，或用 `RDISPATCH_CONFIG` 指定路径。节点名取自 `local-agents-run.hosts.json`；`providers.codex.host_flag_by_repo` 写成 `{"<仓库键>": "<主机字段>"}` 时，该仓库只用这个字段为真的节点。
+- `providers` 里 `codex` 以外的每一项是一个经 pi 运行的 provider，名字就是 pi 的 provider id，梯级里的 `model` 是 pi 的模型 id。字段：`enabled`、`peak_utc`（该 provider 的高峰价时段，这段时间跳过）、`nodes`、`host_flag_by_repo`（与 `codex` 相同）。只用 `local-agents-run.hosts.json` 里有 `pi` 字段的节点，与 Codex 共用节点的运行名额。
+- 只有本机能访问的模型服务（例如在本机所在的私有网络里）：给 provider 配 `tunnel: {"target": "<主机>:<端口>", "port": <节点端口>}` 和 `pi_models`（pi `models.json` 里单个 provider 的内容，不写 `baseUrl`）。每次运行时 rdispatch 从本机开一条 `ssh -R 127.0.0.1:<节点端口>:<target>` 反向隧道，经隧道确认服务应答后写入模型文件（`baseUrl` 指向隧道），运行结束时关闭隧道；隧道另有远端 `sleep` 兜底，派工器意外退出也会在限时后断开。可用性检查直接从本机访问 `<target>/slots`，不经代理。`tunnel.warmup_cmd`（命令参数列表，例如对模型主机执行一次网络层 ping）配了时，检查因服务端出错或连不上而失败，会先运行这条命令（限时 `slot_check_sec`），再检查一次；仍不行才算不可用。预热结果写进跳过原因，检查通过时写进这一级第一次尝试的记录，回执里也会列出。
+- provider 的 `limits` 可以给它的梯级压低 `timeout_sec`、`max_turns`、`repair_rounds`（取与 spec 中较小的值）；`max_turns` 写 `null` 时，这个 provider 的运行不限工具步数，仍由 `timeout_sec` 和 `repair_rounds` 限定。`rungs` 是只在 spec 指定该 provider 时使用的梯级，适合试用期的模型：配了 `rungs` 的 provider 即使出现在 `levels` 里，没有被 spec 指定时也会跳过，不会被自动选用。
+- 模型服务端故障（provider 经 pi 报 API 错误，或隧道不通）记为 `endpoint`：不让节点进入冷却，也不换节点重试。
+- `limits` 里的值都是普通配置，有默认值，可以逐项覆盖。
+- 不支持 wave：wave 成员继续用 `local-agents-run.py run --wave`。
+- 测试：`python3 -m pytest -q tools/test_rdispatch.py hooks/tests/test_remote_dispatch_guard.py`。
+
+## 审查轮次上限
+
+一个 PR 自上次重新设计以来，远程审查已在 `max_rounds`（默认 3）个或更多 head 上运行过时，`tools/round-gate.py` 拒绝再向它推送修复，要求先重新设计。
+
+- 轮次：作者登录名等于 `review_author` 且账户类型为 `Bot` 的审查，正文里有 `review_marker` 标记时计一个 head（按该审查的 `commit_id` 去重，标记只用来选中审查），只统计最近一次被接受的重新设计提交之后的 head。同一分支有多个开放 PR 时逐个检查，任一个到上限就拒绝。
+- 重新设计：提交的尾注块（由 git 解析，正文里引用的同样文字不算）里有 `Redesign-Record: <记录 id>`，且 `redesign_check` 接受该记录。同一个记录 id 只重置一次计数；PR 上已有的 id 再次出现不算。计数和已用 id 都只看 PR 自己的提交（不在 `<remote>/<main>` 上的提交），不设条数上限。
+- 放行：没有开放 PR 的分支；轮次未到上限；本次推送里分支自己的新提交都是合并 `<remote>/<main>` 的两父合并提交（重新生成文件、迁移重新编号和哈希固定值要放在这个合并提交里，合并之后再加的提交会被拒绝）。
+- 读不到 GitHub 或记录时拒绝推送，稍后重试。需要比较的已审 head 在本地取不到、校验命令启动失败、超时，或退出码既不是 0 也不在 `redesign_reject_exit` 里，都按读不到处理。
+
+在仓库的 pre-push hook 里对每个推送的引用调用一次（hook 从标准输入逐行读到 `<本地引用> <本地 sha> <远程引用> <远程 sha>`，`branch` 取远程引用去掉 `refs/heads/` 后的部分；hook 的第 2 个参数是推送地址，传给第 4 个参数）：
+
+```sh
+/usr/bin/python3 ~/.claude/tools/round-gate.py "$local_sha" "$remote_sha" "$branch" "$2" || rc=1
+```
+
+配置：`ROUND_GATE_CONFIG`（默认 `~/.claude/tools/round-gate.json`），示例见 `config/round-gate.example.json`。都是普通配置：
+
+- `gh_repo`：存放 PR 的仓库 `owner/name`，留空时用推送目的地（未给推送地址时取 `remote` 的推送地址）；PR 的 head 归属取推送目的地的 owner，所以从 fork 推送时把 `gh_repo` 设为上游仓库，并把 `pr_remote` 设为指向上游的远程名（PR 引用从它拉取，留空时用 `remote`）。`remote`、`main`：默认 `origin`、`main`。
+- `max_rounds`（3）：允许的审查轮次。
+- `review_author`（`remote-codex-review[bot]`）：审查 App 的完整登录名；只计登录名完全相同且账户类型为 `Bot` 的审查。
+- `review_marker`：审查正文里标记已审 head 的正则，第 1 组是 head 的 sha。
+- `trailer`（`Redesign-Record`）：重新设计提交的尾注名。
+- `redesign_check`：检查记录的命令（参数数组，`{id}` 换成记录 id，`{pr}` 换成 PR 编号），退出码为 0 且输出含 `redesign_cite`（同样替换 `{id}`、`{pr}`）时接受。命令要能证明这是协调者为该 PR 批准的重新设计，例如记录里写明规则编号和 `#{pr}`。留空时不接受任何重新设计，示例配置也留空：装好能读取结构化字段（记录类型、PR 编号、批准人）并确认协调者已为该 PR 批准的校验命令后再填。
+- `redesign_reject_exit`（`[1]`）：校验命令表示“记录被拒绝”的退出码；其他非 0 退出码表示读不到记录。校验命令应给读取失败单独的退出码。
+
 ## 本地敏感信息不提交
 
 这个仓库是公开的，只放能分享的东西。下面这些留在本机，不要提交：
 
 - `settings.json`、`settings.local.json`、记忆、历史、会话数据、凭据。
-- `codex-local.hosts.json`、`codex-local.repos.json`：里面有节点主机名、代理和本机仓库路径。`codex-local.py` 从 `~/.claude/tools/` 读它们，自己建一份。
+- `local-agents-run.hosts.json`、`local-agents-run.repos.json`：里面有节点主机名、代理和本机仓库路径。`local-agents-run.py` 从 `~/.claude/tools/` 读它们，自己建一份。
 - 账号、令牌、密钥、内网地址、本机绝对路径。
 
 提交前会自动扫描，两层都开着：
