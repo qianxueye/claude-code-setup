@@ -1,0 +1,133 @@
+{
+ "state_dir": "~/.claude/tools/remote-dispatch",
+ "default_repo": "project-a",
+ "limits": {
+  "timeout_sec": 2700,
+  "max_turns": 150,
+  "repair_rounds": 2,
+  "max_rungs": 3,
+  "max_diff_lines": 800,
+  "launch_wait_sec": 90,
+  "no_capacity_wait_sec": 1800,
+  "stop_block_cap": 2
+ },
+ "pools": {
+  "fast": [
+   {
+    "provider": "deepseek",
+    "model": "deepseek-flash",
+    "effort": "none"
+   },
+   {
+    "provider": "codex",
+    "model": "gpt-6-luna",
+    "effort": "medium"
+   }
+  ],
+  "standard": [
+   {
+    "provider": "deepseek",
+    "model": "deepseek-flash",
+    "effort": "high"
+   },
+   {
+    "provider": "codex",
+    "model": "gpt-6.2-sol",
+    "effort": "high"
+   }
+  ],
+  "astra": [
+   {
+    "provider": "codex",
+    "model": "gpt-6.2-astra",
+    "effort": "xhigh"
+   }
+  ],
+  "slim": [
+   {
+    "provider": "codex",
+    "model": "gpt-6.2-sol",
+    "effort": "xhigh"
+   },
+   {
+    "provider": "codex",
+    "model": "gpt-6.2-sol",
+    "effort": "high"
+   }
+  ]
+ },
+ "escalate_to": "astra",
+ "providers": {
+  "codex": {
+   "nodes": [
+    "node-1",
+    "node-2"
+   ],
+   "host_flag_by_repo": {}
+  },
+  "deepseek": {
+   "enabled": false,
+   "peak_utc": {
+    "weekdays": [
+     0,
+     1,
+     2,
+     3,
+     4
+    ],
+    "ranges": [
+     "01:00-04:00",
+     "06:00-10:00"
+    ]
+   }
+  }
+ },
+ "hooks": {
+  "protected_paths": [
+   "~/records-store"
+  ]
+ },
+ "packages": {
+  "refactor": {
+   "pool": "astra"
+  },
+  "slim": {
+   "pool": "slim",
+   "escalate": false,
+   "require_steps": true
+  }
+ },
+ "value_classes": {
+  "_rule": "class of each hand-set value that decides behaviour; none has a definite model, an LLM seat or a console editor",
+  "limits.timeout_sec": "plain configuration; edit limits.timeout_sec in this file, or spec.timeout_sec for one dispatch",
+  "limits.max_turns": "plain configuration; edit limits.max_turns in this file, or spec.max_turns for one dispatch",
+  "limits.repair_rounds": "plain configuration; edit limits.repair_rounds in this file, or spec.repair_rounds for one dispatch",
+  "limits.max_rungs": "plain configuration; edit limits.max_rungs in this file, or spec.max_rungs for one dispatch",
+  "limits.max_diff_lines": "plain configuration; edit limits.max_diff_lines in this file, or spec.max_diff_lines for one dispatch",
+  "limits.hint_chars": "plain configuration; edit limits.hint_chars in this file",
+  "limits.error_chars": "plain configuration; edit limits.error_chars in this file",
+  "limits.infra_retries": "plain configuration; edit limits.infra_retries in this file",
+  "limits.cooldown_sec": "plain configuration; edit limits.cooldown_sec in this file",
+  "limits.cooldown_max_sec": "plain configuration; edit limits.cooldown_max_sec in this file",
+  "limits.busy_cooldown_sec": "plain configuration; edit limits.busy_cooldown_sec in this file",
+  "limits.launch_wait_sec": "plain configuration; exported as CODEX_HOST_LOAD_WAIT_S, which the bundled codex-local.py does not read yet, so editing it changes nothing here",
+  "limits.launch_timeout_sec": "plain configuration; edit limits.launch_timeout_sec in this file",
+  "limits.poll_sec": "plain configuration; edit limits.poll_sec in this file",
+  "limits.lost_polls": "plain configuration; edit limits.lost_polls in this file",
+  "limits.verify_timeout_sec": "plain configuration; edit limits.verify_timeout_sec in this file",
+  "limits.verify_gate_sec": "plain configuration; edit limits.verify_gate_sec in this file",
+  "limits.receipt_lines": "plain configuration; edit limits.receipt_lines in this file",
+  "limits.hunk_lines": "plain configuration; edit limits.hunk_lines in this file",
+  "limits.verify_tail_lines": "plain configuration; edit limits.verify_tail_lines in this file",
+  "limits.stat_lines": "plain configuration; edit limits.stat_lines in this file",
+  "limits.context_lines": "plain configuration; edit limits.context_lines in this file",
+  "limits.line_chars": "plain configuration; edit limits.line_chars in this file",
+  "limits.no_capacity_wait_sec": "plain configuration; edit limits.no_capacity_wait_sec in this file",
+  "limits.stop_block_cap": "plain configuration; edit limits.stop_block_cap in this file",
+  "providers.deepseek.peak_utc": "plain configuration (the provider's peak-price hours); edit providers.deepseek.peak_utc in this file",
+  "fingerprint repeat = 2": "plain configuration; rdispatch.py Dispatcher._ladder stops repairs when two consecutive attempts share an error fingerprint",
+  "dead polls = 2": "plain configuration; rdispatch.py CodexProvider.poll ends a run after two polls with no live process and no exit-status file",
+  "LAUNCH_GRACE_SEC = 360": "plain configuration; constant in rdispatch.py, kept above codex-local's 300 s ssh cap for the start step",
+  "packages": "plain configuration (an owner routing rule): refactor runs on pool astra; slim (test-cut) runs on pool slim, never escalates, and needs spec.steps; edit packages and pools.slim in this file"
+ }
+}
