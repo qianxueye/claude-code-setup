@@ -19,14 +19,18 @@ def read(path):
 
 
 def with_imports(path, seen):
-    path = os.path.realpath(path)
-    if path in seen:
+    real = os.path.realpath(path)
+    if real in seen:
         return []
-    seen.add(path)
+    seen.add(real)
     text = read(path)
-    out = [(path, len(text))] if text else []
+    out = [(real, len(text))] if text else []
     for m in re.finditer(r"(?m)^@(\S+)", text):
-        out += with_imports(os.path.join(os.path.dirname(path), os.path.expanduser(m.group(1))), seen)
+        rel = os.path.expanduser(m.group(1))
+        for base in dict.fromkeys((os.path.dirname(os.path.abspath(path)), os.path.dirname(real))):
+            cand = os.path.join(base, rel)
+            if os.path.exists(cand):
+                out += with_imports(cand, seen)
     return out
 
 
