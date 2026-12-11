@@ -54,6 +54,14 @@
   - 预检前启动一个临时 PostgreSQL，DSN 写入 `NODE_CHECK_PG_DSN_VAR`（默认 `TEST_PG_DSN`）和 `DATABASE_URL`。
   - 测试：`python3 -m pytest -q tools/test_node_check_runs.py`（需关闭提交签名，并在 `tools/` 放一个 `codex-local.repos.json`）。
 - `codex-sandbox-deny.py`、`codex-sandbox-deny.txt`：Codex 沙箱不许读的路径清单。
+- `collect-to-pr.py`：把收取好的分支推进 PR。发布前的定向测试默认经 `node-check.py` 在构建节点上跑；`collect-to-pr.json` 里某个仓库键设了 `test_cmd`（字符串或参数列表）时，改为在当前 worktree 里用这条命令跑，测试文件附在命令末尾。
+- `codex-local.py` 节点运行的 `--wt`：新 worktree 的父目录必须已存在（配置的 `wt_parent` 本身除外），否则拒绝，避免把重复了根目录的路径建成一串空目录。
+- `worktree-reaper.py`：清理已经完成的 worktree 及其本地分支。按 `codex-local.repos.json` 里的 `repo`、`wt_parent`、`gh`、`home` 判断，`--repo <键>` 可重复；不加 `--apply` 时只列出结果，不改任何东西。
+  - 同时满足以下条件才删除：分支不是未关闭 PR 的头；没有未收尾的 codex-local 运行或 rdispatch 派工在用它；没有未推送也不在任何 PR 里的提交；除注册表 `artifacts` 外没有未提交的改动；`lsof +D` 显示没有进程打开其中的文件；工作已完成（头在默认分支上、等于已合并或已关闭 PR 的头、属于已 retire 的运行、或分支的 PR 已合并或关闭）。
+  - 除「属于已 retire 的运行」外，其余几种完成依据都要求 worktree 创建已满 `REAPER_MIN_AGE_H`（默认 24）小时，免得删掉刚从默认分支或某个 PR 头建好的 worktree。
+  - 删除用 `git worktree remove --force` 和 `git branch -D`，最后 `git worktree prune`；不直接删目录。每次删除在 `worktree-reaper.log` 记一行：时间、路径、原因，不记提交号。
+  - `gh`、git 或 `lsof` 任一读取失败时，整个仓库一个也不删，退出码 3。`--path <worktree>` 只判断这一个；`--apply` 持锁运行，另一实例在跑时直接跳过。
+  - 定时运行可用 launchd，每 6 小时一次：`ProgramArguments` 为 `python3 ~/.claude/tools/worktree-reaper.py --apply --quiet --repo <键>`，`StartInterval` 为 `21600`，`EnvironmentVariables.PATH` 须包含 `gh` 所在目录。
 - `skills/codex-local`：告诉 Claude 什么时候、怎么用上面这个工具。
 - `skills/board-coordinator`：协调者循环：每轮填满空闲 worker、并行清理积压，直到看板清空。
 

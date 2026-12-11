@@ -2611,6 +2611,8 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
     base_sha = resolve_run_base(cfg["repo"], a.base)
     sibs = [parse_sibling(s, repo_dir) for s in getattr(a, "sibling", None) or []]
     wt = os.path.abspath(a.wt) if a.wt else wt_for(cfg, a.branch)
+    if not os.path.isdir(wt):
+        require_wt_parent(cfg, wt)
     wait = True if getattr(a, "wait", None) is None else a.wait
     poll = float(os.environ.get("CODEX_LOCAL_POLL_S") or 20)
     gated: Dict[str, bytes] = {}
@@ -2838,6 +2840,20 @@ def host_sync(a: argparse.Namespace, cfg: Cfg, tdir: str, meta: Dict[str, Any]) 
     return []
 
 
+def require_wt_parent(cfg: Cfg, wt: str) -> None:
+    """Refuse a new worktree whose parent directory is missing, except the configured worktree root itself.
+
+    A --wt that repeats the root (<root>/Volumes/.../<root>/x) otherwise leaves a stray directory chain under the root."""
+    parent = os.path.dirname(os.path.abspath(wt))
+    if os.path.isdir(parent):
+        return
+    if cfg.get("wt_parent") and parent == os.path.abspath(cfg["wt_parent"]):
+        os.makedirs(parent, exist_ok=True)
+        return
+    die("the parent of worktree %s does not exist; next: pass --wt an existing worktree or a new path directly under %s"
+        % (wt, cfg.get("wt_parent")))
+
+
 def apply_node_patch(h: Cfg, a: argparse.Namespace, cfg: Cfg, tdir: str, meta: Dict[str, Any], rdir: str, repo_dir: str, wt: str) -> None:
     pfile = os.path.join(tdir, "node.patch")
     src = "%s/src/%s" % (rdir, repo_dir)
@@ -2861,7 +2877,7 @@ def apply_node_patch(h: Cfg, a: argparse.Namespace, cfg: Cfg, tdir: str, meta: D
     if not wt:
         die("no local worktree known; next: pass --wt <path>, a clean checkout at %s" % base)
     if not os.path.isdir(wt):
-        os.makedirs(os.path.dirname(wt), exist_ok=True)
+        require_wt_parent(cfg, wt)
         if git(cfg["repo"], "show-ref", "--verify", "--quiet", "refs/heads/" + meta["branch"]).returncode == 0:
             r2 = git(cfg["repo"], "worktree", "add", "-q", wt, meta["branch"])
         else:
