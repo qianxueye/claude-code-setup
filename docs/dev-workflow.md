@@ -150,7 +150,6 @@ Every brief states:
 - Close issues verified as delivered on the default branch; leave a partly delivered umbrella issue open with its remaining work. [manual]
 - Stop-guard exemptions: the unpushed-branch check (`stale-work-watch.py unpushed_branches`) honours only a `[later]` queue line whose newest note names the branch and cites a current ruling; a deferred retention record (`retained_branches`) covers only the leftover check. A reference-only local branch needs both. The guard reads a report up to 40 minutes old, so after answering a queue wait, refresh it with `stale-work-watch.py`; a coordinator answer is the newest note (notes are separated by " | ") and starts with "(coordinator)". [stale-work-watch.py, dispatch-stop-guard]
 - Closing or superseding a PR leaves every queue line that waits on it without a trigger: in the same turn repoint those lines to the replacement (`[wait <new>]`, `owner=`) and name their kept branches, or the watcher reports them as unrouted leftovers. [stale-work-watch.py: report]
-- Branch owner for stop-guard refusals: the owner of a branch is, in order, its Codex run owner, then the `owner=` field of the queue line naming the branch or its open PR, then the `routing.json` patterns. A queue line for an unpushed branch names the branch and a line for a PR carries `owner=<lane>`; without it a refusal for the unpushed branch (a land merge, for example) falls to the coordinator. [dispatch-stop-guard.py `owner_of`, stale-work-watch.py `_branch_item`]
 
 ## 9. Records
 
