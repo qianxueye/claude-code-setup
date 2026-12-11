@@ -10,7 +10,7 @@ LOG = os.path.expanduser("~/.claude/hooks/chinese-reply-guard.log")
 
 
 TAIL_BYTES = 4 * 1024 * 1024
-ROLES = os.path.expanduser(os.environ.get("CHINESE_GUARD_ROLES") or "~/.claude/tools/atc-coordinator/roles.json")
+ROLES = os.path.expanduser(os.environ.get("CHINESE_GUARD_ROLES") or "~/.claude/work-owed/roles.json")
 
 
 def is_coordinator(session_id):

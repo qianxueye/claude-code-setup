@@ -13,9 +13,9 @@
 - `.claude-plugin/marketplace.json`：把上面三个插件列成一个本地 marketplace。
 
 ### Hooks `hooks/`
-- `block-git-stash.py`：拦截 `git stash`。
+- `block-git-stash.py`：拦截 `git stash`，并拦截用补丁复制搬运工作的 `git cherry-pick`、`git am`、`git apply` 和接 `git diff`/`git show` 管道的 `patch`（只看 `--` 之前的参数：`cherry-pick`、`am` 只带 `--abort`、`--quit`、`--skip` 时放行；`apply` 带 `--check`、`--stat`、`--numstat`、`--summary` 且没有 `--apply` 时放行）；应合并原分支。
 - `block-gh-body-path.py`：拦截把文件路径当正文发出的 `gh` 命令，并检查 PR 和 issue 文字是否为中文。
-- `block-record-files.py`：禁止把报告、笔记之类的文字写进临时目录。
+- `block-record-files.py`：禁止把报告、笔记之类的文字写进临时目录。`codex-local.repos.json` 中各仓库根目录下的 `preamble.txt` 除外。
 - `chinese-reply-guard.py`、`chinese-narration-guard.py`：检查回复是否为中文、有没有多余的过程旁白。
 - `require-remote-review.py`、`require-pre-tag-record.py`：合并和打 tag 之前检查远程审查与记录。
 - `subagent-records-context.py`、`project-map-write-guard.sh`：给子 agent 补规则、保护项目地图目录。
@@ -28,8 +28,8 @@
   - 识别 `git [-C dir] merge origin/main|main|origin/master|master` 和 `git pull [origin] main|master`，也识别 `cd dir && git ...`；echo、提交说明里出现这些词不算。当前分支就是基线时放行。
   - 命令前加 `MAIN_MERGE_GUARD_ALLOW=1`（或环境里设同名变量）可有意放行。`MAIN_MERGE_GUARD_BASES`（逗号分隔）覆盖基线名。git 出错时放行，并在 stderr 写一行。
   - 测试：`python3 -m unittest discover -s hooks/tests -p 'test_main_merge_guard.py'`。
-- `role-autoregister.py`：UserPromptSubmit 钩子。提示里每一行形如 `atc-role: <名字>`（不分大小写，名字为小写字母、数字和连字符）就为本会话登记该角色，并输出 `additionalContext`：`registered role X -> session Y`。没有标记时什么也不输出，任何错误只写一行 stderr 并退出 0。
-  - 标记用环境变量 `ROLE_MARKER` 改（默认 `atc-role`）。登记函数取自同目录的 `dispatch-stop-guard.py`，或 `STOP_GUARD_PATH` 指定的文件：优先导入并调用其中的 `register_role(name)`，导入失败则运行 `<文件> --role <名字>`。会话号和消息套接字来自 hook 自身环境里的 `CLAUDE_CODE_SESSION_ID`、`CLAUDE_CODE_MESSAGING_SOCKET`。
+- `role-autoregister.py`：UserPromptSubmit 钩子。提示里每一行形如 `lane-role: <名字>`（不分大小写，名字为小写字母、数字和连字符）就为本会话登记该角色，并输出 `additionalContext`：`registered role X -> session Y`。没有标记时什么也不输出，任何错误只写一行 stderr 并退出 0。
+  - 标记用环境变量 `ROLE_MARKER` 改（默认 `lane-role`）。登记函数取自同目录的 `dispatch-stop-guard.py`，或 `STOP_GUARD_PATH` 指定的文件：优先导入并调用其中的 `register_role(name)`，导入失败则运行 `<文件> --role <名字>`。会话号和消息套接字来自 hook 自身环境里的 `CLAUDE_CODE_SESSION_ID`、`CLAUDE_CODE_MESSAGING_SOCKET`。
   - 本仓库的 `dispatch-stop-guard.py` 没有 `register_role`，需要你自己的守卫提供该函数，并用 `STOP_GUARD_PATH` 指向它；状态目录由该守卫自己的环境变量决定。
   - 测试：`python3 -m unittest discover -s hooks/tests -p 'test_role_autoregister.py'`。
 - `work-owed-guard.py`：欠账 Stop 守卫，见下文「欠账 Stop 守卫」。
@@ -65,7 +65,7 @@
   - `memory-update` 换正文时必须同时给 `--description`；原说明仍然成立时加 `--keep-description`。`--label` 改链接文字。
   - `records.py check` 会报告没有 description 的索引条目，以及旧格式里残留的说明文字；用 `memory-index --normalize` 改成新格式。
   - `memory-index --check` 在 MEMORY.md 超过字节或行数预算的 80% 时多输出一行 `WARNING`，退出码不变；可以放进每日任务，提前提醒清理索引。
-- 路径默认在家目录下，可用环境变量覆盖：`RECORDS_HOME`（默认 `~/records-store`）、`RECORDS_MEMORY_ROOT`（默认 `~/.claude/projects`）、`RECORDS_DEFAULT_SLUG`（默认由当前目录推出）。写入时要设 `RECORDS_ACTOR`。
+- 路径默认在家目录下，可用环境变量覆盖：`RECORDS_HOME`（默认 `~/records-store`）、`RECORDS_MEMORY_ROOT`（默认 `~/.claude/projects`）、`RECORDS_DEFAULT_SLUG`（默认由当前目录推出）。写入时要设 `RECORDS_ACTOR`。队列任务防重号：`RECORDS_QUEUE_TASKS`（逗号分隔的任务记录 id，默认空，即不检查）列出的记录在 `task-add`/`task-update` 时，若有两行以同一个条目 id 开头就拒绝；行首格式由 `RECORDS_QUEUE_ITEM_RE` 指定（默认 `^\s*-?\s*(\S+)\. \[`，与欠账守卫示例来源读取队列行的写法相同，第 1 组为条目 id）。`RECORDS_NO_REF_REPOS`（逗号分隔的 Codex 仓库键，默认空）列出的仓库里，分支已删除的运行也可按已合并的 PR 关闭。
 - 权限：库目录 0700，数据库和 `-wal`/`-shm` 0600，打开已有的库时也会收紧到这个权限；生成的 Markdown 一律是 0400；从旧版本升级后运行一次 `records.py render`，把内容没变的旧文件也收紧到 0400，`check` 会报告仍能被其他用户读取的生成文件。`backup` 先写临时文件并校验，目标已存在时拒绝，不会覆盖。`--dry-run` 和不带 `--apply` 的命令以只读方式打开库，不建库也不迁移。
 
 ### 配置 `config/`
