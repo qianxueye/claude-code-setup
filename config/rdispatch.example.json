@@ -11,64 +11,88 @@
   "no_capacity_wait_sec": 1800,
   "stop_block_cap": 2
  },
- "pools": {
-  "fast": [
-   {
+ "levels": {
+  "L1": {
+   "entries": [
+    {
+     "provider": "deepseek",
+     "model": "deepseek-flash",
+     "effort": "none",
+     "role": "primary"
+    },
+    {
+     "provider": "codex",
+     "model": "gpt-6-luna",
+     "effort": "medium",
+     "role": "fallback"
+    }
+   ]
+  },
+  "L2": {
+   "entries": [
+    {
+     "provider": "deepseek",
+     "model": "deepseek-flash",
+     "effort": "none",
+     "role": "primary"
+    },
+    {
+     "provider": "codex",
+     "model": "gpt-6.2-sol",
+     "effort": "medium",
+     "role": "fallback"
+    }
+   ]
+  },
+  "L3": {
+   "entries": [
+    {
+     "provider": "deepseek",
+     "model": "deepseek-flash",
+     "effort": "high",
+     "role": "primary"
+    },
+    {
+     "provider": "codex",
+     "model": "gpt-6.2-sol",
+     "effort": "high",
+     "role": "fallback"
+    }
+   ]
+  },
+  "L4": {
+   "entries": [
+    {
+     "provider": "codex",
+     "model": "gpt-6.2-sol",
+     "effort": "xhigh",
+     "role": "primary"
+    },
+    {
+     "provider": "codex",
+     "model": "gpt-6.2-astra",
+     "effort": "high",
+     "role": "fallback"
+    }
+   ],
+   "share": {
     "provider": "deepseek",
     "model": "deepseek-flash",
-    "effort": "none"
-   },
-   {
-    "provider": "codex",
-    "model": "gpt-6-luna",
-    "effort": "medium"
+    "effort": "high",
+    "fraction": 0.2
    }
-  ],
-  "standard": [
-   {
-    "provider": "deepseek",
-    "model": "deepseek-flash",
-    "effort": "high"
-   },
-   {
-    "provider": "codex",
-    "model": "gpt-6.2-sol",
-    "effort": "high"
-   }
-  ],
-  "astra": [
-   {
-    "provider": "codex",
-    "model": "gpt-6.2-astra",
-    "effort": "xhigh"
-   }
-  ],
-  "slim": [
-   {
-    "provider": "codex",
-    "model": "gpt-6.2-sol",
-    "effort": "xhigh"
-   },
-   {
-    "provider": "codex",
-    "model": "gpt-6.2-sol",
-    "effort": "high"
-   }
-  ],
-  "refactor": [
-   {
-    "provider": "codex",
-    "model": "gpt-6.2-sol",
-    "effort": "xhigh"
-   },
-   {
-    "provider": "codex",
-    "model": "gpt-6.2-sol",
-    "effort": "high"
-   }
-  ]
+  },
+  "L5": {
+   "entries": [
+    {
+     "provider": "codex",
+     "model": "gpt-6.2-astra",
+     "effort": "high",
+     "role": "primary"
+    }
+   ]
+  }
  },
- "escalate_to": "astra",
  "providers": {
   "codex": {
    "nodes": [
@@ -102,6 +126,49 @@
     "repair_rounds": 1
    }
   },
+  "deepinfra": {
+   "enabled": false,
+   "nodes": [
+    "node-1"
+   ],
+   "slots_per_node": 3,
+   "host_flag_by_repo": {},
+   "limits": {
+    "max_turns": 150,
+    "timeout_sec": null,
+    "repair_rounds": 1
+   },
+   "pi_models": {
+    "api": "openai-completions",
+    "baseUrl": "https://api.deepinfra.com/v1/openai",
+    "apiKey": "none",
+    "compat": {
+     "thinkingFormat": "deepseek",
+     "requiresReasoningContentOnAssistantMessages": true,
+     "maxTokensField": "max_tokens",
+     "supportsStore": false,
+     "supportsReasoningEffort": true
+    },
+    "models": [
+     {
+      "id": "provider-model-id",
+      "name": "Provider model",
+      "reasoning": true,
+      "input": [
+       "text"
+      ],
+      "contextWindow": 1000000,
+      "maxTokens": 65536,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0
+      }
+     }
+    ]
+   }
+  },
   "local-llm": {
    "enabled": false,
    "nodes": [
@@ -109,8 +176,7 @@
    ],
    "host_flag_by_repo": {},
    "tunnel": {
-    "target": "llm-host:8080",
-    "port": 18080
+    "target": "llm-host:8080"
    },
    "limits": {
     "max_turns": null,
@@ -150,7 +216,59 @@
       }
      }
     ]
-   }
+   },
+   "slots_per_node": 3,
+   "node_slots": {"node-1": [1, 3]}
+  },
+  "local-llm-2": {
+   "enabled": false,
+   "nodes": [
+    "node-1"
+   ],
+   "host_flag_by_repo": {},
+   "tunnel": {
+    "target": "llm-host-2:8080"
+   },
+   "limits": {
+    "max_turns": null,
+    "timeout_sec": 1800,
+    "repair_rounds": 1
+   },
+   "rungs": [
+    {
+     "model": "local-model",
+     "effort": "none"
+    }
+   ],
+   "pi_models": {
+    "api": "openai-completions",
+    "apiKey": "none",
+    "compat": {
+     "thinkingFormat": "qwen-chat-template",
+     "supportsDeveloperRole": false,
+     "supportsReasoningEffort": false,
+     "supportsStore": false,
+     "maxTokensField": "max_tokens"
+    },
+    "models": [
+     {
+      "id": "local-model",
+      "reasoning": true,
+      "input": [
+       "text"
+      ],
+      "contextWindow": 131072,
+      "maxTokens": 32768,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0
+      }
+     }
+    ]
+   },
+   "slots_per_node": 1
   }
  },
  "hooks": {
@@ -161,14 +279,15 @@
  },
  "packages": {
   "refactor": {
-   "pool": "refactor",
-   "escalate": false,
+   "min_difficulty": 4,
    "require_steps": true
   },
   "slim": {
-   "pool": "slim",
-   "escalate": false,
+   "min_difficulty": 3,
    "require_steps": true
+  },
+  "wiki": {
+   "min_difficulty": 1
   }
  },
  "value_classes": {
@@ -206,7 +325,10 @@
   "fingerprint repeat = 2": "plain configuration; rdispatch.py Dispatcher._ladder stops repairs when two consecutive attempts share an error fingerprint",
   "dead polls = 2": "plain configuration; rdispatch.py CodexProvider.poll ends a run after two polls with no live process and no exit-status file",
   "LAUNCH_GRACE_SEC = 360": "plain configuration; constant in rdispatch.py, kept above codex-local's 300 s ssh cap for the start step",
-  "packages": "plain configuration (an owner routing rule): refactor runs on pool refactor and slim (test-cut) on pool slim; neither escalates, and both need explicit requirements in spec.steps; edit packages and pools in this file",
-  "hooks.direct_codex_wave_open": "plain configuration; while true the pre hook lets a direct codex-local.py run --wave through, for wave fix rounds rdispatch does not take yet; edit hooks.direct_codex_wave_open in this file"
+  "packages": "plain configuration (a routing rule): each package sets a minimum difficulty (slim 3, refactor 4) and the effective level is max(spec.difficulty, minimum); both need explicit requirements in spec.steps; edit packages in this file",
+  "hooks.direct_codex_wave_open": "plain configuration; while true the pre hook lets a direct codex-local.py run --wave through, for wave fix rounds rdispatch does not take yet; edit hooks.direct_codex_wave_open in this file",
+  "levels": "plain configuration (difficulty routing): a task starts at its effective level; an unavailable or peak-window model is replaced by an entry of the same or a higher level; a model failure moves up one level, never down; edit levels in this file",
+  "levels.L4.share.fraction": "plain configuration; the fraction of L4 tasks (chosen by the sha256 of the task name) that run on the share model first; edit levels.L4.share in this file",
+  "spec.difficulty": "LLM seat: the dispatching seat sets spec.difficulty (1-5) and states spec.difficulty_reason; spec.review_round lifts the effective level to 4 at rounds 2-3 and to 5 from round 4"
  }
 }

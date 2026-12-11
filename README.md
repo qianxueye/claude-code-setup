@@ -48,7 +48,7 @@
 - `codex-stall-watch.py`：Codex 卡住时发现并处理。
 - `pi-exec.py`：节点上代替 `codex exec` 运行 pi，用于 Codex 以外的模型，见下文「pi 节点」。
 - `rdispatch.py`：远程派工的统一入口，包在 `codex-local.py run --host` 外面，自己做验收，只交回一张简短回执，见下文「远程派工 rdispatch」。
-- `node-check.py`：在空闲的构建节点上跑定向测试、预检和前端检查。节点名用 `NODE_CHECK_NODES`（逗号分隔）、本机名用 `NODE_CHECK_LOCAL` 设定。
+- `node-check.py`：在空闲的构建节点上跑定向测试、预检和前端检查。节点名用 `NODE_CHECK_NODES`（逗号分隔）、本机名用 `NODE_CHECK_LOCAL` 设定。检查不按耗时停止，`--timeout` 会被拒绝；只有进程树连续 `--stall-sec` 秒（默认 1800）既没有输出又没有 CPU 时才停止，退出码 124，结论为 `STALLED`（未验证，不算红）。测试：`python3 -m pytest -q tools/test_node_check_stall.py`。
   - 每次运行在同步前清理该节点的工作目录：删除闲置超过 `NODE_CHECK_WT_IDLE_HOURS`（默认 12）小时的目录；剩余空间低于 `NODE_CHECK_WT_MIN_FREE_GB`（默认 100）GB 时，从最久未用的开始删。当前运行和其他运行正在用的目录不删。
   - 本机只在显式 `--node` 时使用；设 `NODE_CHECK_LOCAL_AUTO=1` 后也参与自动挑选。自动挑选跳过负载达到或超过自身核数的远程节点。
   - 定向通过标记：干净的已提交 HEAD 上，`test --clean` 或 `web` 通过时写 `.git/targeted-ok/<sha>`；同一 HEAD 的任何一组选择失败时，在 `.git/targeted-fail/<sha>/<组>` 记红并撤掉通过标记，该组之后通过时才清除。没有跑任何测试的运行（`--collect-only`、pytest 退出码 4 或 5、选中 0 个测试且退出码 0、vitest 找不到测试文件）既不记红也不记通过。
@@ -290,14 +290,14 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 
 ```bash
 /usr/bin/python3 ~/.claude/tools/rdispatch.py run <<'EOF'
-{"task": "fix-x-1", "pool": "standard", "goal": "修正 x 的边界处理并补一个回归测试",
+{"task": "fix-x-1", "difficulty": 3, "difficulty_reason": "边界处理明确，改动限于一个模块", "goal": "修正 x 的边界处理并补一个回归测试",
  "allowed_write_paths": ["src/x.py", "tests/x/"], "verify_cmd": "python -m pytest -q tests/x/test_x.py",
  "base": "origin/main", "branch": "fix/x-1"}
 EOF
 ```
 
-- 必填：`goal`、`allowed_write_paths`、`verify_cmd`、`base`（带 `wave` 时可省略）、`branch`。`branch` 已在本地存在且 `apply` 为 true 时，这次派工是该分支的修复轮：从分支头开始，`base` 必须是分支头的祖先；分支已签出的工作树必须干净，验收通过的补丁应用到那个工作树。`allowed_write_paths` 的每一项是仓库内的相对路径或 glob；不含通配符的路径同时覆盖它下面的所有文件。不能是绝对路径，不能含 `..`，也不能是 `*` 或 `**`。不填 `repo` 时取配置里的 `default_repo`。
-- 可选：`pool`（`fast`、`standard`、`astra`、`slim`、`refactor`）、`package`（`slim` 或 `refactor`：各自固定在同名池，不升级，且必须写 `steps`）、`wave`（见上文「Wave」）、`allow_duplicate`（原因字符串，传给 `codex-local.py run --allow-duplicate`：队列项已由别的分支、PR 或运行承载时仍然派工）、`steps`、`context`（`{"interfaces": [路径], "slices": [{"path": 路径, "lines": "A-B"}]}`）、`timeout_sec`、`max_turns`、`max_diff_lines`、`repair_rounds`、`max_rungs`、`apply`（默认 true，验收通过后把补丁应用到本地 worktree）、`fallback_provider`（另一个配了 `rungs` 的 provider，只在 `provider` 也指定了配有 `rungs` 的 provider 时可写：梯级在指定 provider 的 `rungs` 之后接上它的 `rungs`，同属试用级；指定的 provider 不可用或运行时出现基础设施故障，派工转到它，两者都不可用才交回；不写时照旧交回，指定试用某个模型的派工不会被悄悄换掉；回执的标题行和每次尝试都写明实际运行的 provider）、`run_checks`（默认 true；为 false 时任务说明要求模型不跑任何测试和检查，包括仓库自己的说明要求的那些，验收命令只由派工进程在运行结束后执行；用于只读或只写报告的任务，例如识读图片）、`seed_dispatch`（一次已结束派工的 id：取它最后保留的补丁，经 `--seed-patch` 放进每一级第一次尝试的工作区，任务说明让模型先跑验收命令；两次派工的基础提交必须相同。用于交回的补丁只差修正规格，例如 `verify_cmd` 写错）。交回回执的 `next:` 按情况指路：验收已通过、只是应用失败的，用 `codex-local.py report <task> --repo <repo> --wt <基础提交上的干净 worktree>` 应用；没通过的，带上 `seed_dispatch` 重新派工。
+- 必填：`difficulty`（1 到 5 的整数，由派工的会话判断）、`difficulty_reason`（一句话说明为什么是这个难度）、`goal`、`allowed_write_paths`、`verify_cmd`、`base`（带 `wave` 时可省略）、`branch`。`branch` 已在本地存在且 `apply` 为 true 时，这次派工是该分支的修复轮：从分支头开始，`base` 必须是分支头的祖先；分支已签出的工作树必须干净，验收通过的补丁应用到那个工作树。`allowed_write_paths` 的每一项是仓库内的相对路径或 glob；不含通配符的路径同时覆盖它下面的所有文件。不能是绝对路径，不能含 `..`，也不能是 `*` 或 `**`。不填 `repo` 时取配置里的 `default_repo`。
+- 可选：`review_round`（这次派工是第几轮审查修复，非负整数：2 或 3 时有效级别至少为 4，4 及以上时为 5）、`package`（`slim` 或 `refactor`：各自有最低难度，有效级别取 `difficulty` 与该最低难度中较大者，且必须写 `steps`）、`wave`（见上文「Wave」）、`allow_duplicate`（原因字符串，传给 `codex-local.py run --allow-duplicate`：队列项已由别的分支、PR 或运行承载时仍然派工）、`steps`、`context`（`{"interfaces": [路径], "slices": [{"path": 路径, "lines": "A-B"}]}`）、`timeout_sec`、`max_turns`、`max_diff_lines`、`repair_rounds`、`max_rungs`、`apply`（默认 true，验收通过后把补丁应用到本地 worktree）、`fallback_provider`（另一个配了 `rungs` 的 provider，只在 `provider` 也指定了配有 `rungs` 的 provider 时可写：梯级在指定 provider 的 `rungs` 之后接上它的 `rungs`，同属试用级；指定的 provider 不可用或运行时出现基础设施故障，派工转到它，两者都不可用才交回；不写时照旧交回，指定试用某个模型的派工不会被悄悄换掉；回执的标题行和每次尝试都写明实际运行的 provider）、`run_checks`（默认 true；为 false 时任务说明要求模型不跑任何测试和检查，包括仓库自己的说明要求的那些，验收命令只由派工进程在运行结束后执行；用于只读或只写报告的任务，例如识读图片）、`seed_dispatch`（一次已结束派工的 id：取它最后保留的补丁，经 `--seed-patch` 放进每一级第一次尝试的工作区，任务说明让模型先跑验收命令；两次派工的基础提交必须相同。用于交回的补丁只差修正规格，例如 `verify_cmd` 写错）。交回回执的 `next:` 按情况指路：验收已通过、只是应用失败的，用 `codex-local.py report <task> --repo <repo> --wt <基础提交上的干净 worktree>` 应用；没通过的，带上 `seed_dispatch` 重新派工。
 - 结构化字段（可选）：
   - `red_test`：pytest 节点 id 的列表，相对仓库根，形如 `tests/test_x.py::test_y`。`verify_cmd` 通过后，同一个验收脚本再跑两遍：在改动后的检出上，每个都必须通过；在基础提交的副本上，只放进补丁里测试文件的改动（`test_*.py`、`*_test.py`、`conftest.py`、`tests/` 或 `test/` 下的文件，以及这些 id 所在的文件），每个都必须以失败结束。结果从 pytest 的 junit XML 读取，error、skipped 和没有收集到的测试都不算失败。副本用 `git read-tree` 和 `git checkout-index` 建在运行的 `$TMPDIR` 下，不登记为 worktree；运行时把副本放在 `PYTHONPATH` 最前面，让它的代码排在已安装的包之前。pytest 命令取配置项 `pytest`（默认 `python3 -m pytest -p no:cacheprovider -q`）。
   - `must_not_change`：路径、目录前缀或 `路径::函数`（类方法写 `类.方法`）的列表。它和白名单一起在验收前检查，补丁碰到任一项就拒绝。`路径::函数` 在派工开始时按基础提交用 `ast` 求出函数的行范围（含装饰器），只有改动的行落在范围内才拒绝；基础提交里没有这个函数时，规格不合格。
@@ -309,16 +309,16 @@ EOF
 
 ### 一次派工的过程
 
-1. 按 `pool` 排出模型梯级。不可用的 provider 跳过，并写进回执。`codex` 以外的 provider 都经 pi 运行（见「pi 节点」）；它在 `enabled` 为 false 或处于 `peak_utc` 时段时不可用，配了 `tunnel` 的 provider 在服务端没有空闲槽位或答 5xx 时也不可用。spec 用 `provider` 指定一个配了 `rungs` 的 provider 时，梯级先是它自己的 `rungs`，之后照常接 `pool` 的梯级（池里该 provider 的条目除外）；它的 `rungs` 都不可用，或者在这一级运行时出现基础设施故障（服务端出错、没有可用节点）时，派工直接交回；只有模型做了但没通过验收，才接着走 `pool` 的下一级。
+1. 按有效级别排出模型梯级：有效级别取 `difficulty`、`package` 的最低难度和 `review_round` 抬高后的最大值，梯级是配置里 `levels` 从这一级到 L5 的条目，每级主选（`primary`）在前、备选（`fallback`）在后，同一模型在多个级别出现时只排一次。某级配了 `share` 时，任务名的 sha256 前 8 位十六进制数除以 `0xffffffff` 小于 `share.fraction` 的任务，把 `share` 的模型排在该级最前。`spec.pool` 已不再接受，写了会被拒绝。不可用的 provider 跳过，并写进回执。`codex` 以外的 provider 都经 pi 运行（见「pi 节点」）；它在 `enabled` 为 false 或处于 `peak_utc` 时段时不可用，配了 `tunnel` 的 provider 在服务端没有空闲槽位或答 5xx 时也不可用。spec 用 `provider` 指定一个配了 `rungs` 的 provider 时，梯级先是它自己的 `rungs`，之后照常接各级的梯级（各级里该 provider 的条目除外）；它的 `rungs` 都不可用，或者在这一级运行时出现基础设施故障（服务端出错、没有可用节点）时，派工直接交回；只有模型做了但没通过验收，才接着走下一级：模型没通过验收时，派工跳到第一个属于更高级别的条目，同级的备选只在主选不可用（出错、高峰时段、节点忙）时顶上，不因验收失败而尝试。
 2. 选有空位、未在冷却期的节点，按 `base` 建独立检出。codex-local 的 `run` 提供 `--gate-only` 时，派工器先用它跑一遍启动闸门，再写任务记录；闸门拒绝时不留下任务记录，回执写明拒绝原因。已经写下却从未启动的任务，用 `codex-local.py retire <任务> --reason <原因>` 收尾：它为该任务建目录并写入 `RETIRED`，状态列表和看门程序就不再把它列为未开始。任务正文只含目标、步骤、允许路径、验收命令、限额和指定的接口摘要与文件切片，不带主会话的历史。
 3. 模型退出后，派工器取回补丁，检查改动路径是否都在白名单内、是否碰到 `must_not_change`、改动行数是否超过上限。都通过后才写 go 文件，节点趁环境还在时运行 `verify_cmd`，带 `red_test` 时接着跑红绿两遍测试。验收通过后，派工器读取 `report.json`。验收脚本和 `run.sh` 用 sha256 校验，验收前后补丁摘要必须一致。
 4. 处理结果：
    - 验收退出码非 0：以失败补丁为种子，附上压缩后的错误，最多修 `repair_rounds` 轮；同一错误指纹出现两次就停止修复。
    - 红测试在改动上没通过、在基础副本上没失败，或 `report.json` 缺失、不合格：以这次的补丁为种子，附上原因再修一轮（共 `limits.check_repairs` 轮，默认 1）；仍不满足就交回主会话，不换下一级模型。
    - 路径越界、碰到 `must_not_change`、超过改动上限或补丁为空：保存失败补丁，写一条不超过 `hint_chars` 字的提示，只重置这个节点的检出，换梯级上的下一个模型；梯级用完后交回主会话。
-   - 基础设施故障（ssh 不通、节点忙、API 错误、卡死）：节点进入冷却，冷却时间逐次加倍；换节点或同层模型重试，不算升级。
+   - 基础设施故障（ssh 不通、节点忙、API 错误、卡死）：节点进入冷却，冷却时间逐次加倍；换节点或同级模型重试，不算升级。
    - 超过 `timeout_sec` 或 `max_turns`（按完成的工具调用计数）时中止。
-5. 回执不超过 `receipt_lines` 行，完整日志在 `<state_dir>/runs/<id>/`。每次派工在 `<state_dir>/telemetry.jsonl` 追加一行，含 task_id、pool、model、effort、node、status、escalated、tokens、wall_time 等字段。
+5. 回执不超过 `receipt_lines` 行，完整日志在 `<state_dir>/runs/<id>/`。每次派工在 `<state_dir>/telemetry.jsonl` 追加一行，含 task_id、level（有效级别，如 `L3`；走了 `share` 的写 `L4+share`）、model、effort、node、status、escalated、tokens、wall_time 等字段。
 
 ### Hooks（`hooks/remote-dispatch-guard.py`）
 
@@ -333,10 +333,11 @@ EOF
 
 ### 配置
 
+- `levels`（`L1` 到 `L5`）按难度路由：每级的 `entries` 列出 `provider`、`model`、`effort` 和 `role`（`primary` 或 `fallback`），可选的 `share` 给出 `fraction` 和一个模型。`packages` 里的每一项用 `min_difficulty` 设定该类任务的最低难度，`require_steps` 要求必须写 `steps`。示例配置里这些都是普通配置，按自己的模型和节点调整。
 - 把 `config/rdispatch.example.json` 复制为 `~/.claude/tools/rdispatch.json`，或用 `RDISPATCH_CONFIG` 指定路径。节点名取自 `codex-local.hosts.json`；`providers.codex.host_flag_by_repo` 写成 `{"<仓库键>": "<主机字段>"}` 时，该仓库只用这个字段为真的节点。
 - `providers` 里 `codex` 以外的每一项是一个经 pi 运行的 provider，名字就是 pi 的 provider id，梯级里的 `model` 是 pi 的模型 id。字段：`enabled`、`peak_utc`（该 provider 的高峰价时段，这段时间跳过）、`nodes`、`host_flag_by_repo`（与 `codex` 相同）。只用 `codex-local.hosts.json` 里有 `pi` 字段的节点，与 Codex 共用节点的运行名额。
 - 只有本机能访问的模型服务（例如在本机所在的私有网络里）：给 provider 配 `tunnel: {"target": "<主机>:<端口>", "port": <节点端口>}` 和 `pi_models`（pi `models.json` 里单个 provider 的内容，不写 `baseUrl`）。每次运行时 rdispatch 从本机开一条 `ssh -R 127.0.0.1:<节点端口>:<target>` 反向隧道，经隧道确认服务应答后写入模型文件（`baseUrl` 指向隧道），运行结束时关闭隧道；隧道另有远端 `sleep` 兜底，派工器意外退出也会在限时后断开。可用性检查直接从本机访问 `<target>/slots`，不经代理。`tunnel.warmup_cmd`（命令参数列表，例如对模型主机执行一次网络层 ping）配了时，检查因服务端出错或连不上而失败，会先运行这条命令（限时 `slot_check_sec`），再检查一次；仍不行才算不可用。预热结果写进跳过原因，检查通过时写进这一级第一次尝试的记录，回执里也会列出。
-- provider 的 `limits` 可以给它的梯级压低 `timeout_sec`、`max_turns`、`repair_rounds`（取与 spec 中较小的值）；`max_turns` 写 `null` 时，这个 provider 的运行不限工具步数，仍由 `timeout_sec` 和 `repair_rounds` 限定。`rungs` 是只在 spec 指定该 provider 时使用的梯级，适合试用期的模型：配了 `rungs` 的 provider 即使出现在池里，没有被 spec 指定时也会跳过，不会被自动选用。
+- provider 的 `limits` 可以给它的梯级压低 `timeout_sec`、`max_turns`、`repair_rounds`（取与 spec 中较小的值）；`max_turns` 写 `null` 时，这个 provider 的运行不限工具步数，仍由 `timeout_sec` 和 `repair_rounds` 限定。`rungs` 是只在 spec 指定该 provider 时使用的梯级，适合试用期的模型：配了 `rungs` 的 provider 即使出现在 `levels` 里，没有被 spec 指定时也会跳过，不会被自动选用。
 - 模型服务端故障（provider 经 pi 报 API 错误，或隧道不通）记为 `endpoint`：不让节点进入冷却，也不换节点重试。
 - `limits` 里的值都是普通配置，有默认值，可以逐项覆盖。
 - 不支持 wave：wave 成员继续用 `codex-local.py run --wave`。

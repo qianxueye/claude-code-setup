@@ -13,6 +13,7 @@ import fnmatch
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import secrets
@@ -44,35 +45,43 @@ def run_flags() -> frozenset:
         _RUN_FLAGS.append(frozenset(re.findall(r"(?<![\w-])--[a-z][a-z0-9-]*", out)))
     return _RUN_FLAGS[0]
 
+LOAD_FRACTION = 0.8  # plain configuration: a node with node_slots runs its max slots below this share of its CPUs in 1-minute load
+
+
+def ranged_slots(pcfg: Dict[str, Any], node: str) -> Optional[int]:
+    """Slot count from providers.<name>.node_slots [min, max]: max below LOAD_FRACTION x CPUs of 1-minute load, else min."""
+    rng = (pcfg.get("node_slots") or {}).get(node)
+    if not rng:
+        return None
+    return int(rng[1] if os.getloadavg()[0] < LOAD_FRACTION * (os.cpu_count() or 1) else rng[0])
+
+
 # Plain configuration; rdispatch.json "limits" overrides each.
 LIMITS = {
-    "timeout_sec": 2700, "max_turns": 150, "repair_rounds": 2, "max_rungs": 3, "max_diff_lines": 800,
+    "timeout_sec": None, "max_turns": 150, "repair_rounds": 2, "max_rungs": 3, "max_diff_lines": 800,
     "hint_chars": 150, "error_chars": 600, "infra_retries": 3, "cooldown_sec": 300, "cooldown_max_sec": 3600,
     "busy_cooldown_sec": 120, "launch_wait_sec": 90, "launch_timeout_sec": 1200, "poll_sec": 20, "lost_polls": 8,
     "verify_timeout_sec": 1200, "verify_gate_sec": 900, "receipt_lines": 40, "hunk_lines": 20, "verify_tail_lines": 8,
     "stat_lines": 12, "context_lines": 400, "line_chars": 200, "no_capacity_wait_sec": 1800,
     "slot_check_sec": 10, "tunnel_wait_sec": 30, "tunnel_margin_sec": 600,
-    "check_repairs": 1, "goal_sentences": 2,
+    "check_repairs": 1, "goal_sentences": 2, "idle_sec": 2700,
 }
 RUNG_CAPS = ("timeout_sec", "max_turns", "repair_rounds")  # rdispatch.json providers.<name>.limits may lower these for its rungs
 DEFAULT_CONFIG = {
     "state_dir": "~/.claude/tools/remote-dispatch",
     "default_repo": "",
     "limits": {},
-    "pools": {
-        "fast": [{"provider": "deepseek", "model": "deepseek-flash", "effort": "none"},
-                 {"provider": "codex", "model": "gpt-6-luna", "effort": "medium"}],
-        "standard": [{"provider": "deepseek", "model": "deepseek-flash", "effort": "high"},
-                     {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}],
-        "astra": [{"provider": "codex", "model": "gpt-6.2-astra", "effort": "xhigh"}],
-        "slim": [{"provider": "codex", "model": "gpt-6.2-sol", "effort": "xhigh"},
-                 {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}],
-        "refactor": [{"provider": "codex", "model": "gpt-6.2-sol", "effort": "xhigh"},
-                     {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}],
+    "levels": {
+        "L1": {"entries": [{"provider": "deepseek", "model": "deepseek-flash", "effort": "none", "role": "primary"}]},
+        "L2": {"entries": [{"provider": "deepseek", "model": "deepseek-flash", "effort": "none", "role": "primary"}]},
+        "L3": {"entries": [{"provider": "deepseek", "model": "deepseek-flash", "effort": "high", "role": "primary"},
+                           {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high", "role": "fallback"}]},
+        "L4": {"entries": [{"provider": "codex", "model": "gpt-6.2-sol", "effort": "xhigh", "role": "primary"},
+                           {"provider": "codex", "model": "gpt-6.2-astra", "effort": "high", "role": "fallback"}]},
+        "L5": {"entries": [{"provider": "codex", "model": "gpt-6.2-astra", "effort": "high", "role": "primary"}]},
     },
-    "escalate_to": "astra",
     "pytest": ["python3", "-m", "pytest", "-p", "no:cacheprovider", "-q"],
-    "packages": {"refactor": {"pool": "refactor", "escalate": False, "require_steps": True}, "slim": {"pool": "slim", "escalate": False, "require_steps": True}},
+    "packages": {"refactor": {"min_difficulty": 4, "require_steps": True}, "slim": {"min_difficulty": 3, "require_steps": True}},
     "providers": {"codex": {"nodes": []}, "deepseek": {"enabled": False, "peak_utc": {"weekdays": [0, 1, 2, 3, 4],
                                                                                         "ranges": ["01:00-04:00", "06:00-10:00"]}}},
     "api_error_patterns": [r"\b429\b", r"rate.?limit", r"\b5\d\d\b.*(error|status)", r"stream (error|disconnected)",
@@ -80,10 +89,11 @@ DEFAULT_CONFIG = {
 }
 FINAL = {"accepted", "handback", "refused", "orphaned"}
 LAUNCH_GRACE_SEC = 360  # above codex-local's 300 s ssh cap for the start step
+IDLE_PY = "import os,sys,time;m=[os.path.getmtime(p) for p in sys.argv[1:] if os.path.exists(p)];print(int(time.time()-max(m)) if m else '')"
 STEP_RE = r'^\{"type":"item\.completed","item":\{"id":"[^"]*","type":"(command_execution|file_change|mcp_tool_call|web_search)"'
-SPEC_KEYS = {"repo", "task", "pool", "provider", "fallback_provider", "red_test", "must_not_change", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
+SPEC_KEYS = {"repo", "task", "difficulty", "difficulty_reason", "review_round", "design_record", "provider", "fallback_provider", "red_test", "must_not_change", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
              "base", "branch", "context", "rulings", "max_diff_lines", "repair_rounds", "max_rungs", "apply", "kind", "wave", "seed_dispatch",
-             "item", "dest", "package", "allow_duplicate", "run_checks"}
+             "item", "dest", "package", "artifacts", "allow_duplicate", "run_checks"}
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$")
 # The red-test check's files on the node, below the run directory; $TMPDIR is the run's tmp directory there.
 RED_DIR = "tmp/rdispatch-red"
@@ -120,7 +130,7 @@ def load_config(path: str = CONFIG_PATH) -> Dict[str, Any]:
     for k, v in user.items():
         if k == "packages" and isinstance(v, dict) and isinstance(cfg.get(k), dict):
             cfg[k] = dict(cfg[k], **{n: dict(cfg[k].get(n) or {}, **r) if isinstance(r, dict) else r for n, r in v.items()})
-        elif isinstance(v, dict) and isinstance(cfg.get(k), dict) and k != "pools":
+        elif isinstance(v, dict) and isinstance(cfg.get(k), dict) and k != "levels":
             cfg[k] = dict(cfg[k], **v)
         else:
             cfg[k] = v
@@ -131,12 +141,52 @@ def load_config(path: str = CONFIG_PATH) -> Dict[str, Any]:
     return cfg
 
 
+def limit_clause(spec: Dict[str, Any]) -> str:
+    """The brief's time and step limit sentence; a null cap is not mentioned."""
+    t, m = spec["timeout_sec"], spec["max_turns"]
+    if t is None and m is None:
+        return ""
+    if t is None:
+        return "Finish within %d tool steps; the run is stopped past that. " % m
+    return "Finish within %d minutes%s; the run is stopped past %s. " % (t // 60, "" if m is None else " and %d tool steps" % m, "that" if m is None else "either")
+
+
+def level_entries(cfg: Dict[str, Any], n: int) -> List[Dict[str, Any]]:
+    """The entries of level n in rdispatch.json, primary first."""
+    return list((cfg["levels"].get("L%d" % n) or {}).get("entries") or [])
+
+
+def provider_rungs(cfg: Dict[str, Any], name: str, level: int) -> List[Dict[str, Any]]:
+    """A provider's own rungs; for a level provider without rungs, its entries in `level`, else its first entry in any level."""
+    own = (cfg["providers"].get(name) or {}).get("rungs")
+    if own:
+        return own
+    picked = [{"model": e["model"], "effort": e["effort"]} for e in level_entries(cfg, level) if e["provider"] == name]
+    if not picked:
+        picked = [{"model": e["model"], "effort": e["effort"]} for n in range(1, 6) for e in level_entries(cfg, n) if e["provider"] == name][:1]
+    return picked
+
+
+def share_applies(cfg: Dict[str, Any], level: int, task: str) -> bool:
+    """True when the level's share names this task by the sha256 prefix of its name."""
+    share = (cfg["levels"].get("L%d" % level) or {}).get("share")
+    return bool(share and task and int(hashlib.sha256(task.encode()).hexdigest()[:8], 16) / 0xffffffff < share["fraction"])
+
+
+def level_label(st: Dict[str, Any]) -> str:
+    """The effective level of a run for display, such as L3 or L4+share; - for a state written before levels."""
+    lv = st.get("level") or {}
+    return "-" if not lv else "L%s%s" % (lv["effective"], "+share" if lv.get("share") else "")
+
+
 def rung_spec(cfg: Dict[str, Any], provider: str, spec: Dict[str, Any]) -> Dict[str, Any]:
-    """The spec a rung of `provider` runs under: its limits lower the caps, and a null limits.max_turns removes the tool-step cap."""
+    """The spec a rung of `provider` runs under: its limits lower the caps, and a null limits.max_turns or limits.timeout_sec removes that cap."""
     caps = (cfg["providers"].get(provider) or {}).get("limits") or {}
     rs = dict(spec, **{k: min(spec[k], int(caps[k])) for k in RUNG_CAPS if caps.get(k) is not None})
     if "max_turns" in caps and caps["max_turns"] is None:
         rs["max_turns"] = None
+    if "timeout_sec" in caps and caps["timeout_sec"] is None:
+        rs["timeout_sec"] = None
     return rs
 
 
@@ -241,7 +291,7 @@ def open_wave(spec: Dict[str, Any]) -> Tuple[Any, Dict[str, Any]]:
     if w.get("state") != "open":
         raise Refuse("wave %s is %s; members join only while it is open" % (spec["wave"], w.get("state")))
     if any(m.get("branch") == spec["branch"] for m in w["members"]):
-        raise Refuse("branch %s is already a member of wave %s; its fix round runs as codex-local.py run --wave"
+        raise Refuse("branch %s is already a member of wave %s; its fix round runs as codex-local.py run without --wave"
                      % (spec["branch"], spec["wave"]))
     return mod, w
 
@@ -269,6 +319,8 @@ def wave_end(spec: Dict[str, Any]) -> str:
 def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(spec, dict):
         raise Refuse("spec must be one JSON object on stdin")
+    if "pool" in spec:
+        raise Refuse("spec.pool is no longer accepted; set spec.difficulty (1-5) and spec.difficulty_reason")
     unknown = sorted(set(spec) - SPEC_KEYS)
     if unknown:
         raise Refuse("unknown spec fields: %s" % ", ".join(unknown))
@@ -310,7 +362,20 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
             raise Refuse("spec.%s must be a non-empty string without NUL (codex-local --%s)" % (k, k))
         if k in spec and "--" + k not in run_flags():
             raise Refuse("spec.%s needs `codex-local.py run --%s`, which this codex-local.py does not offer" % (k, k))
-    pool = spec.get("pool", "standard")
+    arts = spec.get("artifacts", [])
+    if not isinstance(arts, list) or not all(isinstance(p, str) and p.strip() and not p.startswith("/") and ".." not in p.split("/") for p in arts):
+        raise Refuse("spec.artifacts must be a list of relative paths without .. (codex-local --artifact)")
+    if arts and "--artifact" not in run_flags():
+        raise Refuse("spec.artifacts needs `codex-local.py run --artifact`, which this codex-local.py does not offer")
+    diff = spec.get("difficulty")
+    if not isinstance(diff, int) or isinstance(diff, bool) or not 1 <= diff <= 5:
+        raise Refuse("spec.difficulty is required: an integer 1-5")
+    if not isinstance(spec.get("difficulty_reason"), str) or not spec["difficulty_reason"].strip():
+        raise Refuse("spec.difficulty_reason is required: one sentence on why spec.difficulty fits")
+    rr = spec.get("review_round")
+    if rr is not None and (not isinstance(rr, int) or isinstance(rr, bool) or rr < 0):
+        raise Refuse("spec.review_round must be a non-negative integer")
+    level = diff
     steps = spec.get("steps", [])
     if not isinstance(steps, list) or not all(isinstance(s, str) and s.strip() for s in steps):
         raise Refuse("spec.steps must be a list of non-blank strings")
@@ -318,13 +383,16 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
         rule = cfg.get("packages", {}).get(spec["package"]) if isinstance(spec["package"], str) else None
         if not rule:
             raise Refuse("spec.package must be one of %s" % ", ".join(sorted(cfg.get("packages", {}))))
-        if "pool" in spec and spec["pool"] != rule["pool"]:
-            raise Refuse("package %s runs on pool %s; drop spec.pool" % (spec["package"], rule["pool"]))
         if rule.get("require_steps") and not steps:
             raise Refuse("package %s needs its checked requirements in spec.steps" % spec["package"])
-        pool = rule["pool"]
-    if pool not in cfg["pools"]:
-        raise Refuse("spec.pool must be one of %s" % ", ".join(sorted(cfg["pools"])))
+        level = max(level, int(rule.get("min_difficulty") or 1))
+    design = spec.get("design_record")
+    if design is not None and (not isinstance(design, str) or not re.fullmatch(r"task-[A-Za-z0-9._-]{1,80}", design)):
+        raise Refuse("spec.design_record must name the design task record (task-...)")
+    if rr is not None and rr >= 2 and design is None:  # a round with a recorded design runs as specified
+        level = max(level, 5 if rr >= 3 else 4)
+    if spec.get("timeout_sec") is not None:
+        raise Refuse("runs have no time limit (rul-directive-2026-12-08-no-run-time-limits); drop spec.timeout_sec")
     for k in ("timeout_sec", "max_turns", "max_diff_lines", "repair_rounds", "max_rungs"):
         if k in spec and (not isinstance(spec[k], int) or isinstance(spec[k], bool) or spec[k] < 0):
             raise Refuse("spec.%s must be a non-negative integer" % k)
@@ -339,13 +407,13 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     out["repo"] = out.get("repo") or cfg.get("default_repo") or ""
     if not out["repo"]:
         raise Refuse("spec.repo is required (rdispatch.json sets no default_repo)")
-    out["pool"] = pool
+    out["effective_level"] = level
     if "fallback_provider" in spec:
         fb = spec["fallback_provider"]
         if not (cfg["providers"].get(spec.get("provider") or "") or {}).get("rungs"):
             raise Refuse("spec.fallback_provider needs spec.provider to name a provider that has rungs")
-        if not isinstance(fb, str) or fb == spec["provider"] or not (cfg["providers"].get(fb) or {}).get("rungs"):
-            raise Refuse("spec.fallback_provider must name another provider that has rungs in rdispatch.json")
+        if not isinstance(fb, str) or fb == spec["provider"] or not provider_rungs(cfg, fb, level):
+            raise Refuse("spec.fallback_provider must name another provider that has rungs or a level entry in rdispatch.json")
     lim = cfg["limits"]
     for k in ("timeout_sec", "max_turns", "max_diff_lines", "repair_rounds", "max_rungs"):
         out.setdefault(k, lim[k])
@@ -744,9 +812,8 @@ def task_body(spec: Dict[str, Any], att: Dict[str, Any], context: List[str]) -> 
             ["Run no tests and no checks: no test suites, linters or structure checks, even where the repository's own instructions ask for them. "
              "The dispatcher runs the acceptance command after you exit."]), "",
           "## Limits",
-          "Finish within %d minutes%s; the run is stopped past %s. The diff may have at most %d changed lines. "
-          "Leave the changes uncommitted in the working tree." % (spec["timeout_sec"] // 60, "" if spec["max_turns"] is None else " and %d tool steps" % spec["max_turns"],
-                                                                  "that" if spec["max_turns"] is None else "either", spec["max_diff_lines"]), ""]
+          "%sThe diff may have at most %d changed lines. Leave the changes uncommitted in the working tree." % (
+              limit_clause(spec), spec["max_diff_lines"]), ""]
     L += context
     if spec.get("seed_dispatch") and not att.get("error"):
         L += ["## Starting point", "This checkout already holds the change that dispatch %s made for this goal. Run the acceptance command first; "
@@ -819,9 +886,18 @@ class Provider:
         return ""
 
 
+LOAD_PROBE = "echo \"LOADCORES $(python3 -c 'import os;print(os.getloadavg()[0], os.cpu_count())' 2>/dev/null)\"\n"
+
+
+def load_full(text: str) -> bool:
+    """True when the probe's 1-minute load is at or above the node's core count."""
+    m = re.search(r"^LOADCORES ([\d.]+) (\d+)\s*$", text, re.M)
+    return bool(m) and float(m.group(1)) >= int(m.group(2))
+
+
 def launch_failure_kind(rc: int, text: str) -> Optional[str]:
     """Infra kind of a failed codex-local launch, or None for a refusal; a timeout without ssh errors is local queueing, not a down node."""
-    if re.search(r"Codex runs active on|at or above its \d+ cores|another `codex-local.py run` held", text):
+    if re.search(r"runs active on \S+ \(limit|runs active \(limit|Codex runs active on|at or above its \d+ cores|another `codex-local.py run` held", text):
         return "busy"
     if re.search(r"cannot reach host|shipping to|starting the run on|returned no home|ssh timed out", text):
         return "down"
@@ -885,6 +961,12 @@ class CodexProvider(Provider):
             return False, "model %s not in the Codex models cache" % model
         return True, ""
 
+    slot_class = "codex"
+
+    def slot_limit(self, h: Dict[str, Any], node: str = "") -> int:
+        n = ranged_slots(self.cfg["providers"].get(self.name) or {}, node)
+        return h["max_runs"] if n is None else n
+
     def nodes(self, repo: str) -> List[Tuple[str, int]]:
         pc = self.cfg["providers"].get(self.name, {})
         allow, flag = pc.get("nodes") or [], (pc.get("host_flag_by_repo") or {}).get(repo)
@@ -892,6 +974,7 @@ class CodexProvider(Provider):
         cl = self.cl
         hosts = {n: h for n, h in registry.items()
                  if (not allow or n in allow) and h.get("enabled", True) and not h.get("reverted") and not h.get("cloud")
+                 and not h.get("local_shell")  # codex-local refuses --verify-file there, and every launch carries one
                  and (not flag or h.get(flag)) and (self.engine == "codex" or h.get(self.engine))}
         out: Dict[str, int] = {}
 
@@ -899,14 +982,18 @@ class CodexProvider(Provider):
             if self.health.cooling(name):
                 return
             scan = '"%s"/*/' % cl.remote_path(h["work_root"], "$HOME").rstrip("/")
-            r = cl.ssh_run(h, "bash -s", cl.probe_script(h, [], scan=scan).encode(), timeout=30)
+            r = cl.ssh_run(h, "bash -s", (LOAD_PROBE + cl.probe_script(h, [], scan=scan)).encode(), timeout=30)
             if r.returncode:
                 self.health.fail(name, "down", cl.ssh_err(r))
+                return
+            if load_full(cl.ssh_text(r)):  # codex-local refuses a launch at this load, so skip the node rather than spend an attempt
                 return
             info = cl.parse_probe(cl.ssh_text(r))
             live = [d for d, x in info["runs"].items() if x["alive"] and not x["exit"]]
             other = cl.foreign_codex(info["ps"], cl.remote_path(h["work_root"], info["home"]))
-            out[name] = h["max_runs"] - len(live) - len(other)
+            classes = cl.live_slot_classes(name, live)
+            mine = [d for d in live if classes[d] == self.slot_class]
+            out[name] = self.slot_limit(h, name) - len(mine) - (0 if self.engine != "codex" else len(other))
         threads = [threading.Thread(target=probe, args=(n, h)) for n, h in hosts.items()]
         for t in threads:
             t.start()
@@ -942,6 +1029,8 @@ class CodexProvider(Provider):
         for k in ("item", "dest", "allow_duplicate"):
             if att.get(k):
                 cmd += ["--" + k.replace("_", "-"), att[k]]
+        for rel in att.get("artifacts") or []:
+            cmd += ["--artifact", rel]
         wt = branch_worktree(cfg_repo["repo"], att["branch"])
         if wt:
             cmd += ["--wt", wt]
@@ -951,6 +1040,8 @@ class CodexProvider(Provider):
                 f.write(seed)
             cmd += ["--seed-patch", sfile]
         env = dict(os.environ, CODEX_HOST_LOAD_WAIT_S=str(self.lim["launch_wait_sec"]), RDISPATCH_ID=att["dispatch"])
+        if self.engine == "pi" and self.pcfg.get("slots_per_node") and "--slot-limit" in run_flags():
+            cmd += ["--slot-limit", str(self.pcfg["slots_per_node"])]
         if "--quotes-checked" in run_flags():  # rdispatch checked its own text for 「」; context slices and logs may quote UI text
             cmd += ["--quotes-checked"]
         if "--gate-only" in run_flags():  # the launch gates refuse before the task record is written, so a refusal leaves none behind
@@ -959,7 +1050,11 @@ class CodexProvider(Provider):
             except subprocess.TimeoutExpired:
                 raise InfraError("busy", node, "codex-local run --gate-only timed out after %ss" % self.lim["launch_timeout_sec"], reusable=True)
             if g.returncode:
-                raise Refuse("codex-local refused the launch: %s" % ((g.stderr + g.stdout).strip().splitlines() or ["rc=%d" % g.returncode])[-1][:300])
+                glast = ((g.stderr + g.stdout).strip().splitlines() or ["rc=%d" % g.returncode])[-1][:300]
+                gkind = launch_failure_kind(g.returncode, g.stderr + g.stdout)
+                if gkind:
+                    raise InfraError(gkind, node, glast, reusable=True)
+                raise Refuse("codex-local refused the launch: %s" % glast)
         if rec:  # an earlier attempt of this dispatch wrote it, then its launch started no run
             try:
                 r = subprocess.run([PY, cl.RECORDS_PY, "task-update", rid, "--body-file", "-", "--reason", "rdispatch %s retry" % att["dispatch"]],
@@ -1018,6 +1113,7 @@ class CodexProvider(Provider):
             "[ -e %s.wait ] && echo WAIT" % g,
             "[ -e %s.go ] && echo GO" % g,
             "echo \"STEPS $(grep -cE %s %s/events.jsonl 2>/dev/null)\"" % (shlex.quote(STEP_RE), d),
+            "echo \"IDLE $(python3 -c %s %s/events.jsonl %s/pi-events.jsonl 2>/dev/null)\"" % (shlex.quote(IDLE_PY), d, d),
         ]) + "\n"
         r = self._ssh(h, script, timeout=30)
         if r.returncode:
@@ -1027,6 +1123,8 @@ class CodexProvider(Provider):
         out = self.cl.ssh_text(r)
         m = re.search(r"^STEPS (\d+)", out, re.M)
         h["steps"] = int(m.group(1)) if m else h.get("steps", 0)
+        m = re.search(r"^IDLE (\d+)", out, re.M)
+        h["idle_s"] = int(m.group(1)) if m else None
         ex = re.search(r"^EXIT (.*)$", out, re.M)
         line = ex.group(1).strip() if ex else ""
         if "MISSING" in out.split():
@@ -1041,7 +1139,7 @@ class CodexProvider(Provider):
             h["dead"] += 1
             if h["dead"] >= 2:
                 return {"phase": "exited", "steps": h["steps"], "exit_code": None, "exit_line": "ended without an exit-status file"}
-        return {"phase": "running", "steps": h["steps"]}
+        return {"phase": "running", "steps": h["steps"], "idle_s": h.get("idle_s")}
 
     def abort(self, h: Dict[str, Any], reason: str) -> None:
         d, g = h["rdir"], h["gate"]
@@ -1172,21 +1270,28 @@ class Dispatcher:
         st["updated"] = now_iso(self.clock())
         atomic_json(os.path.join(self.run_dir(st["id"]), "state.json"), st)
 
-    def ladder(self, spec: Dict[str, Any], now: float) -> Tuple[List[Dict[str, Any]], List[str]]:
-        esc = self.cfg.get("escalate_to")
+    def ladder(self, spec: Dict[str, Any], now: float, task: Optional[str] = None) -> Tuple[List[Dict[str, Any]], List[str]]:
         named = self.cfg["providers"].get(spec.get("provider") or "") or {}
         own = named.get("rungs")
         # spec.fallback_provider: a trial provider whose rungs follow the named one's, so its outage moves the work there
         fb = spec.get("fallback_provider") if own else None
-        fb_rungs = (self.cfg["providers"].get(fb or "") or {}).get("rungs")
+        fb_rungs = provider_rungs(self.cfg, fb, spec["effective_level"]) if fb else None
         trial = {spec.get("provider"), fb} if fb_rungs else {spec.get("provider")}
-        entries = [dict(e, tier="pool") for e in self.cfg["pools"][spec["pool"]]]
-        if esc and esc != spec["pool"] and self.cfg.get("packages", {}).get(spec.get("package") or "", {}).get("escalate", True):
-            entries += [dict(e, tier="heavy") for e in self.cfg["pools"][esc]]
-        if spec["pool"] == esc:
-            entries = [dict(e, tier="heavy") for e in entries]
-        if spec.get("provider") and own:  # a trial provider sits in no pool: its own rungs, then spec.pool's ladder as usual
-            # tier "trial": an infra failure there hands the work back instead of moving sideways into the pool
+        entries, seen = [], {}
+        for n in range(spec["effective_level"], 6):
+            lvl = level_entries(self.cfg, n)
+            if share_applies(self.cfg, n, task or spec.get("task") or ""):
+                sh = self.cfg["levels"]["L%d" % n]["share"]
+                lvl = [dict(sh, role="primary")] + [dict(e, role="fallback") for e in lvl]
+            for e in lvl:
+                key = (e["provider"], e["model"], e["effort"])
+                if key in seen:
+                    seen[key]["levels"].append(n)
+                else:
+                    seen[key] = {k: v for k, v in e.items() if k != "fraction"} | {"tier": "L%d" % n, "levels": [n]}
+                    entries.append(seen[key])
+        if spec.get("provider") and own:  # a trial provider sits in no level: its own rungs, then the level ladder as usual
+            # tier "trial": an infra failure there hands the work back instead of moving sideways into the levels
             entries = ([dict(e, provider=spec["provider"], tier="trial") for e in own] + [dict(e, provider=fb, tier="trial") for e in fb_rungs or []]
                        + [e for e in entries if e["provider"] not in trial])
         elif spec.get("provider"):
@@ -1236,15 +1341,17 @@ class Dispatcher:
         else:
             raise Refuse("cannot reserve a run directory under %s" % self.state_dir)
         task = spec.get("task") or "rd-" + did[1:]
-        ladder, skipped = self.ladder(spec, start)
+        ladder, skipped = self.ladder(spec, start, task)
+        share = share_applies(self.cfg, spec["effective_level"], task)
         st = {"id": did, "task": task, "spec": spec, "status": "running", "pid": os.getpid(),
               "owner": os.environ.get("CLAUDE_CODE_SESSION_ID", ""), "started": now_iso(start), "base_sha": base_sha,
-              "skipped": skipped, "overlap": self.overlap(spec, did), "attempts": [], "acked": False}
+              "skipped": skipped, "overlap": self.overlap(spec, did), "attempts": [], "acked": False,
+              "level": {"requested": spec["difficulty"], "effective": spec["effective_level"], "review_round": spec.get("review_round"), "share": share}}
         if seed_path:
             st["seed"] = seed_path
         self.save(st)
         if not ladder:
-            return self.final(st, "handback", "no available model in pool %s (%s)" % (spec["pool"], "; ".join(skipped)), start)
+            return self.final(st, "handback", "no available model at level %s (%s)" % (spec["effective_level"], "; ".join(skipped)), start)
         if spec.get("wave"):
             try:
                 wave_join(spec, did, st["owner"])
@@ -1276,7 +1383,8 @@ class Dispatcher:
                 if os.path.exists(os.path.join(self.run_dir(did), "ABORT")):
                     return self.final(st, "handback", "aborted by request", start)
                 att = {"dispatch": did, "n": n, "task": reuse or "%s-a%d" % (task, n), "reuse": bool(reuse), "repo": spec["repo"], "branch": spec["branch"],
-                       "item": spec.get("item"), "dest": spec.get("dest"), "allow_duplicate": spec.get("allow_duplicate"),
+                       "item": spec.get("item"), "dest": spec.get("dest"), "artifacts": spec.get("artifacts"),
+                       "allow_duplicate": spec.get("allow_duplicate"),
                        "base_sha": base_sha, "provider": rung["provider"], "model": rung["model"], "effort": rung["effort"], "warmup": rung.pop("warmup", None),
                        "tier": rung["tier"], "repair": repairs + checks, "repair_kind": kind, "error": error, "hint": hint, "started": now_iso(self.clock()),
                        "timeout_sec": rs["timeout_sec"]}
@@ -1293,10 +1401,13 @@ class Dispatcher:
                     if n_left >= 0 and res.get("retry_node", True):
                         continue
                     nxt = next((j for j in range(i + 1, len(ladder)) if ladder[j]["tier"] == rung["tier"]), None)
-                    if nxt is None:
-                        return self.final(st, "handback", "infra: %s (no healthy node or alternate model left)" % res["reason"], start)
+                    if nxt is None:  # no same-tier peer: an infra failure moves up a level, counted as a rung
+                        nxt = self.next_level(ladder, i)
+                        if nxt >= len(ladder):
+                            return self.final(st, "handback", "infra: %s (no healthy node or alternate model left)" % res["reason"], start)
+                    else:
+                        rungs -= 1
                     i, lateral = nxt, True
-                    rungs -= 1
                     break
                 if res["outcome"] == "accepted":
                     if str(res.get("applied", "")).startswith("apply failed"):
@@ -1320,8 +1431,16 @@ class Dispatcher:
                 hint = negative_hint(rung["model"], res["reason"], res.get("detail", ""), self.lim["hint_chars"])
                 break
             if not lateral:
-                i += 1
+                i = self.next_level(ladder, i)
         return self.final(st, "handback", "ladder exhausted: %s" % (last.get("reason") or "no attempt"), start)
+
+    @staticmethod
+    def next_level(ladder: List[Dict[str, Any]], i: int) -> int:
+        """Index of the first later entry that belongs to a level above ladder[i]'s tier; a trial rung moves to the next entry."""
+        tier = ladder[i]["tier"]
+        if not tier.startswith("L"):
+            return i + 1
+        return next((j for j in range(i + 1, len(ladder)) if max(ladder[j].get("levels") or [0]) > int(tier[1:])), len(ladder))
 
     def attempt(self, spec: Dict[str, Any], att: Dict[str, Any], context: List[str], seed: Optional[bytes],
                 st: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -1359,7 +1478,7 @@ class Dispatcher:
             st["current"] = {"n": att["n"], "task": att["task"], "provider": att["provider"], "model": att["model"], "effort": att["effort"],
                              "tier": att["tier"], "repair": att["repair"], "node": node, "since": now_iso(self.clock()), "remote": res["remote"]}
             self.save(st)
-        return self.follow(prov, spec, h, res, t0, self.clock() + spec["timeout_sec"], st)
+        return self.follow(prov, spec, h, res, t0, self.clock() + (math.inf if spec["timeout_sec"] is None else spec["timeout_sec"]), st)
 
     def follow(self, prov: Provider, spec: Dict[str, Any], h: Dict[str, Any], res: Dict[str, Any], t0: float, deadline: float,
                st: Optional[Dict[str, Any]] = None, digest: str = "") -> Dict[str, Any]:
@@ -1373,6 +1492,9 @@ class Dispatcher:
                 p = prov.poll(h)
                 if p["phase"] == "lost":
                     raise InfraError("lost", res["node"], "lost contact for %d polls" % self.lim["lost_polls"])
+                if p["phase"] == "running" and (p.get("idle_s") or 0) > self.lim["idle_sec"]:  # a worker whose model call never returns
+                    prov.abort(h, "idle")
+                    raise InfraError("stall", res["node"], "no worker event for %d s" % p["idle_s"])
                 if not aborted:
                     if spec["max_turns"] is not None and p.get("steps", 0) > spec["max_turns"]:
                         aborted = "max_turns"
@@ -1559,9 +1681,9 @@ def tokens_of(st: Dict[str, Any]) -> Dict[str, int]:
 
 def telemetry(state_dir: str, st: Dict[str, Any]) -> None:
     last = st["attempts"][-1] if st["attempts"] else {}
-    line = {"ts": now_iso(), "task_id": st["task"], "dispatch": st["id"], "pool": st["spec"]["pool"], "model": last.get("model"),
+    line = {"ts": now_iso(), "task_id": st["task"], "dispatch": st["id"], "level": level_label(st), "model": last.get("model"),
             "effort": last.get("effort"), "node": last.get("node"), "status": st["status"],
-            "escalated": any(a.get("tier") == "heavy" for a in st["attempts"]) and st["spec"]["pool"] != "astra",
+            "escalated": any(a.get("tier", "").startswith("L") and a["tier"] > "L%s" % (st.get("level") or {}).get("effective", 9) for a in st["attempts"]),
             "attempts": len(st["attempts"]), "repairs": sum(1 for a in st["attempts"] if a.get("repair")),
             "infra": sum(1 for a in st["attempts"] if a.get("outcome") == "infra"), "tokens": tokens_of(st), "wall_time": st.get("wall")}
     os.makedirs(state_dir, exist_ok=True)
@@ -1578,8 +1700,8 @@ def receipt(st: Dict[str, Any], res: Optional[Dict[str, Any]], lim: Dict[str, An
     atts = st["attempts"]
     last = res or (atts[-1] if atts else {})
     tok = tokens_of(st)
-    L = ["rdispatch %s %s task=%s pool=%s provider=%s model=%s/%s node=%s attempts=%d (repairs %d, infra %d) wall=%ss tokens in=%s cached=%s out=%s"
-         % (st["id"], st["status"].upper(), st["task"], st["spec"]["pool"], last.get("provider", "-"), last.get("model", "-"), last.get("effort", "-"),
+    L = ["rdispatch %s %s task=%s level=%s provider=%s model=%s/%s node=%s attempts=%d (repairs %d, infra %d) wall=%ss tokens in=%s cached=%s out=%s"
+         % (st["id"], st["status"].upper(), st["task"], level_label(st), last.get("provider", "-"), last.get("model", "-"), last.get("effort", "-"),
             last.get("node") or "-", len(atts), sum(1 for a in atts if a.get("repair")), sum(1 for a in atts if a.get("outcome") == "infra"),
             st.get("wall", "?"), human(tok["input_tokens"]), human(tok["cached_input_tokens"]), human(tok["output_tokens"]))]
     if st.get("reason"):
@@ -1698,8 +1820,13 @@ class PiProvider(CodexProvider):
     def __init__(self, name: str, cfg: Dict[str, Any], health: Health, logdir_of: Callable[[Dict[str, Any]], str]):
         super().__init__(cfg, health, logdir_of)
         self.name, self.pcfg = name, cfg["providers"].get(name) or {}
+        self.slot_class = name
         self.tunnels: Dict[str, subprocess.Popen] = {}
         atexit.register(lambda: [self.close_tunnel(t) for t in list(self.tunnels)])
+
+    def slot_limit(self, h: Dict[str, Any], node: str = "") -> int:
+        n = ranged_slots(self.pcfg, node)
+        return n if n is not None else int(self.pcfg.get("slots_per_node") or h["max_runs"])
 
     def available(self, model: str, now: float) -> Tuple[bool, str]:
         if not self.pcfg.get("enabled"):
@@ -1709,13 +1836,13 @@ class PiProvider(CodexProvider):
         if "--engine" not in run_flags():
             return False, "codex-local.py run offers no --engine"
         if self.pcfg.get("tunnel"):
-            why = self.slot_state()
+            why = self.endpoint_state()
             if why:
                 return False, "%s: %s" % (self.name, why)
         return True, ""
 
-    def slot_state(self) -> str:
-        """'' when the tunnel target has an idle slot, else why not; an endpoint failure gets tunnel.warmup_cmd and one more check, noted in self.warmup."""
+    def endpoint_state(self) -> str:
+        """'' when the tunnel target answers, else why not; a failure gets tunnel.warmup_cmd and one more check, noted in self.warmup."""
         self.warmup = ""
         first = self.slots()
         warm = self.pcfg["tunnel"].get("warmup_cmd")
@@ -1727,11 +1854,11 @@ class PiProvider(CodexProvider):
         except (OSError, subprocess.SubprocessError) as e:
             rc = type(e).__name__
         why = self.slots()
-        self.warmup = "warm-up rc=%s in %.1fs, then %s" % (rc, time.monotonic() - t0, why or "an idle slot")
+        self.warmup = "warm-up rc=%s in %.1fs, then %s" % (rc, time.monotonic() - t0, why or "reachable")
         return "%s; %s" % (first, self.warmup) if why else ""
 
     def slots(self) -> str:
-        """'' when the tunnel target answers /slots with an idle slot, else why not; asked directly, never through a proxy."""
+        """'' when the tunnel target answers /slots, else why not; asked directly, never through a proxy."""
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
             with opener.open("http://%s/slots" % self.pcfg["tunnel"]["target"], timeout=self.lim["slot_check_sec"]) as r:
@@ -1740,9 +1867,7 @@ class PiProvider(CodexProvider):
             return "endpoint answered HTTP %d" % e.code
         except (OSError, ValueError) as e:
             return "endpoint unreachable: %s" % e
-        if not isinstance(slots, list) or not any(isinstance(x, dict) and x.get("is_processing") is False for x in slots):
-            return "no idle slot"
-        return ""
+        return "" if isinstance(slots, list) else "endpoint answered a non-list"
 
     def worker_model(self, att: Dict[str, Any]) -> str:
         return "%s/%s" % (self.name, att["model"])
@@ -1753,21 +1878,51 @@ class PiProvider(CodexProvider):
 
     def launch(self, att: Dict[str, Any], node: str, body: str, verify_cmd: str, seed: Optional[bytes]) -> Dict[str, Any]:
         t = self.pcfg.get("tunnel")
-        if not t:
+        if not t and not self.pcfg.get("pi_models"):
             return super().launch(att, node, body, verify_cmd, seed)
         host = self.fresh("host_cfg", node)
-        cl, task, port = self.cl, att["task"], int(t["port"])
-        life = self.lim["launch_timeout_sec"] + int(att.get("timeout_sec") or self.lim["timeout_sec"]) + self.lim["tunnel_margin_sec"]
-        log = open(os.path.join(self.logdir_of(att), "tunnel.log"), "wb")
-        self.tunnels[task] = subprocess.Popen(
-            ["ssh"] + cl.SSH_OPTS + ["-o", "ExitOnForwardFailure=yes", "-R", "127.0.0.1:%d:%s" % (port, t["target"]), host["ssh"], "sleep %d" % life],
+        if not t:
+            cl = self.cl
+            gfile = cl.dq(cl.remote_path(host["work_root"], "$HOME").rstrip("/") + "/.rdispatch/" + att["task"] + ".pi-models.json")
+            try:
+                r = cl.ssh_run(host, "mkdir -p \"$(dirname %s)\" && cat > %s" % (gfile, gfile),
+                               json.dumps({"providers": {self.name: self.pcfg["pi_models"]}}).encode(), timeout=30)
+                if r.returncode:
+                    raise InfraError("down", node, "cannot write the models file: %s" % cl.ssh_err(r))
+                return super().launch(att, node, body, verify_cmd, seed)
+            except BaseException:
+                cl.ssh_run(host, "rm -f %s" % gfile, timeout=30)
+                raise
+        cl, task = self.cl, att["task"]
+        if host.get("local_shell"):  # the endpoint is reachable from this host directly, so no reverse tunnel
+            gfile = cl.dq(cl.remote_path(host["work_root"], "$HOME").rstrip("/") + "/.rdispatch/" + task + ".pi-models.json")
+            models = {"providers": {self.name: dict(self.pcfg["pi_models"], baseUrl="http://%s/v1" % t["target"])}}
+            try:
+                r = cl.ssh_run(host, "mkdir -p \"$(dirname %s)\" && cat > %s" % (gfile, gfile), json.dumps(models).encode(), timeout=30)
+                if r.returncode:
+                    raise InfraError("down", node, "cannot write the models file: %s" % cl.ssh_err(r))
+                return super().launch(att, node, body, verify_cmd, seed)
+            except BaseException:
+                cl.ssh_run(host, "rm -f %s" % gfile, timeout=30)
+                raise
+        cap = att.get("timeout_sec") or self.lim["timeout_sec"]  # null: no run time limit, so the tunnel lives until the run closes it
+        life = 2147483647 if cap is None else self.lim["launch_timeout_sec"] + int(cap) + self.lim["tunnel_margin_sec"]
+        tlog = os.path.join(self.logdir_of(att), "tunnel.log")
+        log = open(tlog, "wb")
+        self.tunnels[task] = subprocess.Popen(  # remote port 0: sshd picks a free port per run and ssh logs it to tunnel.log
+            ["ssh"] + cl.SSH_OPTS + ["-o", "ExitOnForwardFailure=yes", "-R", "127.0.0.1:0:%s" % t["target"], host["ssh"], "sleep %d" % life],
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         log.close()
         gfile = cl.dq(cl.remote_path(host["work_root"], "$HOME").rstrip("/") + "/.rdispatch/" + task + ".pi-models.json")
         try:
+            deadline, code, port = time.monotonic() + self.lim["tunnel_wait_sec"], "", 0
+            while not port and time.monotonic() < deadline and self.tunnels[task].poll() is None:
+                m = re.search(rb"Allocated port (\d+) for remote forward", open(tlog, "rb").read())
+                port = int(m.group(1)) if m else 0
+                if not port:
+                    time.sleep(0.2)
             probe = "curl -s --noproxy '*' -m 5 -o /dev/null -w '%%{http_code}' http://127.0.0.1:%d/slots" % port
-            deadline, code = time.monotonic() + self.lim["tunnel_wait_sec"], ""
-            while time.monotonic() < deadline and self.tunnels[task].poll() is None:
+            while port and time.monotonic() < deadline and self.tunnels[task].poll() is None:
                 code = cl.ssh_text(cl.ssh_run(host, probe, timeout=20)).strip()
                 if code == "200":
                     break
@@ -1791,6 +1946,7 @@ class PiProvider(CodexProvider):
         finally:
             if self.pcfg.get("tunnel"):
                 self.close_tunnel(h["task"])
+            if self.pcfg.get("tunnel") or self.pcfg.get("pi_models"):
                 self._ssh(h, "rm -f %s.pi-models.json\n" % shlex.quote(h["gate"]))
 
     def close_tunnel(self, task: str) -> None:
@@ -1856,7 +2012,7 @@ def cmd_status(a: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         recent = iso_ts(st.get("updated", st["started"])) > cutoff
         if a.all or st.get("status") not in FINAL or (recent and not st.get("acked")):
             last = st.get("current") or (st.get("attempts") or [{}])[-1]
-            print("%s %s task=%s pool=%s attempts=%d last=%s/%s on %s%s" % (st["id"], status, st["task"], st["spec"]["pool"],
+            print("%s %s task=%s level=%s attempts=%d last=%s/%s on %s%s" % (st["id"], status, st["task"], level_label(st),
                   len(st.get("attempts") or []), last.get("model", "-"), last.get("reason") or last.get("outcome") or "-",
                   last.get("node") or "-", "" if st.get("acked") or st.get("status") not in FINAL else " (not acked)"))
     return 0
@@ -1995,7 +2151,7 @@ def cmd_collect(a: argparse.Namespace, cfg: Dict[str, Any]) -> int:
            "tier": cur.get("tier") or "-", "repair": cur.get("repair") or 0, "node": meta["host"], "outcome": "", "reason": "", "detail": "",
            "logdir": logdir, "remote": cur["remote"], "collected": True}
     since = iso_ts(cur["since"])
-    res = d.follow(prov, rs, h, res, since, since + rs["timeout_sec"], st, cur.get("digest") or "")
+    res = d.follow(prov, rs, h, res, since, since + (math.inf if rs["timeout_sec"] is None else rs["timeout_sec"]), st, cur.get("digest") or "")
     st.pop("current", None)
     st["attempts"].append({k: v for k, v in res.items() if k not in ("patch_bytes", "patch_text")})
     d.save(st)
