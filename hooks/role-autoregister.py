@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-MARKER = os.environ.get("ROLE_MARKER") or "atc-role"
+MARKER = os.environ.get("ROLE_MARKER") or "lane-role"
 LANE_START = os.path.join(os.path.expanduser("~/.claude/tools"), "lane-start.py")
 GUARD = os.path.expanduser(os.environ.get("STOP_GUARD_PATH") or "") or os.path.join(HERE, "dispatch-stop-guard.py")
 

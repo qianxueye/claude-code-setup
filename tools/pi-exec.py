@@ -22,7 +22,7 @@ import urllib.parse
 import uuid
 
 THINKING = {"none": "off"}  # Codex effort name -> pi thinking level; the other names are the same in both
-ENV_EXIT = 70  # codex-local and rdispatch read 70 as an environment failure (node cooldown), never as a model failure
+ENV_EXIT = 70  # local-agents-run and rdispatch read 70 as an environment failure (node cooldown), never as a model failure
 TOOL_TEXT = 4000
 UPSTREAM_TIMEOUT = 900  # plain configuration: seconds the proxy waits on a silent upstream socket (a long reasoning stretch)
 PROXY_PATH = "/chat/completions"  # the only request the proxy forwards; anything else gets 403
@@ -37,7 +37,7 @@ def die_env(msg: str) -> None:
 
 def parse(argv):
     if argv[:1] != ["exec"]:
-        die_env("expected the codex-local call `exec --json -C <dir> -m <provider>/<model> ... -o <file> -`")
+        die_env("expected the local-agents-run call `exec --json -C <dir> -m <provider>/<model> ... -o <file> -`")
     ap = argparse.ArgumentParser(prog="pi-exec.py exec")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("-C", dest="cwd", required=True)

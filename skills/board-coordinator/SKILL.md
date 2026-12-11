@@ -15,7 +15,7 @@ While the board has ready items, every free worker slot is filled. Backlog (fini
 
 1. **Read live state:**
    - the stale-work watch report (JSON written by a scheduled watch);
-   - the launcher's run status (`codex-local.py status`);
+   - the launcher's run status (`local-agents-run.py status`);
    - the merge-train log.
    A report older than about 40 minutes is itself a defect: regenerate it and find out why the scheduled run stopped.
 2. **Answer first.** Every queue item waiting on a coordinator answer gets a dated `(coordinator)` note in its queue line this tick. Use a real `HH:MMZ` time; parsers skip malformed times.
@@ -67,7 +67,7 @@ While the board has ready items, every free worker slot is filled. Backlog (fini
 | stale-work watch (scheduled, about every 15 min) | free slots, ready count, uncollected and never-started runs, waiting and looping branches, report JSON |
 | pre-dispatch reconcile hook (PreToolUse on Agent/SendMessage/Workflow) | live PR blocks, dispatch-hygiene lines, dispatcher registration |
 | `hooks/dispatch-stop-guard.py` (Stop hook, via `chinese-reply-guard.py`) | refuses an idle stop; its `owed()` feeds the work-owed waker |
-| `codex-local.py` (`tools/` in this repo) | runs Codex; `run` refreshes the last-dispatch time |
+| `local-agents-run.py` (`tools/` in this repo) | runs Codex; `run` refreshes the last-dispatch time |
 | `hooks/work-owed-guard.py` waker (run by `tools/work-owed-watch.py`) | wakes the dispatch owner (`routing.dispatch`, else `fallback_role`) |
 
 The watch and reconcile hooks are project-specific and are not shipped here; write equivalents that fit your queue format.

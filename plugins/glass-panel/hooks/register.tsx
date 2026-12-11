@@ -412,13 +412,13 @@ async function readNodes($: EngineInterface, sessionId: string, cwd: string): Pr
   }
 }
 
-// codex-local.py answers from its own cached checks, so a call per refresh stays cheap.
+// local-agents-run.py answers from its own cached checks, so a call per refresh stays cheap.
 async function readCodex($: EngineInterface, home: string | undefined, sessionId: string, cwd: string): Promise<Codex | undefined> {
   if (home === undefined) {
     return undefined
   }
   const [out, nodes] = await Promise.all([
-    run($, ['/usr/bin/python3', `${home}/.claude/tools/codex-local.py`, 'status', '--json', '--active-only', '--session', sessionId], cwd, CODEX_TIMEOUT_MS),
+    run($, ['/usr/bin/python3', `${home}/.claude/tools/local-agents-run.py`, 'status', '--json', '--active-only', '--session', sessionId], cwd, CODEX_TIMEOUT_MS),
     readNodes($, sessionId, cwd),
   ])
   let status: CodexStatus
@@ -589,7 +589,7 @@ let codexLatest: Codex | undefined
 let codexBusy = false
 let codexAt = 0
 
-// codex-local.py rechecks its hosts when its cache is old, which takes seconds, so it runs apart from the refresh.
+// local-agents-run.py rechecks its hosts when its cache is old, which takes seconds, so it runs apart from the refresh.
 async function pollCodex($: EngineInterface, home: string | undefined, sessionId: string, cwd: string, now: number): Promise<void> {
   codexBusy = true
   codexAt = now
