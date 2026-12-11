@@ -130,6 +130,8 @@ def invocations(cmd, cwd=None):
     segments, seps = [[]], [""]
     for token in toks:
         if token and all(c in ";&|()\n" for c in token):
+            if not segments[-1] and not token.strip("\n") and seps[-1].strip("\n") == "|":
+                continue  # a line break after a pipe continues the pipeline
             segments.append([])
             seps.append(token)
         else:
@@ -172,7 +174,7 @@ def invocations(cmd, cwd=None):
                     cur = os.path.join(cur or os.getcwd(), os.path.expanduser(toks[i + 1]))
                 break
             if name == "patch":
-                yield {"sub": "patch", "args": toks[i + 1:], "dir": cur, "fed": sep == "|" and bool(GIT_DIFFISH.search(before))}
+                yield {"sub": "patch", "args": toks[i + 1:], "dir": cur, "fed": sep.strip("\n") == "|" and bool(GIT_DIFFISH.search(before))}
                 break
             if name != "git":
                 break
