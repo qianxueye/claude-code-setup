@@ -13,6 +13,10 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 RECORDS = os.path.join(HERE, "records.py")
 ITEM = re.compile(r"^(\d+)\. ")
+TIMES = re.compile(r"^<!-- set-times ([\d= ]*)-->$")
+SHA = re.compile(r"\b[0-9a-f]{7,40}\b")
+BASE_BEFORE = re.compile(r"\b(?:base|local|unpushed)\W+(?:\w+\W+){0,2}$", re.I)
+OTHER_REPO = re.compile(r"([\w.-]+/[\w.-]+|[A-Za-z]+(?:-[A-Za-z]+)+)(?:\s+PR)?\s*$")
 
 
 def cfg():
@@ -52,6 +56,23 @@ def split(body):
 
 def join(head, items):
     return "\n".join(head + ["%d. %s" % (n, items[n]) for n in sorted(items)]) + "\n"
+
+
+def pop_times(head):
+    """Head without its set-times line, and {item number: epoch seconds the item was last set}."""
+    times, rest = {}, []
+    for ln in head:
+        m = TIMES.match(ln)
+        if m:
+            times.update({int(k): int(v) for k, _, v in (p.partition("=") for p in m.group(1).split()) if k.isdigit() and v.isdigit()})
+        else:
+            rest.append(ln)
+    return rest, times
+
+
+def put_times(head, times, items):
+    live = {n: t for n, t in times.items() if n in items}
+    return head + (["<!-- set-times %s -->" % " ".join("%d=%d" % (n, live[n]) for n in sorted(live))] if live else [])
 
 
 def cap_check(body, items, c):
@@ -157,6 +178,74 @@ def _queue_lines(c, b, role):
     parser = os.path.join(HERE, c.get("queue_parser") or "")
     if not c.get("queue_record") or not c.get("queue_parser") or not os.path.isfile(parser):
         return []
+
+
+def _cache(c):
+    """GitHub snapshot and PR/issue number types from the cache directory; no fetch."""
+    d = os.path.expanduser(c.get("github_cache_dir", "~/.claude/tools/atc-coordinator"))
+    out = []
+    for name in ("snapshot.json", "numbers.json"):
+        try:
+            with open(os.path.join(d, name)) as f:
+                out.append(json.load(f))
+        except (OSError, ValueError):
+            out.append({})
+    return out
+
+
+def _drift(body, wrote, c):
+    """(drift lines, notes): snapshot items whose PR facts in the cached GitHub snapshot moved since the item was set."""
+    snap, types = _cache(c)
+    home = set(c.get("home_repos") or [])
+    if not isinstance(snap, dict) or snap.get("v") != 1:
+        return [], []
+    opens = {p["number"]: p for p in snap.get("open") or []}
+    fetched = snap.get("fetched_at") or 0
+    head, items = split(body)
+    times = pop_times(head)[1]
+    drift, skipped = [], []
+    for n in sorted(items):
+        text, set_at = items[n], times.get(n) or wrote
+        prs, owned, cur_pr = [], {}, None
+        for m in re.finditer(r"#(\d+)\b|\b[0-9a-f]{7,40}\b", text):
+            before = text[:m.start()]
+            if m.group(1):
+                o = OTHER_REPO.search(before)
+                cur_pr = None if o and o.group(1) not in home else int(m.group(1))
+                if o and o.group(1) not in home:
+                    continue
+                prs.append(cur_pr)
+                continue
+            sha = m.group(0)
+            if cur_pr is None or not re.search(r"[a-f]", sha) or re.match(r"^[a-f]\d+$", sha) or BASE_BEFORE.search(before):
+                continue
+            owned.setdefault(cur_pr, [])
+            if sha not in owned[cur_pr]:
+                owned[cur_pr].append(sha)
+        prs = sorted(set(prs))
+        if not prs:
+            continue
+        if fetched < set_at:
+            skipped.append(n)
+            continue
+        for num in prs:
+            shas = owned.get(num, [])
+            pr = opens.get(num)
+            if pr is None:
+                if types.get(str(num)) != "pr" and str(num) in types:
+                    continue
+                state = ((snap.get("refs") or {}).get(str(num)) or {}).get("state") or "not open"
+                if not re.search(r"merged|closed|superseded", text, re.I):
+                    drift.append("drift: item %d #%d %s" % (n, num, state.lower()))
+                continue
+            cur = pr.get("head") or ""
+            if shas and not any(cur.startswith(s) for s in shas):
+                drift.append("drift: item %d #%d head now %s, item names %s" % (n, num, cur[:7], ",".join(shas)))
+            marks = [m for m in pr.get("markers") or [] if m.get("sha") == cur and _utc(m.get("at")) > set_at]
+            if marks:
+                m = max(marks, key=lambda x: _utc(x.get("at")))
+                drift.append("drift: item %d #%d verdict %s on %s at %s after the item" % (n, num, m.get("verdict"), cur[:7], m.get("at")))
+    return drift, (["drift: skipped items %s (set after the GitHub cache)" % ",".join(map(str, skipped))] if skipped else [])
     body = get_record(c["queue_record"], b.left())["data"]["body"]
     mod = _load_module("queue_parser", parser)
     return [i for i in mod.parse_queue(body)["items"] if i["mark"] == "run" and i.get("owner") == role]
@@ -172,7 +261,8 @@ def _compute(rid, c, b):
         raise RuntimeError("role %s not registered" % c["role"])
     rec = get_record(rid, b.left())
     body, wrote = rec["data"]["body"], _utc(rec.get("updated_at"))
-    res = {"missing": [], "owed": [], "changed": [], "stale": []}
+    res = {"missing": [], "owed": [], "changed": [], "stale": [], "drift": [], "notes": []}
+    res["drift"], res["notes"] = _drift(body, wrote, c)
     runs = _runs_of(c, now)
     mine = [r for r in runs if r.get("owner") == me or r.get("owner") not in holders]
     named = lambda r: r["id"] in body or bool((r.get("spec") or {}).get("task") and r["spec"]["task"] in body)
@@ -224,7 +314,7 @@ def _compute(rid, c, b):
 
 def check(rid=None):
     """In-flight work the snapshot does not name: {missing, owed, changed, stale, incomplete}; never raises."""
-    res = {"missing": [], "owed": [], "changed": [], "stale": [], "incomplete": ""}
+    res = {"missing": [], "owed": [], "changed": [], "stale": [], "drift": [], "notes": [], "incomplete": ""}
     try:
         c = cfg()
         res.update(_compute(rid or c["record"], c, _Budget(c["check_deadline_s"])))
@@ -239,13 +329,13 @@ def brief(res):
     """One line of at most 300 chars, empty when nothing needs saying."""
     if res["incomplete"]:
         return "Snapshot check: incomplete (%s)" % res["incomplete"]
-    parts = res["missing"] + res["owed"] + res["changed"]
+    parts = res["missing"] + res["owed"] + res["changed"] + res["drift"]
     line = "Snapshot check: " + "; ".join(parts)
     return "" if not parts else line if len(line) <= 300 else line[:297] + "..."
 
 
 def refusable(res):
-    return [] if res["incomplete"] else res["missing"] + res["owed"] + res["changed"]
+    return [] if res["incomplete"] else res["missing"] + res["owed"] + res["changed"] + res["drift"]
 
 
 def cmd_check(rid, short):
@@ -257,7 +347,7 @@ def cmd_check(rid, short):
     elif res["incomplete"]:
         print(brief(res))
     else:
-        for k in ("missing", "owed", "changed", "stale"):
+        for k in ("missing", "owed", "changed", "drift", "notes", "stale"):
             for ln in res[k]:
                 print(ln)
         if not any(res.values()):
@@ -309,17 +399,25 @@ def main():
         return 0
     if a.cmd == "write":
         body = sys.stdin.read()
-        return store(rid, body, split(body)[1], read_body(rid))
+        cur = read_body(rid)
+        old = split(cur)
+        head, times = pop_times(split(body)[0])
+        items = split(body)[1]
+        times = {**pop_times(old[0])[1], **times}
+        times.update({n: int(time.time()) for n, t in items.items() if old[1].get(n) != t})
+        return store(rid, join(put_times(head, times, items), items), items, cur)
     cur = read_body(rid)
     head, items = split(cur)
+    head, times = pop_times(head)
     if a.cmd == "set":
         items[a.n] = a.text
+        times[a.n] = int(time.time())
     elif a.n in items:
         del items[a.n]
     else:
         print("refused: item %d absent" % a.n, file=sys.stderr)
         return 2
-    return store(rid, join(head, items), items, cur)
+    return store(rid, join(put_times(head, times, items), items), items, cur)
 
 
 if __name__ == "__main__":
