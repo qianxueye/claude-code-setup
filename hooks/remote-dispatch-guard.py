@@ -260,7 +260,8 @@ SHELLS = {"bash", "sh", "zsh"}
 def direct_launch(seg, depth=0):
     """'<tool> <sub>' when the segment launches Codex without rdispatch, else ''; help, dry runs and read commands pass."""
     i = 0
-    while i < len(seg) and (seg[i] in WRAPPERS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", seg[i])):
+    while i < len(seg) and (os.path.basename(seg[i]) in WRAPPERS or (i and seg[i].startswith("-"))
+                            or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", seg[i])):
         i += 1
     if i < len(seg) and os.path.basename(seg[i]) in SHELLS and "-c" in seg[i + 1:] and depth < 2:
         j = seg.index("-c", i + 1) + 1
