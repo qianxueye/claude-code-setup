@@ -2021,6 +2021,32 @@ def receipt(st: Dict[str, Any], res: Optional[Dict[str, Any]], lim: Dict[str, An
 
 # ---------------------------------------------------------------- CLI
 
+def verify_path_gap(spec: Dict[str, Any], path: str, sha: str) -> None:
+    """Refuse a verify_cmd that names a repo file absent on the base unless the run may create it."""
+    if spec.get("wave") or not isinstance(spec.get("verify_cmd"), str):
+        return
+    allowed = spec.get("allowed_write_paths") or []
+    for tok in re.split(r"[\s;&|<>()=]+", spec["verify_cmd"]):
+        tok = tok.strip("'\"")
+        if tok.startswith("./"):
+            tok = tok[2:]
+        if not re.fullmatch(r"[\w.-]+(/[\w.-]+)+\.(py|sh|ts|tsx|js)", tok) or tok.startswith(".."):
+            continue
+        if any(tok == a or (a.endswith("/") and tok.startswith(a)) or fnmatch.fnmatchcase(tok, a) for a in allowed):
+            continue
+        try:
+            r = subprocess.run(["git", "-C", path, "cat-file", "-e", "%s:%s" % (sha, tok)], capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            print("rdispatch: verify_cmd path check skipped: lookup failed")
+            return
+        if r.returncode == 0:
+            continue
+        if subprocess.run(["git", "-C", path, "cat-file", "-e", sha + "^{commit}"], capture_output=True, timeout=60).returncode:
+            print("rdispatch: verify_cmd path check skipped: base %s unreadable" % sha[:12])
+            return
+        raise Refuse("verify_cmd names %s, absent on base %s" % (tok, sha[:12]))
+
+
 def resolver(cfg: Dict[str, Any]) -> Callable[[Dict[str, Any]], Tuple[str, str, List[str]]]:
     def resolve(spec: Dict[str, Any]) -> Tuple[str, str, List[str]]:
         reg = read_json(os.path.join(TOOLS, "local-agents-run.repos.json"), {})
@@ -2051,6 +2077,7 @@ def resolver(cfg: Dict[str, Any]) -> Callable[[Dict[str, Any]], Tuple[str, str, 
             if wt and subprocess.run(["git", "-C", wt, "status", "--porcelain"], capture_output=True, text=True, timeout=60).stdout.strip():
                 raise Refuse("worktree %s of branch %s is not clean; commit or discard its changes first" % (wt, spec["branch"]))
             sha = tip
+        verify_path_gap(spec, path, sha)
         return sha, path, context_section(spec, path, sha, cfg["limits"]["context_lines"])
     return resolve
 
