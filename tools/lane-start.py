@@ -10,7 +10,7 @@ LANES = os.path.expanduser(os.environ.get("LANES_JSON") or "~/.claude/tools/lane
 def brief(role, doc):
     r = doc["roles"][role]
     common = doc.get("common") or {}
-    out = ["%s: %s" % (doc.get("marker", "atc-role"), role), "model: %s  effort: %s" % (r["model"], r["effort"]),
+    out = ["%s: %s" % (doc.get("marker", "lane-role"), role), "model: %s  effort: %s" % (r["model"], r["effort"]),
            "rulings: " + ", ".join(doc.get("rulings", []) + r.get("rulings", []))]
     out = [x for x in out if x != "rulings: "]
     for title, items in (("Duties", r.get("duties")), ("Escalate to the coordinator", r.get("escalates")),

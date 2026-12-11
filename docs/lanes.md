@@ -97,7 +97,7 @@
 
 - 每个角色的模型、effort、职责、上报事项、要启动和到期重启的监控，以及启动时用的 hook 和工具，都写在一个配置文件里：`LANES_JSON`，默认 `~/.claude/tools/lanes.json`。示例见 `templates/lanes/lanes.example.json`。
 - `tools/lane-start.py <role>` 打印该角色的标准启动说明。协调者只用这份说明启动或替换 lane，所以替换后的会话和原会话启动方式完全一致。
-- 会话的提示里出现 `atc-role: <role>` 一行时，`hooks/role-autoregister.py` 登记角色，并把该角色的启动说明注入会话上下文。
+- 会话的提示里出现 `lane-role: <role>`（标记可用 `ROLE_MARKER` 改） 一行时，`hooks/role-autoregister.py` 登记角色，并把该角色的启动说明注入会话上下文。
 
 ## 切换 Claude 账号之后
 
