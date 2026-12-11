@@ -155,7 +155,7 @@ def shipped(entry):
 def test_run_ships_bundles_and_starts_detached_run(env, capsys):
     env.cl.cmd_run(run_args(env, sibling=["demo-sib@" + env.sib_sha[:7]]))
     log = ssh_log(env)
-    assert all(e["args"][-2] == "n1-alias" and "ConnectTimeout=3" in e["args"] for e in log)
+    assert all(e["args"][-2] == "n1-alias" and "ConnectTimeout=12" in e["args"] for e in log)
     ship = next(e for e in log if "tar -xf -" in e["cmd"])
     files, tf = shipped(ship)
     assert set(files) >= {"task.md", "prompt.txt", "run.sh", "bundles/demo-demo.bundle", "bundles/demo-sib.bundle"}
@@ -189,6 +189,7 @@ def test_run_refuses_when_host_is_full_counting_foreign_codex(env):
     (env.sd / "probe.out").write_text(BASE_PROBE.replace(
         "PS\n", "RUN /Users/node/work/runs/old\nALIVE 1\nPID 7\nEXIT \nPS\n  900  1 05:00 node /x/bin/codex exec --skip-git-repo-check -m other -o /tmp/o.txt -\n"
         "  901  900 05:00 /x/vendor/codex exec --skip-git-repo-check -m other\n"))
+    env.cl.HOST_LOAD_WAIT_S = 0
     with pytest.raises(SystemExit) as exc:
         env.cl.cmd_run(run_args(env))
     assert exc.value.code == 2
@@ -490,12 +491,12 @@ def webapp(env):
     return env
 
 
-def atc_args(env, **kw):
+def webapp_args(env, **kw):
     return run_args(env, repo="webapp", repo_path=None, **kw)
 
 
-def test_atc_run_ships_inputs_rewrites_paths_and_sets_origin_main(webapp):
-    webapp.cl.cmd_run(atc_args(webapp))
+def test_webapp_run_ships_inputs_rewrites_paths_and_sets_origin_main(webapp):
+    webapp.cl.cmd_run(webapp_args(webapp))
     log = ssh_log(webapp)
     files, _ = shipped(next(e for e in log if "tar -xf -" in e["cmd"]))
     assert files["inputs/records.json"] == b"{}"
@@ -509,8 +510,8 @@ def test_atc_run_ships_inputs_rewrites_paths_and_sets_origin_main(webapp):
     assert "swift" not in prompt
 
 
-def test_atc_run_sh_syncs_environment_before_codex_and_demo_does_not(webapp):
-    webapp.cl.cmd_run(atc_args(webapp))
+def test_webapp_run_sh_syncs_environment_before_codex_and_demo_does_not(webapp):
+    webapp.cl.cmd_run(webapp_args(webapp))
     run = shipped(next(e for e in ssh_log(webapp) if "tar -xf -" in e["cmd"]))[0]["run.sh"].decode()
     assert run.index("uv sync --frozen --extra dev --extra structure --extra charts") < run.index("codex exec")
     assert "TEST_PG_REQUIRED=1" in run and 'UV_CACHE_DIR="$NC/cache/uv"' in run and "/src/demo-demo/.venv/bin" in run
@@ -530,7 +531,7 @@ def test_demo_run_ships_no_inputs_and_no_origin_ref(env):
     assert "origin/main" not in next(e for e in log if e["stdin"].startswith(b"set -eu"))["stdin"].decode()
 
 
-def test_atc_sync_failure_ends_run_with_clear_status_and_no_codex(webapp):
+def test_webapp_sync_failure_ends_run_with_clear_status_and_no_codex(webapp):
     root = webapp.tmp / "node"
     rdir = root / "runs" / "t1"
     src = rdir / "src" / "demo-demo"

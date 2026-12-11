@@ -12,6 +12,7 @@ import fcntl
 import fnmatch
 import hashlib
 import importlib.util
+import io
 import json
 import math
 import os
@@ -64,7 +65,7 @@ LIMITS = {
     "verify_timeout_sec": 1200, "verify_gate_sec": 900, "receipt_lines": 40, "hunk_lines": 20, "verify_tail_lines": 8,
     "stat_lines": 12, "context_lines": 400, "line_chars": 200, "no_capacity_wait_sec": 1800,
     "slot_check_sec": 10, "tunnel_wait_sec": 30, "tunnel_margin_sec": 600,
-    "check_repairs": 1, "goal_sentences": 2, "idle_sec": 2700,
+    "check_repairs": 1, "goal_sentences": 2, "idle_sec": 2700, "idle_abort_min": 60, "provider_reason_max_level": 3,
 }
 RUNG_CAPS = ("timeout_sec", "max_turns", "repair_rounds")  # rdispatch.json providers.<name>.limits may lower these for its rungs
 DEFAULT_CONFIG = {
@@ -91,7 +92,7 @@ FINAL = {"accepted", "handback", "refused", "orphaned"}
 LAUNCH_GRACE_SEC = 360  # above codex-local's 300 s ssh cap for the start step
 IDLE_PY = "import os,sys,time;m=[os.path.getmtime(p) for p in sys.argv[1:] if os.path.exists(p)];print(int(time.time()-max(m)) if m else '')"
 STEP_RE = r'^\{"type":"item\.completed","item":\{"id":"[^"]*","type":"(command_execution|file_change|mcp_tool_call|web_search)"'
-SPEC_KEYS = {"repo", "task", "difficulty", "difficulty_reason", "review_round", "design_record", "provider", "fallback_provider", "red_test", "must_not_change", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
+SPEC_KEYS = {"repo", "task", "difficulty", "difficulty_reason", "review_round", "design_record", "provider", "provider_reason", "fallback_provider", "red_test", "must_not_change", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
              "base", "branch", "context", "rulings", "max_diff_lines", "repair_rounds", "max_rungs", "apply", "kind", "wave", "seed_dispatch",
              "item", "dest", "package", "artifacts", "allow_duplicate", "run_checks"}
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$")
@@ -225,6 +226,9 @@ def locked(path: str):
             fcntl.flock(lf, fcntl.LOCK_UN)
 
 
+LOCAL_SSH_ERROR = re.compile(r"No user exists for uid \d+")
+
+
 class Health:
     """Per-node cooldown with doubling backoff, shared by parallel dispatchers through a file lock."""
 
@@ -237,6 +241,8 @@ class Health:
         return ("cooling down until %s (%s)" % (now_iso(until), ent.get("last_error", ""))) if until > self.clock() else None
 
     def fail(self, node: str, kind: str, detail: str) -> None:
+        if LOCAL_SSH_ERROR.search(detail or ""):  # this host failed its own user lookup; the node is fine
+            return
         with locked(self.path):
             st = read_json(self.path, {})
             ent = st.get(node) or {}
@@ -389,10 +395,10 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     design = spec.get("design_record")
     if design is not None and (not isinstance(design, str) or not re.fullmatch(r"task-[A-Za-z0-9._-]{1,80}", design)):
         raise Refuse("spec.design_record must name the design task record (task-...)")
-    if rr is not None and rr >= 2 and design is None:  # a round with a recorded design runs as specified
-        level = max(level, 5 if rr >= 3 else 4)
+    if spec.get("provider") and level <= cfg["limits"]["provider_reason_max_level"] and not (isinstance(spec.get("provider_reason"), str) and spec["provider_reason"].strip()):
+        raise Refuse("spec.provider pins an executor at L%d; leave it unset so the ladder picks, or give spec.provider_reason" % level)
     if spec.get("timeout_sec") is not None:
-        raise Refuse("runs have no time limit (rul-directive-2026-12-08-no-run-time-limits); drop spec.timeout_sec")
+        raise Refuse("runs have no time limit; drop spec.timeout_sec")
     for k in ("timeout_sec", "max_turns", "max_diff_lines", "repair_rounds", "max_rungs"):
         if k in spec and (not isinstance(spec[k], int) or isinstance(spec[k], bool) or spec[k] < 0):
             raise Refuse("spec.%s must be a non-negative integer" % k)
@@ -577,6 +583,17 @@ def check_report(text: Optional[str]) -> Tuple[Optional[Dict[str, Any]], str]:
     return rep, ""
 
 
+def synth_report(spec: Dict[str, Any], res: Dict[str, Any]) -> Dict[str, Any]:
+    """The report rdispatch writes itself from its own checks when the executor left none; pins and open work stay unknown."""
+    rc = res.get("verify_rc")
+    return {"synthesized": True, "reason": "report.json missing or unreadable; every rdispatch check passed on the diff",
+            "changed": [{"file": f, "line": 0, "reason": "from the diff"} for f in res["check"]["files"]],
+            "red": [{"test": r["test"], "base_outcome": r["base"], "evidence_line": "verified by rdispatch"} for r in res.get("red_test") or []],
+            "green": {"cmd": spec["verify_cmd"], "passed": 0, "failed": 0}, "verify_cmd": spec["verify_cmd"], "verify_rc": rc,
+            "verify_tail": res.get("verify_tail") or [], "pins_to_rerecord": [],
+            "not_done": ["executor wrote no report: pins to re-record and open work are unknown"]}
+
+
 # ---------------------------------------------------------------- patch checks
 
 def patch_files(patch: str) -> List[Dict[str, Any]]:
@@ -687,6 +704,12 @@ def compress_error(log: str, limit: int) -> str:
             out.append(s[:240])
     text = "\n".join(out)
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def volatile_free(compressed: str) -> str:
+    """The error text with only run-to-run noise (durations, memory addresses) masked; every other number stays."""
+    s = re.sub(r"0x[0-9a-fA-F]+", "0xH", compressed)
+    return re.sub(r"\b\d+(\.\d+)?s\b|\(\d+:\d\d:\d\d\)", "T", s)
 
 
 def fingerprint(compressed: str) -> str:
@@ -850,6 +873,10 @@ class Provider:
         """Candidate nodes with free slots, best first."""
         return []
 
+    def live_count(self) -> int:
+        """Runs of this provider's slot class live now; the ladder orders a balance group by it."""
+        return 0
+
     def launch(self, att: Dict[str, Any], node: str, body: str, verify_cmd: str, seed: Optional[bytes]) -> Dict[str, Any]:
         raise NotImplementedError
 
@@ -959,6 +986,13 @@ class CodexProvider(Provider):
             return False, "Codex models cache unreadable: %s" % e
         if model not in models:
             return False, "model %s not in the Codex models cache" % model
+        if self.engine == "codex" and hasattr(self.cl, "quota_gate"):  # a spent weekly quota skips Codex rungs; pi rungs still run
+            err = io.StringIO()
+            try:
+                with contextlib.redirect_stderr(err):
+                    self.cl.quota_gate(argparse.Namespace(engine="codex", dry_run=False))
+            except SystemExit:
+                return False, (err.getvalue().strip().splitlines() or ["Codex weekly quota gate closed"])[-1]
         return True, ""
 
     slot_class = "codex"
@@ -1001,6 +1035,16 @@ class CodexProvider(Provider):
             t.join(60)
         return sorted(((n, f) for n, f in out.items() if f > 0), key=lambda kv: (-kv[1], kv[0]))
 
+    def live_count(self) -> int:
+        allow = (self.cfg["providers"].get(self.name) or {}).get("nodes") or []
+        try:
+            self.cl.refresh_hosts()  # records the exits of detached runs, which have no local exit line yet
+            runs, seen = self.cl.host_runs_local(), self.cl.load_host_cache()["hosts"]
+        except (SystemExit, OSError):
+            return 0
+        return sum(1 for h, ms in runs.items() if not allow or h in allow for m in ms if self.cl.run_slot_class(m) == self.slot_class
+                   and not self.cl.same_run_ended(((seen.get(h) or {}).get("runs") or {}).get(m["remote_dir"]) or {}, m.get("pid")))
+
     def _ssh(self, h: Dict[str, Any], script: str, timeout: int = 60, stdin_extra: bytes = b"") -> Any:
         host = h.get("host") or self.fresh("host_cfg", h["node"])
         return self.cl.ssh_run(host, "bash -s", script.encode() + stdin_extra, timeout=timeout)
@@ -1040,8 +1084,8 @@ class CodexProvider(Provider):
                 f.write(seed)
             cmd += ["--seed-patch", sfile]
         env = dict(os.environ, CODEX_HOST_LOAD_WAIT_S=str(self.lim["launch_wait_sec"]), RDISPATCH_ID=att["dispatch"])
-        if self.engine == "pi" and self.pcfg.get("slots_per_node") and "--slot-limit" in run_flags():
-            cmd += ["--slot-limit", str(self.pcfg["slots_per_node"])]
+        if "--slot-limit" in run_flags():  # the launcher's slot wait uses the same per-node limit the scheduler admitted on
+            cmd += ["--slot-limit", str(self.slot_limit(host, node))]
         if "--quotes-checked" in run_flags():  # rdispatch checked its own text for 「」; context slices and logs may quote UI text
             cmd += ["--quotes-checked"]
         if "--gate-only" in run_flags():  # the launch gates refuse before the task record is written, so a refusal leaves none behind
@@ -1114,6 +1158,13 @@ class CodexProvider(Provider):
             "[ -e %s.go ] && echo GO" % g,
             "echo \"STEPS $(grep -cE %s %s/events.jsonl 2>/dev/null)\"" % (shlex.quote(STEP_RE), d),
             "echo \"IDLE $(python3 -c %s %s/events.jsonl %s/pi-events.jsonl 2>/dev/null)\"" % (shlex.quote(IDLE_PY), d, d),
+            # DIFF only when the checkout, base commit and every untracked file read cleanly; no line disables the idle abort for this poll
+            "r=''; for x in %s/src/%s %s/src/*/; do [ -e \"$x/.git\" ] && { r=$x; break; }; done; "
+            "[ -n \"$r\" ] && git -C \"$r\" rev-parse -q --verify %s^{commit} >/dev/null 2>&1 && "
+            "s=$(set -o pipefail; { git -C \"$r\" diff --binary %s && cd \"$r\" && git ls-files -z -o --exclude-standard | sort -z | xargs -0 cksum; } 2>/dev/null | cksum) && "
+            "echo \"DIFF $s\"" % (
+                d, shlex.quote(h["repo_dir"] or "") if h.get("repo_dir") else "__none__", d, shlex.quote(h["base_sha"]), shlex.quote(h["base_sha"])),
+            "true",
         ]) + "\n"
         r = self._ssh(h, script, timeout=30)
         if r.returncode:
@@ -1125,6 +1176,9 @@ class CodexProvider(Provider):
         h["steps"] = int(m.group(1)) if m else h.get("steps", 0)
         m = re.search(r"^IDLE (\d+)", out, re.M)
         h["idle_s"] = int(m.group(1)) if m else None
+        diff = re.search(r"^DIFF (\d+ \d+)$", out, re.M)
+        if diff and diff.group(1) != h.get("diff_sig"):
+            h["diff_sig"], h["diff_at"] = diff.group(1), time.time()
         ex = re.search(r"^EXIT (.*)$", out, re.M)
         line = ex.group(1).strip() if ex else ""
         if "MISSING" in out.split():
@@ -1139,7 +1193,8 @@ class CodexProvider(Provider):
             h["dead"] += 1
             if h["dead"] >= 2:
                 return {"phase": "exited", "steps": h["steps"], "exit_code": None, "exit_line": "ended without an exit-status file"}
-        return {"phase": "running", "steps": h["steps"], "idle_s": h.get("idle_s")}
+        return {"phase": "running", "steps": h["steps"], "idle_s": h.get("idle_s"),
+                "diff_idle_s": time.time() - h["diff_at"] if diff and h.get("diff_at") else 0}
 
     def abort(self, h: Dict[str, Any], reason: str) -> None:
         d, g = h["rdir"], h["gate"]
@@ -1270,6 +1325,45 @@ class Dispatcher:
         st["updated"] = now_iso(self.clock())
         atomic_json(os.path.join(self.run_dir(st["id"]), "state.json"), st)
 
+    def last_dispatch(self, provider: str, scan: int = 60) -> str:
+        """Start time of the newest recent run that used the provider; "" when unknown, which keeps config order."""
+        if not hasattr(self, "_last"):
+            self._last: Dict[str, str] = {}
+            root = os.path.join(self.state_dir, "runs")
+            try:
+                paths = sorted((os.path.join(root, d, "state.json") for d in os.listdir(root)), key=os.path.getmtime, reverse=True)[:scan]
+            except OSError:
+                paths = []
+            for path in paths:
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        st = json.load(f)
+                    for name in {a.get("provider") for a in st.get("attempts") or []}:
+                        self._last[name] = max(self._last.get(name, ""), str(st.get("started") or ""))
+                except (OSError, ValueError, AttributeError):
+                    continue
+        return self._last.get(provider, "")
+
+    def balanced(self, entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Each run of adjacent entries sharing a `balance` group is stable-sorted by its providers' live runs, fewest first, then least recently dispatched."""
+        counts: Dict[str, int] = {}
+        self.__dict__.pop("_last", None)
+
+        def live(e: Dict[str, Any]) -> int:
+            prov = self.providers.get(e["provider"])
+            if e["provider"] not in counts:
+                counts[e["provider"]] = prov.live_count() if prov else 0
+            return counts[e["provider"]]
+        out: List[Dict[str, Any]] = []
+        i = 0
+        while i < len(entries):
+            j = i + 1
+            while entries[i].get("balance") and j < len(entries) and entries[j].get("balance") == entries[i]["balance"]:
+                j += 1
+            out += sorted(entries[i:j], key=lambda e: (live(e), self.last_dispatch(e["provider"]))) if j - i > 1 else entries[i:j]
+            i = j
+        return out
+
     def ladder(self, spec: Dict[str, Any], now: float, task: Optional[str] = None) -> Tuple[List[Dict[str, Any]], List[str]]:
         named = self.cfg["providers"].get(spec.get("provider") or "") or {}
         own = named.get("rungs")
@@ -1283,6 +1377,7 @@ class Dispatcher:
             if share_applies(self.cfg, n, task or spec.get("task") or ""):
                 sh = self.cfg["levels"]["L%d" % n]["share"]
                 lvl = [dict(sh, role="primary")] + [dict(e, role="fallback") for e in lvl]
+            lvl = self.balanced(lvl)
             for e in lvl:
                 key = (e["provider"], e["model"], e["effort"])
                 if key in seen:
@@ -1371,6 +1466,7 @@ class Dispatcher:
         reuse: Optional[str] = None  # task name whose launch started no run; its record is reused, not left open
         i = 0
         last: Dict[str, Any] = {}
+        vfail: Optional[tuple] = None  # (error text without noise, patch hash) of the preceding verify failure of this dispatch
         while i < len(ladder) and rungs < spec["max_rungs"]:
             rung = ladder[i]
             rungs += 1
@@ -1388,7 +1484,8 @@ class Dispatcher:
                        "base_sha": base_sha, "provider": rung["provider"], "model": rung["model"], "effort": rung["effort"], "warmup": rung.pop("warmup", None),
                        "tier": rung["tier"], "repair": repairs + checks, "repair_kind": kind, "error": error, "hint": hint, "started": now_iso(self.clock()),
                        "timeout_sec": rs["timeout_sec"]}
-                res = self.attempt(rs, att, context, seed, st)
+                peers = [e["provider"] for e in ladder[i + 1:] if e["tier"] == rung["tier"] and rung.get("balance") and e.get("balance") == rung["balance"]]
+                res = self.attempt(rs, att, context, seed, st, peers)
                 if res.get("reason") != "no_capacity":
                     reuse = res.get("reuse_task")
                 st.pop("current", None)
@@ -1419,6 +1516,14 @@ class Dispatcher:
                         seed, error, kind = res["patch_bytes"], res["error"], res["reason"]
                         continue
                     return self.final(st, "handback", "%s: %s" % (res["reason"], res["detail"]), start, res)
+                if res["reason"] == "verify" and (res.get("error") or "").strip():
+                    # not the coarse fingerprint: only the same error, numbers and all, points at the spec or environment
+                    cur = (volatile_free(res["error"]), hashlib.sha256(res["patch_bytes"]).hexdigest())
+                    if vfail and vfail[0] == cur[0] and vfail[1] != cur[1]:
+                        return self.final(st, "handback", "verify_same_failure: verify failed identically on two different patches (spec or environment fault): %s" % res["detail"], start, res)
+                    vfail = cur
+                else:
+                    vfail = None
                 if res["reason"] == "verify" and repairs < rs["repair_rounds"]:
                     if prev_fp is not None and res["fingerprint"] == prev_fp:
                         res["note"] = st["attempts"][-1]["note"] = "same error fingerprint twice; repairs stopped"
@@ -1443,7 +1548,7 @@ class Dispatcher:
         return next((j for j in range(i + 1, len(ladder)) if max(ladder[j].get("levels") or [0]) > int(tier[1:])), len(ladder))
 
     def attempt(self, spec: Dict[str, Any], att: Dict[str, Any], context: List[str], seed: Optional[bytes],
-                st: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                st: Optional[Dict[str, Any]] = None, peers: Optional[List[str]] = None) -> Dict[str, Any]:
         prov = self.providers[att["provider"]]
         logdir = os.path.join(self.run_dir(att["dispatch"]), "a%d" % att["n"])
         os.makedirs(logdir, exist_ok=True)
@@ -1456,15 +1561,18 @@ class Dispatcher:
         with open(os.path.join(logdir, "task-body.log"), "w", encoding="utf-8") as f:
             f.write(body)
         cands = prov.nodes(spec["repo"])
-        if not cands:
-            waited = 0.0
-            while not cands and waited < self.lim["no_capacity_wait_sec"]:
-                self.sleep(self.lim["poll_sec"] * 3)
-                waited += self.lim["poll_sec"] * 3
-                cands = prov.nodes(spec["repo"])
-            if not cands:
+        waited = 0.0
+        while not cands:
+            if any(self.providers[q].nodes(spec["repo"]) for q in peers or [] if q in self.providers):
+                res.update(outcome="infra", reason="no_capacity", detail="no usable node; a balance-group peer has one", retry_node=False,
+                           wall=int(self.clock() - t0))
+                return res
+            if waited >= self.lim["no_capacity_wait_sec"]:
                 res.update(outcome="infra", reason="no_capacity", detail="no healthy node", retry_node=False, wall=int(self.clock() - t0))
                 return res
+            self.sleep(self.lim["poll_sec"] * 3)
+            waited += self.lim["poll_sec"] * 3
+            cands = prov.nodes(spec["repo"])
         node = cands[0][0]
         res["node"] = node
         h: Dict[str, Any] = {}
@@ -1485,7 +1593,7 @@ class Dispatcher:
         """Watch a launched run through gate, verify and integrity to its result; `collect` resumes here for a gone dispatcher."""
         logdir = res["logdir"]
         try:
-            aborted = ""
+            aborted, idle_for = "", 0.0
             check: Optional[Dict[str, Any]] = None
             patch = b""
             while True:
@@ -1500,6 +1608,8 @@ class Dispatcher:
                         aborted = "max_turns"
                     elif p["phase"] != "exited" and self.clock() > deadline:
                         aborted = "timeout"
+                    elif p["phase"] == "running" and p.get("diff_idle_s", 0) > 60 * (((self.cfg["providers"].get(res["provider"]) or {}).get("limits") or {}).get("idle_abort_min") or self.lim["idle_abort_min"]):
+                        aborted, idle_for = "idle", p["diff_idle_s"]
                     if aborted and p["phase"] != "exited":
                         prov.abort(h, aborted)
                 if p["phase"] == "gate" and not aborted:
@@ -1523,7 +1633,7 @@ class Dispatcher:
             if aborted:
                 patch = prov.fetch_patch(h)
                 res.update(outcome="fail", reason=aborted, detail="stopped after %s" % (
-                    "%d s" % spec["timeout_sec"] if aborted == "timeout" else "%d tool steps" % spec["max_turns"]))
+                    "%d s" % spec["timeout_sec"] if aborted == "timeout" else "no diff change for %d s" % idle_for if aborted == "idle" else "%d tool steps" % spec["max_turns"]))
                 return self.close_fail(prov, h, res, patch, logdir, t0)
             kind = prov.exit_class(h, p)
             if kind:
@@ -1616,10 +1726,23 @@ class Dispatcher:
             with open(os.path.join(res["logdir"], "report.json"), "w", encoding="utf-8") as f:
                 f.write(text)
         rep, problem = check_report(text)
+        if problem and (text is None or not self.report_parses(text)):
+            rep, problem = synth_report(spec, res), ""  # every check rdispatch runs itself has passed; only the executor's report is absent
+            if text is not None:
+                os.replace(os.path.join(res["logdir"], "report.json"), os.path.join(res["logdir"], "report.executor.json"))
+            with open(os.path.join(res["logdir"], "report.json"), "w", encoding="utf-8") as f:
+                json.dump(rep, f, ensure_ascii=False, indent=1)
         if problem:
             return "report", problem, "%s. Write it in the shape %s." % (problem, REPORT_SHAPE)
         res["report"] = rep
         return None
+
+    @staticmethod
+    def report_parses(text: str) -> bool:
+        try:
+            return isinstance(json.loads(text), dict)
+        except ValueError:
+            return False
 
     def infra(self, prov: Provider, h: Dict[str, Any], res: Dict[str, Any], e: InfraError, t0: float) -> Dict[str, Any]:
         if e.kind == "endpoint" or res.get("collected"):  # the model's server failed, or the dispatcher did: no cooldown, no other node
@@ -1712,8 +1835,8 @@ def receipt(st: Dict[str, Any], res: Optional[Dict[str, Any]], lim: Dict[str, An
     rep = (res or {}).get("report")
     if rep:
         g, ch = rep["green"], rep["changed"]
-        L.append(cut("report: changed %s | green %s %d passed %d failed | pins %s | not done %s"
-                     % (", ".join("%s:%d" % (c["file"], c["line"]) for c in ch[:4]) + (" (+%d)" % (len(ch) - 4) if len(ch) > 4 else "") or "-",
+        L.append(cut("report%s: changed %s | green %s %d passed %d failed | pins %s | not done %s"
+                     % ("=synth" if rep.get("synthesized") else "", ", ".join("%s:%d" % (c["file"], c["line"]) for c in ch[:4]) + (" (+%d)" % (len(ch) - 4) if len(ch) > 4 else "") or "-",
                         ("`%s`" % g["cmd"]) if g["cmd"] else "-", g["passed"], g["failed"], ", ".join(rep["pins_to_rerecord"]) or "-",
                         "; ".join(rep["not_done"]) or "-")))
         for r in rep["red"]:
@@ -2052,6 +2175,15 @@ def cmd_abort(a: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     return cmd_reap(argparse.Namespace(id=a.id), cfg)
 
 
+def _run_dir_gone(prov: Any, h: Dict[str, Any]) -> bool:
+    """True when the node answers but the run's checkout is missing; an unreachable node is False."""
+    try:
+        r = prov._ssh(h, "test -d %s\n" % shlex.quote("%s/src/%s" % (h["rdir"], h["repo_dir"])))
+    except Exception:  # noqa: BLE001 - an unreadable node is down
+        return False
+    return r.returncode == 1
+
+
 def cmd_reap(a: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     """Close dispatches whose dispatcher process is gone: abort the live attempt, keep its patch, retire the run."""
     d = make_dispatcher(cfg)
@@ -2091,6 +2223,9 @@ def cmd_reap(a: argparse.Namespace, cfg: Dict[str, Any]) -> int:
                 failed = failed or outcome.startswith("retire failed")
                 notes.append("%s %s" % (task, outcome))
             except Exception as e:  # noqa: BLE001 - keep reaping the others
+                if isinstance(e, InfraError) and e.kind == "down" and _run_dir_gone(prov, h):
+                    notes.append("run directory gone on %s; nothing live" % h["node"])
+                    continue
                 failed = True
                 notes.append("%s not reaped: %s" % (task, e))
         if failed:
@@ -2098,6 +2233,9 @@ def cmd_reap(a: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             continue
         if st.get("wave_member") and not st.get("wave_ended"):
             note = wave_end(st["spec"])
+            if re.search(r"branch .* is not a member of wave", note):
+                note = ""
+                notes.append("not a wave member (removed)")
             st["wave_ended"] = not note
             notes += [note] if note else []
         st.update(status="orphaned", reason="dispatcher process gone; reaped: %s" % ("; ".join(notes) or "nothing live"), acked=True)
