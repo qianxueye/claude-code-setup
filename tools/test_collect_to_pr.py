@@ -39,7 +39,7 @@ class Env(unittest.TestCase):
         self.list_json = t + "/list.json"
         open(self.list_json, "w").write("[]")
         self.cfg = t + "/cfg.json"
-        open(self.cfg, "w").write(json.dumps({"*": {"pr_text_chinese": True}, "atc": {"queue_record": "task-queue-test"}, "plain": {}}))
+        open(self.cfg, "w").write(json.dumps({"*": {"pr_text_chinese": True}, "demo": {"queue_record": "task-queue-test"}, "plain": {}}))
         self.stub("gh", 'echo "gh $*" >> "$LOG"\n'
                   'case "$1 $2" in "pr view") cat "$PRJSON";; "pr create") cat >"$LOG.body"; echo https://example.test/o/r/pull/77;; "pr list") case "$*" in *--head*) cat "$LISTJSON";; *) cat "$OPENJSON";; esac;; esac')
         self.stub("node-check", 'echo "node $*" >> "$LOG"')
@@ -76,7 +76,7 @@ class Env(unittest.TestCase):
         self.commit("change")
         return git(self.clone, "rev-parse", "HEAD")
 
-    def run_tool(self, *a, stdin=None, repo="atc"):
+    def run_tool(self, *a, stdin=None, repo="demo"):
         return subprocess.run([sys.executable, TOOL, "--repo", repo, *a], cwd=self.clone, env=self.env,
                               capture_output=True, text=True, input=stdin)
 
@@ -108,7 +108,7 @@ class OpeningRuleTests(Env):
     def set_open(self, *prs):
         json.dump(list(prs), open(self.open_json, "w"))
 
-    def new(self, *extra, repo="atc"):
+    def new(self, *extra, repo="demo"):
         return self.run_tool("--branch", "feat", "--new", "--title", "标题", "--body-file", "-", "--tests", "tests/test_a.py", *extra, stdin="正文", repo=repo)
 
     def child(self, parent):
@@ -417,8 +417,8 @@ class CollectTests(Env):
         c = self.calls()
         self.assertIn("pr create", c)
         self.assertIn("--draft", c)
-        self.assertIn("codex retire --repo atc run-1 --reason collected into #77 (%s)" % head[:7], c)
-        self.assertIn("codex retire --repo atc run-2", c)
+        self.assertIn("codex retire --repo demo run-1 --reason collected into #77 (%s)" % head[:7], c)
+        self.assertIn("codex retire --repo demo run-2", c)
         self.assertIn("task-update task-queue-test --replace 5. [run] {pr=new base=main} work item "
                       "5. [run] {pr=#77 base=main} work item", c)
         self.assertIn("#77", r.stdout)

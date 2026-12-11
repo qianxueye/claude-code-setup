@@ -64,7 +64,7 @@ def gate(repo, selector, cwd, flags):
             verdict = match.group(2)
     if verdict is None:
         refuse(f"已拒绝：{repo}#{number} 当前 head {head[:12]} 没有 remote-codex-review 的审查标记。"
-               "规则：受门禁仓库的每个待合并 head 都要有该 App 的审查。等审查发出；超过 30 分钟未到，先查 sp1 的服务状态。")
+               "规则：受门禁仓库的每个待合并 head 都要有该 App 的审查。等审查发出；超过 30 分钟未到，先查审查服务器的服务状态。")
     if verdict == "clean":
         return
     if verdict == "findings":
@@ -79,7 +79,7 @@ def gate(repo, selector, cwd, flags):
                    "规则：每条发现在原线程回复并解决后才能合并。")
         return
     refuse(f"已拒绝：{repo}#{number} head {head[:12]} 的审查标记 verdict={verdict}，审查没有完成。"
-           "规则：等 sp1 重新审查并发出 clean 或 findings 的标记后再合并。")
+           "规则：等审查服务器重新审查并发出 clean 或 findings 的标记后再合并。")
 
 
 def main():

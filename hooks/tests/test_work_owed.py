@@ -314,7 +314,7 @@ def test_each_release_path_is_a_state_the_gate_verifies_itself(env, move, releas
     elif move == "branch-deleted":
         src.tips["fix/301"] = ""
     elif move == "run-started":
-        run_dir(tmp, "301-r2", **{"run-meta.json": {"branch": "fix/301", "started": later.timestamp()}})
+        run_dir(tmp, "301-r2", **{"run-meta.json": {"branch": "fix/301", "started": later.strftime("%Y-%m-%dT%H:%M:%SZ")}})
     if move != "unknown-read":
         src.prs[301] = state
     assert (stop(g, later, S1) is None) is released
@@ -405,7 +405,7 @@ def test_zero_open_prs_is_a_known_state_and_a_failed_gh_read_is_not(env, monkeyp
     assert got["failed"] == [] and [i["id"] for i in got["items"]] == ["branch:fix/a"]  # #102 is not open: the wait is void
     src._prs, gh["rc"] = "unread", 1
     got = src.collect(at("20:00"))
-    assert got["failed"] == ["stale PR check: open PR list unreadable or truncated"] and got["items"] == []  # unknown: the wait on #102 still holds
+    assert got["failed"] == ["stale PR check: open PR list unreadable or truncated", "unpushed branch check: open PR list unreadable"] and got["items"] == []  # unknown: the wait on #102 still holds
 
 
 def test_a_failed_read_keeps_the_previous_items_of_that_collector_marked_unknown(env):
