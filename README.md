@@ -66,6 +66,8 @@
 - `codex-sandbox-deny.py`、`codex-sandbox-deny.txt`：Codex 沙箱不许读的路径清单。
 - `skills/local-agents-run`：告诉 Claude 什么时候、怎么用上面这个工具。
 - `skills/board-coordinator`：协调者循环：每轮填满空闲 worker、并行清理积压，直到看板清空。
+- `skills/dev-workflow-ops`：开发流程文档 `docs/dev-workflow.md` 的第 1 节（派工）、第 6 节（合入）和第 7 节（合并队列），按需加载；文档里只留指向它的一行。
+- `instructions-budget.py`：SessionStart hook（matcher `startup|resume|compact`，示例见 `config/settings.example.json`）。统计每次会话都会加载的指令文字（用户级 `CLAUDE.md` 及其导入、项目 `CLAUDE.md`、`MEMORY.md`），超过预算时输出一行提示，否则不输出。预算由环境变量 `INSTRUCTIONS_BUDGET_CHARS` 设定（默认 48000 个字符，普通配置）。
 
 ### 记录库 `tools/records.py`
 - 只追加的 SQLite 记录库，存裁定、验收、文案、后置项、任务和 Claude 记忆；Markdown 文件由它生成，只读，不要手改。测试：`python3 -m unittest tools/test_records.py tools/test_records_tasks.py`（队列压缩的 3 个测试需要同目录下的看板工具，缺少时跳过）。
