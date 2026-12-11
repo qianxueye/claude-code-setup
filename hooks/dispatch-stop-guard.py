@@ -132,7 +132,47 @@ def stop_reason(payload, now=None):
         reasons.append(_remote_dispatch_reason(payload))
     except Exception as e:  # noqa: BLE001 - the rdispatch gate fails open
         _log("remote dispatch check error %s" % str(e)[:150])
+    try:
+        reasons.append(_snapshot_reason(payload))
+    except Exception as e:  # noqa: BLE001 - the snapshot gate fails open
+        _log("snapshot check error %s" % str(e)[:150])
     return "\n\n".join(r for r in reasons if r) or None
+
+
+def _snapshot_reason(payload):
+    """Coordinator end-of-turn gate: in-flight work the state snapshot does not name; refuses once per distinct set, only when stop_refuse is true."""
+    import hashlib
+    import importlib.util
+    path = os.path.join(HOME, ".claude/tools/session-state.py")
+    sid = payload.get("session_id") or ""
+    if not sid or not os.path.exists(path):
+        return None
+    spec = importlib.util.spec_from_file_location("session_state", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    c = mod.cfg()
+    if c["role"] not in mod.role_of(sid, c):
+        return None
+    items = mod.refusable(mod.check())
+    if not items:
+        return None
+    if c.get("stop_refuse") is not True:
+        _log("would-refuse snapshot session=%s items=%s" % (sid, "; ".join(items)[:300]))
+        return None
+    if payload.get("stop_hook_active"):
+        return None
+    key = hashlib.sha1("|".join(sorted(items)).encode()).hexdigest()[:16]
+    st = _load(STATE, {}) or {}
+    if (st.get("snapshot_block") or {}).get(sid) == key:
+        return None
+    st.setdefault("snapshot_block", {})[sid] = key
+    try:
+        _save(STATE, st)
+    except OSError:
+        pass
+    _log("block session=%s snapshot=%s" % (sid, "; ".join(items)[:300]))
+    return ("State snapshot does not name in-flight work: %s. Before ending this turn, add or update the snapshot items with "
+            "`session-state.py set <n> <text>` (or collect the run); this stop is refused once per distinct set." % "; ".join(items))
 
 
 def _remote_dispatch_reason(payload):

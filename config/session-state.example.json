@@ -1,0 +1,21 @@
+{
+  "_comment": "Plain configuration; copy to ~/.claude/tools/session-state.json or point SESSION_STATE_CONFIG at it. check keys: clone, runs_dir, queue_record and queue_parser (both optional, empty skips queue lines), run_lookback_hours, dirty_grace_min, check_deadline_s, stop_refuse, github_cache_dir (holds snapshot.json and numbers.json), home_repos (repository names that #N refers to).",
+  "record": "task-coordinator-state",
+  "role": "coordinator",
+  "max_body_chars": 6000,
+  "max_items": 40,
+  "max_item_chars": 400,
+  "roles_file": "~/.claude/work-owed/roles.json",
+  "workspace_root": "/path/to/workspace",
+  "clear_hint": "If this session is the coordinator, run: /usr/bin/python3 ~/.claude/tools/session-state.py show",
+  "clone": "~/path/to/repo",
+  "runs_dir": "~/.claude/tools/remote-dispatch/runs",
+  "queue_record": "",
+  "queue_parser": "",
+  "github_cache_dir": "~/.claude/tools/atc-coordinator",
+  "home_repos": [],
+  "run_lookback_hours": 48,
+  "dirty_grace_min": 30,
+  "check_deadline_s": 4,
+  "stop_refuse": true
+}
