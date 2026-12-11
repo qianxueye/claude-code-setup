@@ -256,7 +256,7 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 - `templates/lanes/<role>.md`：每个角色的简报，作为该会话的第一条消息。
 - `tools/lane-register.py`：SessionStart hook。把当前会话登记为角色（角色取自 `--role`、环境变量 `LANE_ROLE` 或标题 `lane: <role>`），原子写入 `roles.json`，保留其他角色；标题从会话记录读取，刚启动的会话可能还没有标题，可靠做法是设 `LANE_ROLE`。`--check` 列出路由引用了但没有登记的角色。`config/settings.example.json` 里有 `SessionStart` 示例。
 - `tools/session-state.py`：协调者状态快照。快照是记录库里的一条 task 记录（`record`），正文为标题行、说明行和编号条目 `N. 文字`。`show` 原样输出；`set N 文字`、`drop N`、`write`（正文从标准输入）经 `records.py task-update --body-file -` 写回，需要环境变量 `RECORDS_ACTOR`。总字符数、条目数、每条字符数任一超过 `max_body_chars`、`max_items`、`max_item_chars`（都是普通配置，默认 6000、40、400）时拒绝写入，退出码 2，正文不变。
-  - `hook`：SessionStart 入口。会话在 `roles_file` 里登记的角色是 `role`，或 `source` 为 `clear`（清屏后会话号变了，角色查不到）时，在第一行加上说明后输出快照；其他角色什么也不输出。出错只向 stderr 写一行并退出 0。Claude Code 对每个 hook 的输出限 10000 字符，上限应低于它。
+  - `hook`：SessionStart 入口。会话在 `roles_file` 里登记的角色是 `role`，时输出快照；`source` 为 `clear`、角色查不到且 `cwd` 等于 `workspace_root` 时只输出一行 `clear_hint`；其他情况什么也不输出。出错只向 stderr 写一行并退出 0。Claude Code 对每个 hook 的输出限 10000 字符，上限应低于它。
   - 配置：`config/session-state.example.json`，复制为 `~/.claude/tools/session-state.json`，或用 `SESSION_STATE_CONFIG` 指定。`config/settings.example.json` 里有 `startup|resume|compact|clear` 的 `SessionStart` 示例。
 - `tools/lane-wind-down.py`：收尾计划，默认 dry run（`--dry-run` 显式写出也可）。列出协调者要停的定时任务和监控、发给每个 lane 的停止消息、恢复记录骨架，并读欠账报告列出仍欠的项。`--apply --resume-file` 才写恢复记录（文件已存在则拒绝，`--overwrite` 才替换）。
 - `templates/lanes/lane-plan.md`：协调者每个项目或阶段提出的 lane 方案模板（中英双语）。

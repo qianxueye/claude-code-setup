@@ -5,5 +5,7 @@
   "max_body_chars": 6000,
   "max_items": 40,
   "max_item_chars": 400,
-  "roles_file": "~/.claude/work-owed/roles.json"
+  "roles_file": "~/.claude/work-owed/roles.json",
+  "workspace_root": "/path/to/workspace",
+  "clear_hint": "If this session is the coordinator, run: /usr/bin/python3 ~/.claude/tools/session-state.py show"
 }

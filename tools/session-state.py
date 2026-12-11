@@ -91,9 +91,12 @@ def hook():
     try:
         c = cfg()
         d = json.load(sys.stdin)
-        if d.get("source") == "clear" or c["role"] in role_of(d.get("session_id"), c):
+        roles = role_of(d.get("session_id"), c)
+        if c["role"] in roles:
             print("Coordinator state snapshot (%s):" % c["record"])
             print(read_body(c["record"]))
+        elif d.get("source") == "clear" and not roles and d.get("cwd") == c["workspace_root"]:
+            print(c["clear_hint"])
     except Exception as ex:
         print("session-state hook: %s: %s" % (type(ex).__name__, str(ex)[:150]), file=sys.stderr)
     return 0
