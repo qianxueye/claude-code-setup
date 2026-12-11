@@ -105,8 +105,22 @@ def redesign_ok(rid: str, pr: int) -> bool:
     return fill(CFG["redesign_cite"]) in p.stdout
 
 
+def report_unanswered(repo: str, n: int) -> None:
+    """Print the PR's unresolved review threads; a read failure prints nothing and never refuses."""
+    q = "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){reviewThreads(first:100){nodes{isResolved path line comments(first:1){nodes{author{login}}}}}}}}"
+    try:
+        o, r = repo.split("/")
+        nodes = json.loads(sh("gh", "api", "graphql", "-f", f"query={q}", "-f", f"o={o}", "-f", f"r={r}", "-F", f"n={n}"))["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
+    except Exception:
+        return
+    open_ = [t for t in nodes if not t["isResolved"]]
+    print(f"pre-push report: PR #{n} has {len(open_)} unresolved review thread(s)" + "".join(
+        f"\n  {t['path']}:{t['line'] or '-'} ({((t['comments']['nodes'] or [{}])[0].get('author') or {}).get('login', '?')})" for t in open_[:10]), file=sys.stderr)
+
+
 def check_pr(n: int, repo: str, sha: str, remote: str) -> int:
     author = CFG["review_author"]
+    report_unanswered(repo, n)
     reviews = [r for page in gh_json(f"repos/{repo}/pulls/{n}/reviews?per_page=100") for r in page]
     heads = set()
     for r in reviews:

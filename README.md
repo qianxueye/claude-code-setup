@@ -322,6 +322,11 @@ EOF
   - `red_test`：pytest 节点 id 的列表，相对仓库根，形如 `tests/test_x.py::test_y`。`verify_cmd` 通过后，同一个验收脚本再跑两遍：在改动后的检出上，每个都必须通过；在基础提交的副本上，只放进补丁里测试文件的改动（`test_*.py`、`*_test.py`、`conftest.py`、`tests/` 或 `test/` 下的文件，以及这些 id 所在的文件），每个都必须以失败结束。结果从 pytest 的 junit XML 读取，error、skipped 和没有收集到的测试都不算失败。副本用 `git read-tree` 和 `git checkout-index` 建在运行的 `$TMPDIR` 下，不登记为 worktree；运行时把副本放在 `PYTHONPATH` 最前面，让它的代码排在已安装的包之前。pytest 命令取配置项 `pytest`（默认 `python3 -m pytest -p no:cacheprovider -q`）。
   - `must_not_change`：路径、目录前缀或 `路径::函数`（类方法写 `类.方法`）的列表。它和白名单一起在验收前检查，补丁碰到任一项就拒绝。`路径::函数` 在派工开始时按基础提交用 `ast` 求出函数的行范围（含装饰器），只有改动的行落在范围内才拒绝；基础提交里没有这个函数时，规格不合格。
 - 每次派工都要求模型在任务文件所在目录写 `report.json`，形如 `{"changed": [{"file", "line", "reason"}], "red": [{"test", "base_outcome", "evidence_line"}], "green": {"cmd", "passed", "failed"}, "pins_to_rerecord": [], "not_done": []}`；没跑测试时 `green` 写空命令和 0。派工器只检查结构和类型，回执打印精简的一行；`last-message.md` 照旧保留。验收已通过、但 `report.json` 缺失或不是 JSON 对象时，派工器不再修复，而是按补丁和验收结果自己写一份最小的 `report.json`（带 `synthesized: true`，`changed` 取自补丁，`pins_to_rerecord` 为空，`not_done` 注明未知），回执的报告行标 `report=synth`；执行方留下的原文改存为 `report.executor.json`。
+- 可选的验收规则，默认都关闭，都是普通配置，示例见 `config/rdispatch.example.json`：
+  - `require_design_record`：`enabled` 为 true 时，有效级别不低于 4 且 `allowed_write_paths` 与 `paths` 重叠的派工必须带 `design_record`，该任务记录的 `State model`、`Invariants`、`Verify` 三节都非空，且 `Verify` 写明测试 id（`路径::名称`）或命令；否则拒绝。
+  - `cheap_verify_first`：`enabled` 为 true 且 `spec.repo` 在 `repos` 里时，验收脚本先运行 `cmd`（仓库的快速检查阶段），失败则不再跑指定的测试；`max_seconds` 是启用它的时长上限（实测值）。
+  - `refuse_added_tests`：`enabled` 为 true 时，补丁新增测试文件或测试函数而规格没有 `test_approval`（批准 id，非空字符串）就拒绝。
+  - `limits.review_round_budget`（默认 2，规格里的 `review_round_budget` 可覆盖）：写进任务说明，执行方在这个审查轮数用完时停手，在 `not_done` 里报告需要重新设计。
 - `goal` 写一句话，细节放进 `steps`。超过 `limits.goal_sentences` 句（默认 2）时规格不合格，拒绝信息写明句数。
 - 「」检查只看主会话自己写的 `goal`、`steps`、`allow_duplicate` 和 `rulings`。local-agents-run 的 `run` 提供 `--quotes-checked` 时，rdispatch 传这个参数，local-agents-run 就不再检查整份任务正文，因为正文里的仓库内容片段和日志可能引用界面文字。
 - 退出码：0 表示通过；3 表示交回主会话；2 表示规格不合格或环境不允许，没有派工。`run --dry-run` 只打印任务正文和模型梯级。
@@ -370,6 +375,7 @@ EOF
 - 轮次：作者登录名等于 `review_author` 且账户类型为 `Bot` 的审查，正文里有 `review_marker` 标记时计一个 head（按该审查的 `commit_id` 去重，标记只用来选中审查），只统计最近一次被接受的重新设计提交之后的 head。同一分支有多个开放 PR 时逐个检查，任一个到上限就拒绝。
 - 重新设计：提交的尾注块（由 git 解析，正文里引用的同样文字不算）里有 `Redesign-Record: <记录 id>`，且 `redesign_check` 接受该记录。同一个记录 id 只重置一次计数；PR 上已有的 id 再次出现不算。计数和已用 id 都只看 PR 自己的提交（不在 `<remote>/<main>` 上的提交），不设条数上限。
 - 放行：没有开放 PR 的分支；轮次未到上限；本次推送里分支自己的新提交都是合并 `<remote>/<main>` 的两父合并提交（重新生成文件、迁移重新编号和哈希固定值要放在这个合并提交里，合并之后再加的提交会被拒绝）。
+- 检查某个 PR 时，`round-gate.py` 先把它未解决的审查线程打印到标准错误（只是报告，读取失败不打印也不拒绝）。
 - 读不到 GitHub 或记录时拒绝推送，稍后重试。需要比较的已审 head 在本地取不到、校验命令启动失败、超时，或退出码既不是 0 也不在 `redesign_reject_exit` 里，都按读不到处理。
 
 在仓库的 pre-push hook 里对每个推送的引用调用一次（hook 从标准输入逐行读到 `<本地引用> <本地 sha> <远程引用> <远程 sha>`，`branch` 取远程引用去掉 `refs/heads/` 后的部分；hook 的第 2 个参数是推送地址，传给第 4 个参数）：

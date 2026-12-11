@@ -66,6 +66,7 @@ LIMITS = {
     "stat_lines": 12, "context_lines": 400, "line_chars": 200, "no_capacity_wait_sec": 1800,
     "slot_check_sec": 10, "tunnel_wait_sec": 30, "tunnel_margin_sec": 600,
     "check_repairs": 1, "goal_sentences": 2, "idle_sec": 2700, "idle_abort_min": 60, "provider_reason_max_level": 3,
+    "review_round_budget": 2,
 }
 RUNG_CAPS = ("timeout_sec", "max_turns", "repair_rounds")  # rdispatch.json providers.<name>.limits may lower these for its rungs
 DEFAULT_CONFIG = {
@@ -82,6 +83,9 @@ DEFAULT_CONFIG = {
         "L5": {"entries": [{"provider": "codex", "model": "gpt-6.2-astra", "effort": "high", "role": "primary"}]},
     },
     "pytest": ["python3", "-m", "pytest", "-p", "no:cacheprovider", "-q"],
+    "require_design_record": {"enabled": False, "paths": []},
+    "cheap_verify_first": {"enabled": False, "repos": [], "max_seconds": 300, "cmd": ""},
+    "refuse_added_tests": {"enabled": False},
     "packages": {"refactor": {"min_difficulty": 4, "require_steps": True}, "slim": {"min_difficulty": 3, "require_steps": True}},
     "providers": {"codex": {"nodes": []}, "deepseek": {"enabled": False, "peak_utc": {"weekdays": [0, 1, 2, 3, 4],
                                                                                         "ranges": ["01:00-04:00", "06:00-10:00"]}}},
@@ -94,7 +98,7 @@ IDLE_PY = "import os,sys,time;m=[os.path.getmtime(p) for p in sys.argv[1:] if os
 STEP_RE = r'^\{"type":"item\.completed","item":\{"id":"[^"]*","type":"(command_execution|file_change|mcp_tool_call|web_search)"'
 SPEC_KEYS = {"repo", "task", "difficulty", "difficulty_reason", "review_round", "design_record", "provider", "provider_reason", "fallback_provider", "red_test", "must_not_change", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
              "base", "branch", "context", "rulings", "max_diff_lines", "repair_rounds", "max_rungs", "apply", "kind", "wave", "seed_dispatch",
-             "item", "dest", "package", "artifacts", "allow_duplicate", "run_checks"}
+             "item", "dest", "package", "artifacts", "allow_duplicate", "run_checks", "review_round_budget", "test_approval"}
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$")
 # The red-test check's files on the node, below the run directory; $TMPDIR is the run's tmp directory there.
 RED_DIR = "tmp/rdispatch-red"
@@ -322,6 +326,29 @@ def wave_end(spec: Dict[str, Any]) -> str:
     return "wave mark failed (%s); next: wave.py mark %s --branch %s --ended" % (err, spec["wave"], shlex.quote(spec["branch"])) if err else ""
 
 
+DESIGN_SECTIONS = ("State model", "Invariants", "Verify")
+
+
+def design_record_gap(rid: str) -> str:
+    """Why task record rid is not a design record (empty when it is): State model, Invariants and Verify are non-empty and Verify names a test id or CLI."""
+    try:
+        r = subprocess.run([PY, os.path.expanduser("~/.claude/tools/records.py"), "get", rid], capture_output=True, text=True, timeout=60,
+                           env=dict(os.environ, RECORDS_ACTOR=os.environ.get("RECORDS_ACTOR") or "rdispatch"))
+        body = str((json.loads(r.stdout).get("data") or {}).get("body") or "") if r.returncode == 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        body = None
+    if body is None:
+        return "record %s does not exist or cannot be read" % rid
+    heads = [(m.start(), m.end(), m.group(1)) for m in re.finditer(r"^\s*(%s)\s*:?\s*$" % "|".join(DESIGN_SECTIONS), body, re.M)]
+    text = {h[2]: body[h[1]:(heads[i + 1][0] if i + 1 < len(heads) else len(body))].strip() for i, h in enumerate(heads)}
+    empty = [x for x in DESIGN_SECTIONS if not text.get(x)]
+    if empty:
+        return "record %s lacks non-empty section(s): %s" % (rid, ", ".join(empty))
+    if not re.search(r"\S+\.py::\S+|[\w./-]+\.(?:py|sh)\s+[\w-]+", text["Verify"]):
+        return "record %s: its Verify section names no test id (path::name) or CLI command" % rid
+    return ""
+
+
 def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(spec, dict):
         raise Refuse("spec must be one JSON object on stdin")
@@ -395,6 +422,18 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     design = spec.get("design_record")
     if design is not None and (not isinstance(design, str) or not re.fullmatch(r"task-[A-Za-z0-9._-]{1,80}", design)):
         raise Refuse("spec.design_record must name the design task record (task-...)")
+    rdr = cfg.get("require_design_record") or {}
+    if rdr.get("enabled") and level >= 4:
+        hit = touches_paths(paths, list(rdr.get("paths") or []))
+        gap = (design_record_gap(design) if design else "spec.design_record is not set") if hit else ""
+        if hit and gap:
+            raise Refuse("difficulty L%d touching a path of require_design_record.paths (%s) needs spec.design_record: %s" % (level, hit[0], gap))
+    rb = spec.get("review_round_budget")
+    if rb is not None and (not isinstance(rb, int) or isinstance(rb, bool) or rb < 1):
+        raise Refuse("spec.review_round_budget must be a positive integer")
+    ta = spec.get("test_approval")
+    if ta is not None and (not isinstance(ta, str) or not ta.strip()):
+        raise Refuse("spec.test_approval must be the approval id, a non-empty string")
     if spec.get("provider") and level <= cfg["limits"]["provider_reason_max_level"] and not (isinstance(spec.get("provider_reason"), str) and spec["provider_reason"].strip()):
         raise Refuse("spec.provider pins an executor at L%d; leave it unset so the ladder picks, or give spec.provider_reason" % level)
     if spec.get("timeout_sec") is not None:
@@ -426,6 +465,7 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     out.setdefault("apply", True)
     if not isinstance(out["apply"], bool):
         raise Refuse("spec.apply must be true or false")
+    out.setdefault("review_round_budget", lim["review_round_budget"])
     out.setdefault("run_checks", True)
     if not isinstance(out["run_checks"], bool):
         raise Refuse("spec.run_checks must be true or false")
@@ -510,8 +550,13 @@ def guard_hits(files: List[Dict[str, Any]], guard: List[Dict[str, Any]]) -> List
 
 def verify_script(spec: Dict[str, Any], cfg: Dict[str, Any], base_sha: str) -> str:
     """The verify file's body: verify_cmd, then with red_test the green run on the checkout and the red run on a base copy that has only the test-file hunks."""
+    cv = cfg.get("cheap_verify_first") or {}
+    first = ""
+    if cv.get("enabled") and cv.get("cmd") and spec.get("repo") in (cv.get("repos") or []):
+        first = ('C="$TMPDIR/rdispatch-cheap.log"; { %s; } > "$C" 2>&1 || { echo "cheap phase failed: %s"; tail -n 40 "$C"; exit 1; }\n'
+                 % (cv["cmd"], cv["cmd"].replace('"', "'")))
     if not spec.get("red_test"):
-        return spec["verify_cmd"]
+        return first + spec["verify_cmd"]
     q = shlex.quote
     ids = " ".join(q(i) for i in spec["red_test"])
     py = " ".join(q(x) for x in cfg["pytest"])
@@ -519,7 +564,7 @@ def verify_script(spec: Dict[str, Any], cfg: Dict[str, Any], base_sha: str) -> s
     return "\n".join([
         'R="$TMPDIR/rdispatch-red"; rm -rf "$R"; mkdir -p "$R"',
         "(",
-        spec["verify_cmd"],
+        first + spec["verify_cmd"],
         ")",
         'rc=$?; echo "$rc" > "$R/verify.rc"; [ "$rc" = 0 ] || exit "$rc"',
         "git add -N . >/dev/null 2>&1",
@@ -605,7 +650,7 @@ def patch_files(patch: str) -> List[Dict[str, Any]]:
         if line.startswith("diff --git "):
             m = re.match(r'^diff --git "?a/(.+?)"? "?b/(.+?)"?$', line)
             cur = {"paths": [m.group(1), m.group(2)] if m else [line[11:]], "add": 0, "del": 0, "binary": False, "lines": [],
-                   "quoted": '"' in line[11:]}
+                   "quoted": '"' in line[11:], "new": False}
             files.append(cur)
             in_hunk = False
             continue
@@ -618,6 +663,7 @@ def patch_files(patch: str) -> List[Dict[str, Any]]:
             if m:
                 cur["paths"].append(m.group(1))
                 cur["quoted"] = cur["quoted"] or m.group(1).startswith('"')
+            cur["new"] = cur["new"] or line.startswith("new file mode")
             if line.startswith("GIT binary patch") or line.startswith("Binary files"):
                 cur["binary"] = True
             continue
@@ -644,14 +690,39 @@ def path_allowed(path: str, patterns: List[str]) -> bool:
     return False
 
 
-def check_patch(patch: str, allowed: List[str], max_lines: int, guard: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+def is_test_path(path: str) -> bool:
+    """Whether path matches a TEST_PATHSPECS glob (`**/` any directories, `/**` anything below, `*` within a name)."""
+    for g in TEST_PATHSPECS:
+        rx = re.escape(g[len(":(glob)"):]).replace(r"\*\*/", "(?:.*/)?").replace(r"/\*\*", "/.*").replace(r"\*", "[^/]*")
+        if re.fullmatch(rx, path):
+            return True
+    return False
+
+
+def added_tests(files: List[Dict[str, Any]]) -> List[str]:
+    """Added test files, and test functions added to a test file (a def test_ name not also removed in that file)."""
+    out = []
+    for f in files:
+        path = f["paths"][-1]
+        if not is_test_path(path):
+            continue
+        if f["new"]:
+            out.append(path)
+            continue
+        defs = {k: {m.group(1) for l in f["lines"] if l.startswith(k) for m in [re.match(r"^.\s*(?:async\s+)?def\s+(test\w*)", l)] if m} for k in "+-"}
+        out += ["%s::%s" % (path, n) for n in sorted(defs["+"] - defs["-"])]
+    return out
+
+
+def check_patch(patch: str, allowed: List[str], max_lines: int, guard: Optional[List[Dict[str, Any]]] = None, refuse_tests: bool = False) -> Dict[str, Any]:
     files = patch_files(patch)
     changed = sorted({p for f in files for p in f["paths"]})
     quoted = {p for f in files if f["quoted"] for p in f["paths"]}  # git C-quoted the name: its exact bytes are unknown here
     outside = [p for p in changed if p in quoted or not path_allowed(p, allowed)]
     size = sum(f["add"] + f["del"] for f in files)
     res = {"files": changed, "outside": outside, "size": size, "add": sum(f["add"] for f in files),
-           "del": sum(f["del"] for f in files), "ok": True, "reason": "", "guarded": guard_hits(files, guard or [])}
+           "del": sum(f["del"] for f in files), "ok": True, "reason": "", "guarded": guard_hits(files, guard or []),
+           "added_tests": added_tests(files) if refuse_tests else []}
     if not files:
         res.update(ok=False, reason="empty")
     elif outside:
@@ -660,6 +731,8 @@ def check_patch(patch: str, allowed: List[str], max_lines: int, guard: Optional[
         res.update(ok=False, reason="must_not_change")
     elif size > max_lines:
         res.update(ok=False, reason="diff_cap")
+    elif res["added_tests"]:
+        res.update(ok=False, reason="added_test")
     return res
 
 
@@ -675,6 +748,13 @@ def _may_meet(x: str, y: str) -> bool:
         return px.startswith(py) or py.startswith(px)  # a plain entry also covers everything below it
     sx, sy = wild.split(x)[-1], wild.split(y)[-1]
     return (px.startswith(py) or py.startswith(px)) and (sx.endswith(sy) or sy.endswith(sx))
+
+
+def touches_paths(allowed: List[str], patterns: List[str]) -> List[str]:
+    """Allowed entries that can change a file under patterns; a plain entry hits only when a pattern covers it or lies below it."""
+    wild = re.compile(r"[*?\[]")
+    return ["%s ~ %s" % (a, p) for a in allowed for p in patterns if
+            (_may_meet(a, p) if wild.search(a) else path_allowed(a, [p]) or wild.split(p, 1)[0].startswith(a.rstrip("/") + "/"))]
 
 
 def paths_overlap(a: List[str], b: List[str]) -> List[str]:
@@ -836,7 +916,9 @@ def task_body(spec: Dict[str, Any], att: Dict[str, Any], context: List[str]) -> 
              "The dispatcher runs the acceptance command after you exit."]), "",
           "## Limits",
           "%sThe diff may have at most %d changed lines. Leave the changes uncommitted in the working tree." % (
-              limit_clause(spec), spec["max_diff_lines"]), ""]
+              limit_clause(spec), spec["max_diff_lines"]),
+          "Review-round budget: %d reviewed heads. At that budget stop, change nothing more and report in not_done that the redesign packet is due "
+          "(workflow section 5)." % spec.get("review_round_budget", LIMITS["review_round_budget"]), ""]
     L += context
     if spec.get("seed_dispatch") and not att.get("error"):
         L += ["## Starting point", "This checkout already holds the change that dispatch %s made for this goal. Run the acceptance command first; "
@@ -955,6 +1037,7 @@ class CodexProvider(Provider):
     """Codex models on the build nodes through local-agents-run.py (subprocess for run/report/retire, imported helpers for probes)."""
     name = "codex"
     engine = "codex"
+    runs_memo: Dict[str, Any] = {}  # one read of the local run list per ladder; Dispatcher.ladder clears it
 
     def __init__(self, cfg: Dict[str, Any], health: Health, logdir_of: Callable[[Dict[str, Any]], str]):
         self.cfg, self.health, self.logdir_of = cfg, health, logdir_of
@@ -1039,7 +1122,9 @@ class CodexProvider(Provider):
         allow = (self.cfg["providers"].get(self.name) or {}).get("nodes") or []
         try:
             self.cl.refresh_hosts()  # records the exits of detached runs, which have no local exit line yet
-            runs, seen = self.cl.host_runs_local(), self.cl.load_host_cache()["hosts"]
+            if "runs" not in CodexProvider.runs_memo:
+                CodexProvider.runs_memo["runs"] = self.cl.host_runs_local()
+            runs, seen = CodexProvider.runs_memo["runs"], self.cl.load_host_cache()["hosts"]
         except (SystemExit, OSError):
             return 0
         return sum(1 for h, ms in runs.items() if not allow or h in allow for m in ms if self.cl.run_slot_class(m) == self.slot_class
@@ -1365,6 +1450,7 @@ class Dispatcher:
         return out
 
     def ladder(self, spec: Dict[str, Any], now: float, task: Optional[str] = None) -> Tuple[List[Dict[str, Any]], List[str]]:
+        CodexProvider.runs_memo.clear()
         named = self.cfg["providers"].get(spec.get("provider") or "") or {}
         own = named.get("rungs")
         # spec.fallback_provider: a trial provider whose rungs follow the named one's, so its outage moves the work there
@@ -1650,6 +1736,7 @@ class Dispatcher:
                 detail = {"empty": "made no change",
                           "path_violation": "changed %s outside the allowed paths" % ", ".join(check["outside"][:3]),
                           "must_not_change": "touched must_not_change %s" % ", ".join(check["guarded"][:3]),
+                          "added_test": "added test(s) %s without spec.test_approval" % ", ".join(check["added_tests"][:3]),
                           "diff_cap": "diff of %d lines exceeds the cap of %d" % (check["size"], spec["max_diff_lines"])}[check["reason"]]
                 res.update(outcome="fail", reason=check["reason"], detail=detail)
                 return self.close_fail(prov, h, res, patch, logdir, t0)
@@ -1690,7 +1777,8 @@ class Dispatcher:
             return self.infra(prov, h, res, e, t0)
 
     def check(self, spec: Dict[str, Any], patch: bytes) -> Dict[str, Any]:
-        return check_patch(patch.decode("utf-8", "replace"), spec["allowed_write_paths"], spec["max_diff_lines"], spec.get("guard"))
+        refuse = bool((self.cfg.get("refuse_added_tests") or {}).get("enabled")) and not spec.get("test_approval")
+        return check_patch(patch.decode("utf-8", "replace"), spec["allowed_write_paths"], spec["max_diff_lines"], spec.get("guard"), refuse)
 
     def red_check(self, prov: Provider, h: Dict[str, Any], spec: Dict[str, Any], res: Dict[str, Any]) -> Dict[str, Any]:
         """The red_test outcomes the verify script left: per id on the change (green) and on the base copy (red)."""
