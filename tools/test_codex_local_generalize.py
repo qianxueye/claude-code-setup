@@ -35,7 +35,7 @@ def args(**kw):
     return argparse.Namespace(**values)
 
 
-def test_atc_report_golden_unchanged(cl, tmp_path, monkeypatch, capsys):
+def test_webapp_report_golden_unchanged(cl, tmp_path, monkeypatch, capsys):
     home = tmp_path / "home"
     task = home / "fixture"
     task.mkdir(parents=True)
