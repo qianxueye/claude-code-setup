@@ -28,6 +28,7 @@ from pathlib import PurePosixPath
 from typing import Any, Callable, Dict, Iterator, List, NoReturn, Optional, Tuple
 
 Cfg = Dict[str, Any]
+PREV_RE = re.compile(r"\.prev-\d{6}$")  # the set-aside name `run` suggests for an occupied task dir
 REGISTRY_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "codex-local.repos.json")
 STRUCTURE_RULES_LOG = "structure-rules.log"
 MODELS_CACHE = os.path.expanduser("~/.codex/models_cache.json")
@@ -1391,7 +1392,7 @@ def effective_owner(tdir: str, meta: Cfg) -> str:
     """Owner of a run: the first line of CLAIMED, else run-meta's owner."""
     try:
         with open(os.path.join(tdir, "CLAIMED"), encoding="utf-8") as f:
-            claim = (f.read().split() or [""])[0]
+            claim = f.readline().strip()
     except OSError:
         claim = ""
     return claim or meta.get("owner") or ""
@@ -1597,6 +1598,8 @@ def _clean_ended_work(cfg: Cfg, tdir: str, meta: Cfg, now: Optional[float]) -> N
             return
         if not keep_node_files(h, rdir, tdir):
             return
+        if st["exit"] and not same_run_ended((load_host_cache()["hosts"].get(host) or {}).get("runs", {}).get(rdir) or {}, st["pid"]):
+            report_run("end", meta, state=ended_state(st["exit"]))  # the poll that would report it never sees a deleted dir
         quoted = shlex.quote(rdir)  # the deleting shell rechecks the directory owner and the process table
         cmd = f"""set -efu
 d={quoted}
@@ -2364,7 +2367,7 @@ def status_runs(now: float, running: List[Dict[str, str]], active_only: bool,
             continue
         for task in names:
             tdir = os.path.join(cfg["home"], task)
-            if not TASK_RE.match(task) or ".prev-" in task or not os.path.isdir(tdir):
+            if not TASK_RE.match(task) or PREV_RE.search(task) or not os.path.isdir(tdir):
                 continue
             act = [r for r in running if (r["repo"], r["task"]) == (repo, task)]
             ev = os.path.join(tdir, "events.jsonl")
@@ -3607,7 +3610,7 @@ def host_runs_local() -> Dict[str, List[Dict[str, Any]]]:
             continue
         for task in names:
             tdir = os.path.join(cfg["home"], task)
-            if not TASK_RE.match(task) or ".prev-" in task or not os.path.isfile(os.path.join(tdir, "run-meta.json")):
+            if not TASK_RE.match(task) or PREV_RE.search(task) or not os.path.isfile(os.path.join(tdir, "run-meta.json")):
                 continue
             meta = load_meta(tdir)
             if not meta.get("host") or not meta.get("remote_dir") or meta.get("remote_cleaned"):
@@ -3976,7 +3979,7 @@ def _ended_unclaimed_runs(cfg: Cfg, repo: str, since_h: float) -> List[Tuple[str
     cutoff = time.time() - since_h * 3600
     for task in sorted(os.listdir(cfg["home"])):
         tdir = os.path.join(cfg["home"], task)
-        if ".prev-" in task or any(os.path.exists(os.path.join(tdir, m)) for m in RUN_MARKERS):
+        if PREV_RE.search(task) or any(os.path.exists(os.path.join(tdir, m)) for m in RUN_MARKERS):
             continue
         meta = load_meta(tdir)
         try:
