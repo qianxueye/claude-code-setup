@@ -1,0 +1,9 @@
+{
+  "_comment": "Plain configuration; copy to ~/.claude/tools/session-state.json or point SESSION_STATE_CONFIG at it.",
+  "record": "task-coordinator-state",
+  "role": "coordinator",
+  "max_body_chars": 6000,
+  "max_items": 40,
+  "max_item_chars": 400,
+  "roles_file": "~/.claude/work-owed/roles.json"
+}
