@@ -24,6 +24,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import uuid
 from pathlib import PurePosixPath
 from typing import Any, Callable, Dict, Iterator, List, NoReturn, Optional, Tuple
 
@@ -937,6 +938,7 @@ def cmd_run(a: argparse.Namespace) -> None:
                 "engine": getattr(a, "engine", "codex"), "effort": a.effort, "mode": mode, "stall_sec": a.stall_sec or 1800, "cmd": shown,
                 "claude_session": os.environ.get("CLAUDE_CODE_SESSION_ID", ""), "owner": run_owner(a),
                 "started": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        meta.update(dispatch_meta(a))
         if cfg.get("_generic"):
             meta.update(repo_path=cfg["repo"], kind=kind)
         with open(os.path.join(tdir, "run-meta.json"), "w", encoding="utf-8") as f:
@@ -944,7 +946,7 @@ def cmd_run(a: argparse.Namespace) -> None:
         print("start %s: %s %s on %s, slot %d/%d, log %s" % (a.task, a.model, a.effort, a.branch, len(runs) + 1, SLOTS, log))
         sys.stdout.flush()
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, **env_add))
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=launch_env(env_add, meta))
         except OSError as e:
             die("cannot start %s (%s); next: check that the launcher exists and is executable" % (cmd[0], e))
         report_run("start", meta, state="running", pid=proc.pid)
@@ -3049,7 +3051,8 @@ def verify_gate_lines(h: Cfg, a: argparse.Namespace, home: str, src: str) -> Lis
     ]
 
 
-def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: str) -> str:
+def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: str,
+               child_env: Optional[Dict[str, str]] = None) -> str:
     """The detached launcher: exports, stall watchdog around codex, then the exit-status file."""
     src = "%s/src/%s" % (rdir, repo_dir)
     webapp = a.repo == "webapp"
@@ -3065,8 +3068,10 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     L += ['export TMPDIR="$D/tmp" GIT_TERMINAL_PROMPT=0 GH_TOKEN= GITHUB_TOKEN= RECORDS_ACTOR=%s' % shlex.quote("codex-" + a.task),
           "export GIT_CONFIG_COUNT=3 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false GIT_CONFIG_KEY_1=user.name "
           "GIT_CONFIG_VALUE_1=%s GIT_CONFIG_KEY_2=user.email GIT_CONFIG_VALUE_2=noreply@openai.com"
-          % shlex.quote("codex (%s) via %s" % (a.model, a.host)),
-          "mkdir -p \"$D/tmp\"", "cd %s" % shlex.quote(src)]
+          % shlex.quote("codex (%s) via %s" % (a.model, a.host))]
+    if child_env:  # parent = the dispatch run on this machine; the node's collector names the child run itself
+        L.append("export " + " ".join("%s=%s" % (k, shlex.quote(v)) for k, v in sorted(child_env.items())))
+    L += ["mkdir -p \"$D/tmp\"", "cd %s" % shlex.quote(src)]
     web = webapp and bool(getattr(a, "web", False))
     if webapp:
         L += webapp_env_lines(a.task, src)
@@ -3307,7 +3312,8 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
         preamble = host_prompt(cfg, a.host, rdir, repo_dir, webapp, bool(merge_sha))
         gate = assemble_run_prompt(cfg, base_sha, tdir, rdir, preamble)
         prompt = gate[1] if gate else preamble
-        script = run_script(h, a, home, rdir, repo_dir)
+        dmeta = dispatch_meta(a)
+        script = run_script(h, a, home, rdir, repo_dir, child_env=child_run_env(dmeta))
         require_stall_watch_text(script)
         import tempfile
         with tempfile.TemporaryDirectory(prefix="local-agents-run-bundles-") as tmp:
@@ -3338,6 +3344,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
                 "repo_dir": repo_dir, "pid": None, "siblings": ["%s@%s" % (n, s) for n, _, s in sibs],
                 "cmd": "run --host %s" % a.host, "claude_session": os.environ.get("CLAUDE_CODE_SESSION_ID", ""),
                 "owner": run_owner(a), "started": started}
+        meta.update(dmeta)
         if requested_sha != base_sha:
             meta["requested_base_sha"] = requested_sha
         if merge_sha:
@@ -3562,11 +3569,80 @@ def save_meta(tdir: str, meta: Dict[str, Any]) -> None:
 INFLIGHT_EVENTS = os.environ.get("INFLIGHT_EVENTS_DIR") or os.path.expanduser("~/.cache/inflight/events")
 
 
+COLLECTOR_URL = "http://127.0.0.1:4777"  # agent-collector daemon on this machine; AGENT_COLLECTOR_URL overrides
+CHILD_ENV_KEYS = ("AGENT_RUN_ID", "AGENT_PARENT_RUN_ID", "AGENT_LABELS")  # the dispatching session's own; a child never inherits them
+LABEL_BAD_RE = re.compile(r"[^A-Za-z0-9_.:/@+-]")
+
+
+def run_id_part(s: str) -> str:
+    return s.replace("%", "%25").replace(":", "%3A")
+
+
+def collector_run_id(source: str, session_id: str, host: Optional[str] = None) -> str:
+    """The run id agent-collector builds: escape(source):escape(host):escape(session_id); host defaults to the collector's default."""
+    host = socket.gethostname().split(".")[0] if host is None else host
+    return ":".join(run_id_part(p) for p in (source, host, session_id))
+
+
+def dispatch_run_id(dispatch_id: str) -> str:
+    """This dispatch's run id: asked from the local collector (0.5 s), else computed with the collector's rule."""
+    try:
+        import urllib.parse
+        import urllib.request
+        base = (os.environ.get("AGENT_COLLECTOR_URL") or COLLECTOR_URL).rstrip("/")
+        url = base + "/v1/run-id?" + urllib.parse.urlencode({"source": "dispatch", "session_id": dispatch_id})
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=0.5) as r:
+            rid = json.loads(r.read(65536).decode("utf-8")).get("run_id")
+        if isinstance(rid, str) and rid:
+            return rid
+    except Exception:
+        pass
+    return collector_run_id("dispatch", dispatch_id)
+
+
+def dispatch_labels(engine: Any, effort: Any, task: Any) -> str:
+    """AGENT_LABELS for the child: engine, effort and task, each value cut to the collector's value pattern."""
+    parts = []
+    for k, v in (("engine", engine), ("effort", effort), ("task", task)):
+        v = LABEL_BAD_RE.sub("-", "" if v is None else str(v))[:32]
+        if v:
+            parts.append("%s=%s" % (k, v))
+    return ",".join(parts)
+
+
+def dispatch_meta(a: argparse.Namespace) -> Dict[str, str]:
+    """run-meta fields that link this dispatch on an agent-collector board; later report_run calls reuse them."""
+    return {"dispatch_id": uuid.uuid4().hex, "parent_run_id": os.environ.get("AGENT_RUN_ID", ""),
+            "labels": dispatch_labels(getattr(a, "engine", "codex"), getattr(a, "effort", ""), getattr(a, "task", ""))}
+
+
+def child_run_env(meta: Dict[str, Any]) -> Dict[str, str]:
+    """AGENT_PARENT_RUN_ID (the dispatch run) and AGENT_LABELS for the dispatched agent; empty on any failure."""
+    out: Dict[str, str] = {}
+    try:
+        if meta.get("dispatch_id"):
+            out["AGENT_PARENT_RUN_ID"] = dispatch_run_id(meta["dispatch_id"])
+        if meta.get("labels"):
+            out["AGENT_LABELS"] = meta["labels"]
+    except Exception:
+        pass
+    return out
+
+
+def launch_env(env_add: Dict[str, str], meta: Dict[str, Any]) -> Dict[str, str]:
+    """Environment of a local launch: ours minus the dispatching session's run ids and labels, plus env_add and the child link."""
+    env = {k: v for k, v in os.environ.items() if k not in CHILD_ENV_KEYS}
+    env.update(env_add)
+    env.update(child_run_env(meta))
+    return env
+
+
 def report_run(kind: str, meta: Dict[str, Any], **fields: Any) -> None:
     """Hand a run's start or end to the inflight board's uploader; never fails or delays the dispatch."""
     try:
         at = datetime.datetime.now(datetime.timezone.utc)
         run = {k: meta.get(k) for k in ("repo", "task", "branch", "wt", "model", "engine", "effort", "base", "host", "remote_dir", "pid", "started")}
+        run.update({k: meta[k] for k in ("dispatch_id", "claude_session", "parent_run_id", "labels") if meta.get(k)})
         if kind == "end" and "elapsed_s" not in fields:
             with contextlib.suppress(ValueError):
                 fields["elapsed_s"] = int(at.timestamp()) - calendar.timegm(time.strptime(meta.get("started") or "", "%Y-%m-%dT%H:%M:%SZ"))
