@@ -97,6 +97,11 @@ Every brief states:
 - Before sending a red-check fix, read the review of the same head and put its findings into that push. [manual]
 - Delete review-bot comments that are only quota notices; never delete a finding, a status summary or a human comment. [manual]
 - Where a repository has no remote reviewer, the overlay names the local review; the reviewer reads only the diff and reuses the implementer's test evidence. [manual]
+- Round cap: a PR reviewed on `max_rounds` (default 3, plain configuration) or more heads since its last redesign gets no further fix round. The lane sends the coordinator a redesign packet: the requirement (issue, rulings and deferred items), all findings clustered by mechanism, the stable part that could merge alone, and the state each mechanism carries with the root of each cluster. The coordinator writes a redesign record; the implementing commit carries `Redesign-Record: <id>`. [round-gate.py pre-push hook]
+  - Each record id resets the count once; a reused trailer does not.
+  - A push that only merges the default branch passes, and only the branch's own commits are checked: regeneration, re-chains and pins belong inside that merge commit, and a commit after the merge is refused.
+  - A precheck or CI failure on a PR past the cap gets a coordinator "gate-only fix" record, not a review round.
+  - Rebuilding from the default branch and closing the old PR is a valid redesign; old branches stay as reference until their replacements merge.
 
 ## 6. Land
 

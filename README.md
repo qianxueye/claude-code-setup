@@ -45,11 +45,16 @@
   - 退出码 0；用法或 git 错误为 2；读不出的分支只报告，不中断。示例：`python3 ~/.claude/tools/conflict-matrix.py --open-prs --exclude 'uv.lock'`。
 - `work-owed-watch.py`、`work_sources/gh_queue.py`：欠账守卫的报告生成器和一个示例工作来源（`gh` 加队列文件）。
 - `wave.py`：wave 的分拣、集成、验证和状态，见下文「Wave」。`rdispatch.py run` 的规格带 `wave` 时，把分支登记为成员。
+- `round-gate.py`：pre-push 时检查审查轮次上限，见下文「审查轮次上限」。
 - `codex-stall-watch.py`：Codex 卡住时发现并处理。
 - `pi-exec.py`：节点上代替 `codex exec` 运行 pi，用于 Codex 以外的模型，见下文「pi 节点」。
 - `rdispatch.py`：远程派工的统一入口，包在 `codex-local.py run --host` 外面，自己做验收，只交回一张简短回执，见下文「远程派工 rdispatch」。
 - `node-check.py`：在空闲的构建节点上跑定向测试、预检和前端检查。节点名用 `NODE_CHECK_NODES`（逗号分隔）、本机名用 `NODE_CHECK_LOCAL` 设定。检查不按耗时停止，`--timeout` 会被拒绝；只有进程树连续 `--stall-sec` 秒（默认 1800）既没有输出又没有 CPU 时才停止，退出码 124，结论为 `STALLED`（未验证，不算红）。测试：`python3 -m pytest -q tools/test_node_check_stall.py`。
   - 每次运行在同步前清理该节点的工作目录：删除闲置超过 `NODE_CHECK_WT_IDLE_HOURS`（默认 12）小时的目录；剩余空间低于 `NODE_CHECK_WT_MIN_FREE_GB`（默认 100）GB 时，从最久未用的开始删。当前运行和其他运行正在用的目录不删。
+  - 本机只在显式 `--node` 时使用；设 `NODE_CHECK_LOCAL_AUTO=1` 后也参与自动挑选。自动挑选跳过负载达到或超过自身核数的远程节点。
+  - 定向通过标记：干净的已提交 HEAD 上，`test --clean` 或 `web` 通过时写 `.git/targeted-ok/<sha>`；同一 HEAD 的任何一组选择失败时，在 `.git/targeted-fail/<sha>/<组>` 记红并撤掉通过标记，该组之后通过时才清除。没有跑任何测试的运行（`--collect-only`、pytest 退出码 4 或 5、选中 0 个测试且退出码 0、vitest 找不到测试文件）既不记红也不记通过。
+  - 预检前启动一个临时 PostgreSQL，DSN 写入 `NODE_CHECK_PG_DSN_VAR`（默认 `TEST_PG_DSN`）和 `DATABASE_URL`。
+  - 测试：`python3 -m pytest -q tools/test_node_check_runs.py`（需关闭提交签名，并在 `tools/` 放一个 `codex-local.repos.json`）。
 - `codex-sandbox-deny.py`、`codex-sandbox-deny.txt`：Codex 沙箱不许读的路径清单。
 - `skills/codex-local`：告诉 Claude 什么时候、怎么用上面这个工具。
 - `skills/board-coordinator`：协调者循环：每轮填满空闲 worker、并行清理积压，直到看板清空。
@@ -68,6 +73,7 @@
 - `work-owed.example.json`：欠账守卫的配置示例。
 - `wave.example.json`：`wave.py` 的配置示例。
 - `rdispatch.example.json`：`rdispatch.py` 的配置示例，复制为 `~/.claude/tools/rdispatch.json`。
+- `round-gate.example.json`：`round-gate.py` 的配置示例。
 - `conflict-matrix.example.json`：`conflict-matrix.py` 默认排除文件的示例，复制到仓库根目录并改名为 `.conflict-matrix.json`。
 - `settings.example.json`：主题、状态栏、hooks 和插件启用项的示例，自己合并进 `~/.claude/settings.json`。
 - `codex/AGENTS.md`：Codex 任务运行的通用说明。装到每台运行 Codex 的主机上（见「安装」里的「Codex 主机」）；仓库自己的 `AGENTS.md` 在它之上补充本仓库的细则。
@@ -348,6 +354,31 @@ EOF
 - `limits` 里的值都是普通配置，有默认值，可以逐项覆盖。
 - 不支持 wave：wave 成员继续用 `codex-local.py run --wave`。
 - 测试：`python3 -m pytest -q tools/test_rdispatch.py hooks/tests/test_remote_dispatch_guard.py`。
+
+## 审查轮次上限
+
+一个 PR 自上次重新设计以来，远程审查已在 `max_rounds`（默认 3）个或更多 head 上运行过时，`tools/round-gate.py` 拒绝再向它推送修复，要求先重新设计。
+
+- 轮次：作者登录名等于 `review_author` 且账户类型为 `Bot` 的审查，正文里有 `review_marker` 标记时计一个 head（按该审查的 `commit_id` 去重，标记只用来选中审查），只统计最近一次被接受的重新设计提交之后的 head。同一分支有多个开放 PR 时逐个检查，任一个到上限就拒绝。
+- 重新设计：提交的尾注块（由 git 解析，正文里引用的同样文字不算）里有 `Redesign-Record: <记录 id>`，且 `redesign_check` 接受该记录。同一个记录 id 只重置一次计数；PR 上已有的 id 再次出现不算。计数和已用 id 都只看 PR 自己的提交（不在 `<remote>/<main>` 上的提交），不设条数上限。
+- 放行：没有开放 PR 的分支；轮次未到上限；本次推送里分支自己的新提交都是合并 `<remote>/<main>` 的两父合并提交（重新生成文件、迁移重新编号和哈希固定值要放在这个合并提交里，合并之后再加的提交会被拒绝）。
+- 读不到 GitHub 或记录时拒绝推送，稍后重试。需要比较的已审 head 在本地取不到、校验命令启动失败、超时，或退出码既不是 0 也不在 `redesign_reject_exit` 里，都按读不到处理。
+
+在仓库的 pre-push hook 里对每个推送的引用调用一次（hook 从标准输入逐行读到 `<本地引用> <本地 sha> <远程引用> <远程 sha>`，`branch` 取远程引用去掉 `refs/heads/` 后的部分；hook 的第 2 个参数是推送地址，传给第 4 个参数）：
+
+```sh
+/usr/bin/python3 ~/.claude/tools/round-gate.py "$local_sha" "$remote_sha" "$branch" "$2" || rc=1
+```
+
+配置：`ROUND_GATE_CONFIG`（默认 `~/.claude/tools/round-gate.json`），示例见 `config/round-gate.example.json`。都是普通配置：
+
+- `gh_repo`：存放 PR 的仓库 `owner/name`，留空时用推送目的地（未给推送地址时取 `remote` 的推送地址）；PR 的 head 归属取推送目的地的 owner，所以从 fork 推送时把 `gh_repo` 设为上游仓库，并把 `pr_remote` 设为指向上游的远程名（PR 引用从它拉取，留空时用 `remote`）。`remote`、`main`：默认 `origin`、`main`。
+- `max_rounds`（3）：允许的审查轮次。
+- `review_author`（`remote-codex-review[bot]`）：审查 App 的完整登录名；只计登录名完全相同且账户类型为 `Bot` 的审查。
+- `review_marker`：审查正文里标记已审 head 的正则，第 1 组是 head 的 sha。
+- `trailer`（`Redesign-Record`）：重新设计提交的尾注名。
+- `redesign_check`：检查记录的命令（参数数组，`{id}` 换成记录 id，`{pr}` 换成 PR 编号），退出码为 0 且输出含 `redesign_cite`（同样替换 `{id}`、`{pr}`）时接受。命令要能证明这是协调者为该 PR 批准的重新设计，例如记录里写明规则编号和 `#{pr}`。留空时不接受任何重新设计，示例配置也留空：装好能读取结构化字段（记录类型、PR 编号、批准人）并确认协调者已为该 PR 批准的校验命令后再填。
+- `redesign_reject_exit`（`[1]`）：校验命令表示“记录被拒绝”的退出码；其他非 0 退出码表示读不到记录。校验命令应给读取失败单独的退出码。
 
 ## 本地敏感信息不提交
 
