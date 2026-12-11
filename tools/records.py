@@ -3325,6 +3325,126 @@ def cmd_queue_compact(con, a):
     out_json(queue_compact(con, a.id, a.apply, actor=a.actor or default_actor()))
 
 
+ARCHIVE_AGE_HOURS = 24  # plain configuration: hours a [done] queue line stays unchanged before queue-archive moves it
+ARCHIVE_ITEM = re.compile(r"^\s*-?\s*(\S+)\. \[done\] ")
+WAIT_ITEM = re.compile(r"^\s*-?\s*\S+\. \[wait ([^\]]+)\]")
+QUEUE_ID_OF = QUEUE_ITEM_RE
+
+
+def waited_ids(body, ids):
+    """Subset of ids that a [wait] line of body targets, by exact id, dotted prefix or a-b range."""
+    targets = [t for line in body.split("\n") for m in [WAIT_ITEM.match(line)] if m for t in re.split(r"[,\s]+", m.group(1)) if t]
+    hit = set()
+    for iid in ids:
+        lm = re.match(r"\d+", iid)
+        for t in targets:
+            r = re.fullmatch(r"(\d+)-(\d+)", t)
+            if t == iid or iid.startswith(t + ".") or (r and lm and int(r.group(1)) <= int(lm.group(0)) <= int(r.group(2))):
+                hit.add(iid)
+    return hit
+
+
+def unchanged_since(con, rid, lines, cutoff):
+    """Subset of lines present verbatim in every stored version of rid from the newest one at or before cutoff (ISO UTC) to the latest."""
+    keep, started = set(lines), False
+    if not keep:
+        return set()
+    for ch, _, state in record_versions(con, rid):
+        body = state.get("body")
+        if not isinstance(body, str):
+            continue
+        if ch["at"] <= cutoff:
+            keep, started = set(lines) & set(body.split("\n")), True
+        elif started:
+            keep &= set(body.split("\n"))
+    return keep if started else set()
+
+
+def archive_plan(con, body, abody, rid, hours):
+    """Return (new active body, appended archive lines, ids moved, ids already archived, moved line texts)."""
+    lines = body.split("\n")
+    done = {}
+    for i, line in enumerate(lines):
+        m = ARCHIVE_ITEM.match(line)
+        if m:
+            done.setdefault(m.group(1), []).append(i)
+    ids = {i for i, ix in done.items() if len(ix) == 1}
+    ids -= waited_ids(body, ids)
+    cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cand = {lines[done[i][0]] for i in ids}
+    old = unchanged_since(con, rid, cand, cutoff)
+    have = {m.group(1): line for line in (abody or "").split("\n") for m in [QUEUE_ID_OF.match(line)] if m}
+    move = sorted((i for i in ids if lines[done[i][0]] in old), key=lambda i: done[i][0])
+    clash = [i for i in move if i in have and have[i] != lines[done[i][0]]]
+    if clash:
+        raise SystemExit("refused: archive already holds a different line for %s; nothing was moved" % ", ".join(clash))
+    drop = {done[i][0] for i in move}
+    new = "\n".join(l for k, l in enumerate(lines) if k not in drop)
+    fresh = [lines[done[i][0]] for i in move if i not in have]
+    return new, fresh, move, [i for i in move if i in have], {lines[done[i][0]] for i in move}
+
+
+def archive_text(aid, old, fresh, at):
+    head = old if old is not None else "# %s: [done] queue items moved verbatim by queue-archive\n" % aid
+    return head + ("\n## %s\n\n" % at + "".join(l + "\n" for l in fresh) if fresh else "")
+
+
+def queue_archive(con, rid, apply=False, hours=ARCHIVE_AGE_HOURS, actor="records"):
+    """Plan, and with apply write, the move of old unwaited [done] lines of a queue record to its -archive record in one transaction."""
+    rec = get_record(con, rid)
+    if rec is None or rec["kind"] != "task":
+        raise SystemExit("no task record %s" % rid)
+    aid = rid + "-archive"
+    arec = get_record(con, aid)
+    abody = arec["data"]["body"] if arec else None
+    new, fresh, move, dup, texts = archive_plan(con, rec["data"]["body"], abody, rid, hours)
+    atext = archive_text(aid, abody, fresh, now())
+    plan = {"record_id": rid, "archive_id": aid, "dry_run": not apply, "age_hours": hours, "lines_moved": len(move),
+            "already_archived": len(dup), "active_bytes_before": len(rec["data"]["body"].encode()), "active_bytes_after": len(new.encode()),
+            "archive_bytes_before": len((abody or "").encode()), "archive_bytes_after": len(atext.encode())}
+    if not apply or not move:
+        return plan
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        rec = get_record(con, rid)
+        old_body = rec["data"]["body"]
+        arec = get_record(con, aid)
+        abody = arec["data"]["body"] if arec else None
+        new, fresh, move, dup, texts = archive_plan(con, old_body, abody, rid, hours)
+        if not move:
+            con.execute("ROLLBACK")
+            plan.update(dry_run=False, lines_moved=0, already_archived=0, active_bytes_after=plan["active_bytes_before"],
+                        archive_bytes_after=plan["archive_bytes_before"])
+            return plan
+        atext = archive_text(aid, abody, fresh, now())
+        apath = task_path(arec or {"record_id": aid, "data": {}})
+        if arec is None and read_text(apath) is not None:
+            raise FileGuard("%s exists but the store has no %s record; next: delete it or task-add it first" % (apath, aid))
+        guard_overwrite(task_path(rec), old_body, new, False)
+        if arec:
+            guard_overwrite(apath, abody, atext, False)
+        else:
+            write_readonly(apath, atext, exclusive=True)  # a failure here rolls back; an exclusive create never overwrites
+        insert_change(con, "task", rid, "update", {"body": new, "title": task_title(new)}, actor, "queue-archive")
+        if arec:
+            insert_change(con, "task", aid, "update", {"body": atext, "title": task_title(atext)}, actor, "queue-archive")
+        else:
+            insert_change(con, "task", aid, "add", task_payload(atext, None), actor, "queue-archive")
+        con.execute("COMMIT")
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+    render_task(get_record(con, rid), old_body)
+    render_task(get_record(con, aid), abody)
+    render_kind_index(con, "task")
+    plan.update(lines_moved=len(move), already_archived=len(dup), active_bytes_after=len(new.encode()), archive_bytes_after=len(atext.encode()))
+    return plan
+
+
+def cmd_queue_archive(con, a):
+    out_json(queue_archive(con, a.id, a.apply, a.age_hours, actor=a.actor or default_actor()))
+
+
 def record_comment_ids(rid, d):
     """Review comment ids that identify a deferred record: thread_comment_ids, its id, and 'comment N' in source."""
     ids = {str(x) for x in d.get("thread_comment_ids") or [] if COMMENT_ID.fullmatch(str(x))}
@@ -4194,6 +4314,13 @@ def build_parser():
     s.add_argument("--apply", action="store_true", help="write the queue and history records; default writes nothing")
     common(s)
     s.set_defaults(fn=cmd_queue_compact)
+
+    s = sub.add_parser("queue-archive", help="move [done] queue lines unchanged for --age-hours and not waited on to ID-archive, verbatim")
+    s.add_argument("id")
+    s.add_argument("--apply", action="store_true", help="write the queue and archive records; default writes nothing")
+    s.add_argument("--age-hours", type=float, default=ARCHIVE_AGE_HOURS, help="hours a line must stay unchanged (default %d)" % ARCHIVE_AGE_HOURS)
+    common(s)
+    s.set_defaults(fn=cmd_queue_archive)
 
     s = sub.add_parser("deferred-candidates", help="flag open deferred records that code evidence suggests are finished; "
                        "writes only the JSON file")

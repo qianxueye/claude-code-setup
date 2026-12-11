@@ -3,6 +3,7 @@
   "remote": "origin",
   "pr_remote": "",
   "main": "main",
+  "report_deadline_s": 20,
   "max_rounds": 3,
   "review_author": "remote-codex-review[bot]",
   "review_marker": "<!--\\s*remote-codex-review\\s+head=([0-9a-f]{7,40})",

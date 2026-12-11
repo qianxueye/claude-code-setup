@@ -82,7 +82,7 @@ def stamp_seen(st, items, now, healthy, forget=True):
 
 
 def escalations(st, items, healthy=True):
-    """Items whose refusals reached the cap and that have not moved: id, owner, first seen, refusals, last move.
+    """Escalated items (a refused head met again, or a cap that ended a stop) that have not moved: id, owner, first seen, refusals, last move.
 
     An escalated item missing from this pass is listed only when a collector failed; hidden or moved, it is not still unmoved."""
     g, by_id, out = guard(), {i["id"]: i for i in items}, []
@@ -91,6 +91,8 @@ def escalations(st, items, healthy=True):
         if not gate.get("escalated_at") or (k not in by_id and healthy):
             continue
         i = by_id.get(k) or {}
+        if i and gate.get("escalated_head") != g._head_key(i):
+            continue  # an escalation bound to no head or to another head is not this head's
         out.append({"id": k, "owner": i.get("owner") or e.get("owner"), "first_seen": _iso(e["first"]),
                     "refusals": int(gate.get("refusals") or 0), "last_move": i.get("last_move"),
                     "escalated_at": _iso(gate["escalated_at"]), "listed_now": k in by_id})
@@ -165,7 +167,8 @@ def main():
     for line in doc.get("woke") or []:
         print(line)
     for e in doc["escalations"]:
-        print("ESCALATED %s owner=%s refusals=%d first_seen=%s" % (e["id"], e["owner"], e["refusals"], e["first_seen"]))
+        line = "%s owner=%s refusals=%d first_seen=%s" % (e["id"], e["owner"], e["refusals"], e["first_seen"])
+        print("ESCALATED " + line)
     return 0
 
 

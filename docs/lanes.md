@@ -1,6 +1,6 @@
 # 并行会话（lane）的启动与收尾
 
-一个大项目同时开几个 Claude 会话，每个会话只负责一类工作，这样的会话叫 lane。本文规定角色、职责、交接，以及统一的启动和收尾流程。角色名和文件名保持英文，说明用中文。
+一个大项目同时开几个 Claude 会话，每个会话持有一个角色（`coordinator`、`supervisor`、`package`），这样的会话叫 lane。本文规定角色、职责、交接，以及统一的启动和收尾流程。角色名和文件名保持英文，说明用中文。
 
 ## 要解决的两个问题
 
@@ -10,24 +10,20 @@
 ## 模型
 
 - 协调者（`coordinator`）：唯一的调度者。填满空闲 worker，处理积压，维护队列，做需要判断的事。它也是 `fallback_role`：没有登记会话的角色，其工作项落到它。
-- lane：只做一类工作，持有一个角色名。同一角色默认只开一个会话；积压由该 lane 自己的 subagent 分担，不加编号会话（见「lane 的 subagent」）。
+- lane：持有一个角色名的会话。常驻的只有协调者和监督者；一个需要多轮审查修复的工作包可以另开一个负责人会话（`package`），PR 合并或交回后结束，不留着等消息。
 - 登记表 `roles.json`：`{"roles": {"<role>": {"session": "<id>", "at": <epoch>}}}`，位于欠账守卫的 `state_dir`。
 - 路由 `routing`（在 `config.json` 里）：把工作项按类型和匹配文字分给角色。路由里出现、但 `roles.json` 里没有的角色，就是未登记的角色。
 - 欠账守卫（`hooks/work-owed-guard.py`、`tools/work-owed-watch.py`）：读路由和登记表，决定某个会话停下时有没有欠账。
 
 ## 角色章程
 
-每个角色的完整简报在 `templates/lanes/<role>.md`。下表只列归属和禁令。
+每个角色的模型、推理强度、职责和上报事项写在 `lanes.json`（见「标准启动清单」），`lane-start.py <role>` 打印。下表只列归属和禁令。
 
 | 角色 | 负责 | 绝不做 |
 | --- | --- | --- |
-| `codex-manager` | 把任务派给 Codex worker，管理空闲 worker 和重派 | 不收报告、不提交、不推送 |
-| `collector` | 收已结束的运行：读报告、核对改动、提交到分支，写 `CLAIMED` | 不收别的 lane 已认领的运行；不推送；不越出自己负责的主机范围 |
-| `closeout` | 推送、开 PR、更新队列标记、合并后清理 | 没有 collector 的证据（报告和测试结果）不推送；不改代码内容 |
-| `review-threads` | 处理审查意见和 hold 标记，回复并解决线程 | 不合并；不为了让检查通过而删除或弱化意见 |
-| `ops-watch` | 节点、hooks、CI、运维类工作 | 不改业务代码；不处理审查意见 |
-| `dispatcher` | 把一批工作整理成可派发的包（范围、文件、验收、停止条件） | 不实现；不收运行 |
-| `coordinator` | 调度、路由、需要用户裁定的事、收尾 | 不做批量实现，不做例行 grep |
+| `coordinator` | 调度、路由、需要用户裁定的事、记录、重新设计记录、收尾 | 不做批量实现，不做例行 grep；不挂监控 |
+| `supervisor` | 合并队列和欠账监控；收、归档和转交已结束的运行；批次检查失败的分诊；分配空闲槽位；只有 P2/P3 且无未解决线程的 head 写审查结论标记 | 不处理重新设计、用户问题、设计取舍和 hold |
+| `package` | 一个工作包从头到尾：修复轮、合入步骤、发布；通过带类型的 subagent 收自己的运行 | PR 合并或交回后不留着；不处理别的包 |
 
 通用规则：
 
@@ -36,50 +32,32 @@
 - 一个 lane 遇到不属于自己的项，转给路由指定的角色，不自己做。
 - 报告写在最终消息里，需要保存的文字交给项目的记录系统。
 
-## 谁来决定开哪些 lane
-
-开哪些 lane 由负责的协调者会话决定，不每次问用户。用户已长期批准这一做法，并可随时推翻。
-
-- 每个项目或阶段开始时，协调者按 `templates/lanes/lane-plan.md` 提出 lane 方案：角色、用途、中英双语标题（如 `lane: codex-manager (Codex 派发 / Codex dispatch)`）、模型和推理强度，然后直接启动这些 lane。
-- 方案用中文或英文给出均可，写进项目的记录系统，不另建文件。
-- 用户改了方案，以用户的为准；协调者按改后的方案增减 lane。
-
-## 项目如何选角色
-
-- 先只开 `coordinator` 和 `closeout`。小项目到此为止。
-- 运行结束后无人收，加 `collector`。积压多了，不加第二个 collector，由 `collector` 开自己的 subagent 并行收。只有一个会话够不到另一台主机时，才加 `collector-2`，在路由里按主机分开。
-- 派发的 worker 多，加 `codex-manager`。审查意见常有未处理的，加 `review-threads`。节点或 CI 经常出问题，加 `ops-watch`。需要批量整理待办，加 `dispatcher`。
-- 路由里只写已有的角色。新加角色时，同时改路由和建会话；`lane-register.py --check` 会列出遗漏。
-
 ## 开几个会话
 
-开工时按下面的分工，默认数量均为纯配置值。
+默认数量均为纯配置值。
 
-- 协调者 1 个，只派发和汇报。
-- 每个有稳定来源的阶段 1 个 lane：收运行、处理审查线程、收尾。默认 3 个。
-- 每个有自己运行流的独立领域 1 个 lane（例如重构、文档清扫、一个 wave）。没有这样的领域就不开。
-- 会话总数默认为 1 + 3 + 领域数，软上限 8。
-- 只有三种情况开新会话：出现新的独立领域；某个 lane 的上下文用到只剩 10%；用户要求单独运行的工作。其余并行的活交给该 lane 的 subagent。
-- 空闲执行槽位增加的是运行和 subagent，不增加会话。
+- 常驻：协调者 1 个，监督者 1 个。没有按阶段或按领域常驻的 lane。
+- 已结束的运行由带类型的短命 subagent 收：读运行记录、对照 Fix scope 看 diff、提交、发布、归档，然后结束。
+- 一个工作包需要多轮审查修复时，可以开 1 个 `package` 会话，用 `lane-start.py package` 启动；PR 合并或交回后结束。
+- 只有三种情况开新会话：工作包负责人；替换协调者或监督者（换账号，或上下文用到只剩 10%）；用户要求单独运行的工作。空闲执行槽位增加的是运行和 subagent，不增加会话。
+- 结果写进记录，消息只带记录 id 和一行说明。
 
-依据：`rul-directive-2026-12-10-minimum-sessions-per-split`。执行：人工；`lane-register.py --check` 只列出未登记的角色。
+执行：人工；`lane-register.py --check` 只列出未登记的角色。
 
-## lane 的 subagent
+## subagent
 
-依据：`rul-direction-2026-12-10-lane-backlog-subagents-not-sessions`。
-
-- 开：已结束的运行在同一个 lane 等了超过 10 分钟且不少于 2 个；互相独立的只读检查（文案审查、对照 Fix scope 看 diff）；lane 在本轮就要结果的调查。
-- 不开：写同一个 worktree 的第二个写入者；推送和开 PR；收尾归档。
-- 数量：不设固定上限，由机器负载限制一个 lane 同时开几个（`rul-directive-2026-12-10-no-workspace-subagent-cap`）；用带类型的 subagent，努力等级取自 agent 定义。
-- 归属：lane 仍是负责人。subagent 向它汇报，提交、推送和归档都由它做。
-- 数字 2 和 10 分钟是纯配置值。执行：人工。
+- 开：每个已结束的运行一个；互相独立的只读检查（文案审查、对照 Fix scope 看 diff）；会话在本轮就要结果的调查。
+- 不开：写同一个 worktree 的第二个写入者。
+- 数量：不设固定上限，由机器负载限制同时开几个；用带类型的 subagent，努力等级取自 agent 定义。
+- 收运行的 subagent 只提交和发布自己那个运行的分支，向开它的会话汇报。
+- 执行：人工。
 
 ## 启动
 
 1. 会话标题用 `lane: <role> (<用途>)`，或在环境里设 `LANE_ROLE=<role>`。
 2. 在 `settings.json` 里加 SessionStart hook（示例见 `config/settings.example.json` 的 `SessionStart` 段）。会话启动时 `tools/lane-register.py` 取 hook 输入里的 `session_id`，角色按 `--role`、`LANE_ROLE`、会话标题的顺序取第一个非空的，写入 `roles.json`。标题从 hook 输入的 `transcript_path` 里最新的 `custom-title` 读取。
 3. `roles.json` 存在但不是带 `roles` 映射的对象时，`lane-register.py` 拒绝写入并退出 2，原文件不动。写入先加文件锁，再写临时文件并 `os.replace`，其他角色的条目原样保留。取不到角色的普通会话什么也不写。
-4. 把 `templates/lanes/<role>.md` 作为该会话的第一条消息。
+4. 用 `tools/lane-start.py <role>` 打印的启动说明作为该会话的第一条消息（角色标记登记时 hook 也会注入它）。
 5. 随时运行 `python3 tools/lane-register.py --check`：列出路由和 `fallback_role` 引用了、但没有登记会话的角色；有遗漏时退出码为 1。
 
 刚启动的会话可能还没有标题，此时标题登记不会生效。可靠的自动路径是启动该会话时设 `LANE_ROLE`；标题只在 SessionStart 时已有时可用，也可手工 `--title`。
@@ -110,7 +88,7 @@
 
 ## 文件
 
-- `templates/lanes/<role>.md`：各角色简报。
+- `templates/lanes/coordinator.md`：协调者简报；`templates/lanes/lanes.example.json`：三个角色的启动清单示例。
 - `tools/lane-register.py`：登记与检查。
 - `tools/lane-wind-down.py`：收尾计划。
 - `tools/usage-threshold-warn.py`：用量阈值触发示例。

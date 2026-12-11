@@ -66,6 +66,8 @@
 - `codex-sandbox-deny.py`、`codex-sandbox-deny.txt`：Codex 沙箱不许读的路径清单。
 - `skills/local-agents-run`：告诉 Claude 什么时候、怎么用上面这个工具。
 - `skills/board-coordinator`：协调者循环：每轮填满空闲 worker、并行清理积压，直到看板清空。
+- `skills/dev-workflow-ops`：开发流程文档 `docs/dev-workflow.md` 的第 1 节（派工）、第 6 节（合入）和第 7 节（合并队列），按需加载；文档里只留指向它的一行。
+- `instructions-budget.py`：SessionStart hook（matcher `startup|resume|compact`，示例见 `config/settings.example.json`）。统计每次会话都会加载的指令文字（用户级 `CLAUDE.md` 及其导入、项目 `CLAUDE.md`、`MEMORY.md`），超过预算时输出一行提示，否则不输出。预算由环境变量 `INSTRUCTIONS_BUDGET_CHARS` 设定（默认 48000 个字符，普通配置）。
 
 ### 记录库 `tools/records.py`
 - 只追加的 SQLite 记录库，存裁定、验收、文案、后置项、任务和 Claude 记忆；Markdown 文件由它生成，只读，不要手改。测试：`python3 -m unittest tools/test_records.py tools/test_records_tasks.py`（队列压缩的 3 个测试需要同目录下的看板工具，缺少时跳过）。
@@ -74,6 +76,7 @@
   - `records.py check` 会报告没有 description 的索引条目，以及旧格式里残留的说明文字；用 `memory-index --normalize` 改成新格式。
   - `memory-index --check` 在 MEMORY.md 超过字节或行数预算的 80% 时多输出一行 `WARNING`，退出码不变；可以放进每日任务，提前提醒清理索引。
 - 路径默认在家目录下，可用环境变量覆盖：`RECORDS_HOME`（默认 `~/records-store`）、`RECORDS_MEMORY_ROOT`（默认 `~/.claude/projects`）、`RECORDS_DEFAULT_SLUG`（默认由当前目录推出）。写入时要设 `RECORDS_ACTOR`。队列任务防重号：`RECORDS_QUEUE_TASKS`（逗号分隔的任务记录 id，默认空，即不检查）列出的记录在 `task-add`/`task-update` 时，若有两行以同一个条目 id 开头就拒绝；行首格式由 `RECORDS_QUEUE_ITEM_RE` 指定（默认 `^\s*-?\s*(\S+)\. \[`，与欠账守卫示例来源读取队列行的写法相同，第 1 组为条目 id）。`RECORDS_NO_REF_REPOS`（逗号分隔的 Codex 仓库键，默认空）列出的仓库里，分支已删除的运行也可按已合并的 PR 关闭。
+- `records.py queue-archive <队列记录 id> [--apply] [--age-hours N]`：把队列记录里超过 `--age-hours`（默认 24，普通配置）没有变化、且没有被 `[wait]` 行指向的 `[done]` 行，原样移到 `<id>-archive` 记录；默认只打印计划，加 `--apply` 才在一个事务里写两条记录。归档记录应写进环境变量 `RECORDS_LIVING_TASKS`（逗号分隔），否则会被当作可关闭的任务。
 - 权限：库目录 0700，数据库和 `-wal`/`-shm` 0600，打开已有的库时也会收紧到这个权限；生成的 Markdown 一律是 0400；从旧版本升级后运行一次 `records.py render`，把内容没变的旧文件也收紧到 0400，`check` 会报告仍能被其他用户读取的生成文件。`backup` 先写临时文件并校验，目标已存在时拒绝，不会覆盖。`--dry-run` 和不带 `--apply` 的命令以只读方式打开库，不建库也不迁移。
 
 ### 配置 `config/`
@@ -182,11 +185,13 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 - 释放：只有守卫自己能核实的状态变化才释放一项：提交或推送、合并、关闭、标记 ready、新的 head、分支被删、运行开始或退役。消息、队列备注、台账行都不释放。
 - 交接：运行目录里的 `CLAIMED` 文件写入新负责人，阻拦随之转给新负责人。负责人在停止时即时解析，不读报告里旧的标注。
 - 等待：`[wait]` 行只在依赖未解决时有效（依赖是开着的 PR、没标 done 的队列行；PR 状态读不到时按未解决处理）。`[later]` 行引用一个有效的 `ruling:<id>` 时，其分支被搁置。
-- 上限：一轮内拒绝超过 `refusal_cap` 次后放行这次停止，但该项标为已升级，之后每一轮停止都会再次被拒绝，直到它动起来。计数写不进去时，同一轮的续停直接放行，新的一轮仍然拒绝。
+- 每个 head 只拒绝一次：对一个工作项，停止被拒绝一次，记下当时的 head（PR 的 head、分支或遗留项的 sha，没有时用项 id）；同一 head 上之后的停止放行，该项记为已升级，进入报告的 `escalations`；监督者每次巡检时读取它，或读 `work-owed-watch.py --report` 输出的 `ESCALATED` 行。head 变了再拒绝一次。一轮的续停链里最多拒绝 `refusal_cap` 次，超过后放行并把这些项记为已升级。项不再出现在新报告里时，它记下的 head 和升级记录一并清空（拒绝次数保留）。每个项的状态文件单独写入，只拒绝写入成功的项；一项都没写成时，这次停止直接放行。
+- 监督者路由：`config/work-owed.example.json` 把 `run`、`leftover`、`dispatch` 路由到 `supervisor`；监督者没有在线会话时这些项按上面的规则落到 `fallback_role`。路由只对没有记录负责人的运行生效；运行默认属于启动它的会话，要让监督者收，启动时加 `--owner supervisor`。路由唤醒不转移收取权：只有记录的负责人能收取，所以收到唤醒的 `fallback_role` 会话要先执行 `local-agents-run.py handoff <任务> --repo <键> --to <自己的会话 id 或角色> --reason <原因>`，再收取。
+- 角色过期：角色登记超过 `role_expiry_min` 分钟，且记录过的收件 socket 都已不存在时，不再拥有工作项，这些项落到 `fallback_role`；从未记录过 socket（没有 `CLAUDE_CODE_MESSAGING_SOCKET`）或登记里没有时间的条目不过期。
 - 读取失败不丢项：来源某个采集器失败时，报告保留它上一轮的项并标 `unverified`，在 `suppressed` 里列出。
 - 可见性：报告里的 `suppressed` 列出所有被隐藏的项和原因，`escalations` 列出所有升级项。
 - 年龄：从首次看到起算（`age_min`），`minutes` 是来源报告的距上次动作的时间。
-- 未知不放行：`gh` 或 `git` 读取失败时来源返回 `None` 或 `0`，该项保持阻拦。守卫自身异常时记入 `guard-errors.log`，报告列在 `suppressed`；对已登记、已启用（`ENFORCE-ON`）的会话，`error_refusal` 为真时这一轮拒绝一次并写明「could not check owed work」，续停（`stop_hook_active`）放行，不因故障而放走欠账。
+- 读取不到时按未动处理：`gh` 或 `git` 读取失败时来源返回 `None` 或 `0`，该项按未动处理，仍受上面的每个 head 一次的规则约束。一次停止里没能在 `stop_budget_s` 内核实的项跳过并写入日志，不拒绝。守卫自身异常时记入 `guard-errors.log`，报告列在 `suppressed`；默认放行这次停止。`error_refusal` 设为真时，对已登记、已启用（`ENFORCE-ON`）的会话这一轮拒绝一次并写明「could not check owed work」，续停（`stop_hook_active`）放行。
 
 ### 文件
 
@@ -197,15 +202,15 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 
 ### 配置（都是普通配置，有默认值）
 
-`state_dir`、`report`、`runs_dir`、`source`、`fallback_role`、`routing`（按工作项类型分发：`rules` 里 `match` 文字出现在路由键中则用该 `role`，否则用 `default`）、`refusal_cap`（3，一轮内最多拒绝的次数）、`stop_budget_s`（20，一次停止用于核实的总时间，超出的项按「无法核实」拒绝而不是放行）、`report_stale_min`（40）、`branch_min_age_min`（60，分支和遗留项从首次看到起算）、`seen_keep_min`（45）、`wake_repeat_min`（20，同一负责人、同一批项最多这么久唤醒一次）、`message_prefix`（`[work-owed] `，唤醒消息的开头）、`week_stop_pct`（99）、`rate_limits_file`（空表示不检查；JSON，含 `seven_day.used_percentage`，也可在 `rate_limits` 下）、`error_refusal`（true）、`dispatch_guard`（空表示同目录的 `dispatch-stop-guard.py`）、`dispatch_wake_idle_min`（20）。示例来源的 `gh_queue` 段：`repo`、`clone`、`queue_file`、`rulings_file`、`stale_pr_min`、`unpushed_min`、`uncollected_min`、`run_start_grace_min`、`gh_budget_s`（8）、`git_budget_s`（5）、`wait_stale_min`（1440，等一个仍在动的基础 PR 时最多搁置这么久，超过后按欠账列出并写明「waits on moving #N for H h」）、`contained_budget_s`（60，一次采集比较补丁的时间上限，没来得及检查的分支仍算欠账）、`base_ref`（`origin/main`）。
+`state_dir`、`report`、`runs_dir`、`source`、`fallback_role`、`routing`（按工作项类型分发：`rules` 里 `match` 文字出现在路由键中则用该 `role`，否则用 `default`）、`refusal_cap`（3，一轮续停链内最多拒绝的次数；每个 head 只拒绝一次）、`stop_budget_s`（20，一次停止用于核实的总时间，超出的项跳过并写入日志，不拒绝）、`report_stale_min`（40）、`branch_min_age_min`（60，分支和遗留项从首次看到起算）、`seen_keep_min`（45）、`role_expiry_min`（60，记录过的收件 socket 都已不存在的角色登记，超过这么久后不再拥有工作项）、`message_prefix`（`[work-owed] `，唤醒消息的开头）、`week_stop_pct`（99）、`rate_limits_file`（空表示不检查；JSON，含 `seven_day.used_percentage`，也可在 `rate_limits` 下）、`error_refusal`（false）、`dispatch_guard`（空表示同目录的 `dispatch-stop-guard.py`）、`dispatch_wake_idle_min`（20）。示例来源的 `gh_queue` 段：`repo`、`clone`、`queue_file`、`rulings_file`、`stale_pr_min`、`unpushed_min`、`uncollected_min`、`run_start_grace_min`、`gh_budget_s`（8）、`git_budget_s`（5）、`wait_stale_min`（1440，等一个仍在动的基础 PR 时最多搁置这么久，超过后按欠账列出并写明「waits on moving #N for H h」）、`contained_budget_s`（60，一次采集比较补丁的时间上限，没来得及检查的分支仍算欠账）、`base_ref`（`origin/main`）。
 
 守卫在停止时会调用来源的 `pr_state`、`branch_tip`、`branch_activity`。这些调用的超时之和要明显小于 hook 超时（示例为 30 秒），否则 hook 被杀掉就无法拒绝。
 
 ### 唤醒与全局通知
 
-报告写出后，`work-owed-watch.py` 调用守卫的 `wake`：向每个逾期项负责人会话的收件 socket 发一条 JSON 用户消息（socket 路径取自环境变量 `CLAUDE_CODE_MESSAGING_SOCKET`，在 `--role` 登记时和每次 Stop 时记入 `sockets.json`；socket 文件必须存在）。同一负责人、同一批项每 `wake_repeat_min` 分钟最多发一次，只有发送成功才计入；没有 `ENFORCE-ON` 时只在 `guard.log` 写 `would-wake`。多个报告生成器同时运行时，唤醒状态的读取、发送和写回在 `wake.lock` 下进行，锁被占用时本次跳过唤醒；`sockets.json` 的更新同样加锁（`sockets.lock`）。
+报告写出后，`work-owed-watch.py` 调用守卫的 `wake`：向每个逾期项负责人会话的收件 socket 发一条 JSON 用户消息（socket 路径取自环境变量 `CLAUDE_CODE_MESSAGING_SOCKET`，在 `--role` 登记时和每次 Stop 时记入 `sockets.json`；socket 文件必须存在）。同一负责人、同一批项（项 id 加 head）只发一次，只有发送成功才计入；这批项变了，或清空后又出现，才再发；没有 `ENFORCE-ON` 时只在 `guard.log` 写 `would-wake`。多个报告生成器同时运行时，唤醒状态的读取、发送和写回在 `wake.lock` 下进行，锁被占用时本次跳过唤醒；`sockets.json` 的更新同样加锁（`sockets.lock`）。
 
-唤醒器还读取派工守卫（`dispatch_guard`）的 `owed()`：记录过派工、有空闲槽位和待办项、并且 `dispatch_wake_idle_min` 分钟没有派工（或派工监控报告已过期）时，加一项 `dispatch`，按 `routing.dispatch` 分派，没有规则时发给 `fallback_role`。派工守卫文件不存在或出错时跳过这一项，不影响其他唤醒；它自己的 `HOLD-DISPATCH` 和周用量上限同样让这一项不出现。
+唤醒器还读取派工守卫（`dispatch_guard`）的 `owed()`：记录过派工、有空闲槽位和待办项、并且 `dispatch_wake_idle_min` 分钟没有派工（或派工监控报告已过期）时，加一项 `dispatch`，按 `routing.dispatch` 分派，没有规则时发给 `fallback_role`。派工守卫文件不存在时跳过这一项；派工守卫出错，或派工状态文件存在但读不出来时，这一轮既不给派工负责人发唤醒，也不清除它的唤醒记录，其他负责人不受影响；它自己的 `HOLD-DISPATCH` 和周用量上限同样让这一项不出现。
 
 全局通知只发给 `fallback_role` 的会话，条件成立期间每个 key 只发一次，条件确认消失后再出现会再发（输入读不到时不算消失：`rate_limits_file` 没有可读的数值，或没有新鲜报告时的来源通知）：`HOLD` 文件存在；`rate_limits_file` 里的周用量达到 `week_stop_pct`；来源 `collect()` 返回的 `notices`。
 
@@ -253,10 +258,9 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 大项目同时开几个会话时，每个会话持有一个角色，启动时自动登记，收尾时按清单停。完整说明见 `docs/lanes.md`。
 
 - `docs/lanes.md`：lane 模型、各角色章程（负责什么、绝不做什么、如何交接）、项目如何选角色、启动与收尾流程。
-- `templates/lanes/<role>.md`：每个角色的简报，作为该会话的第一条消息。
+- `templates/lanes/coordinator.md`、`templates/lanes/lanes.example.json`：协调者简报，以及协调者、监督者和工作包负责人三个角色的启动清单示例（`tools/lane-start.py <role>` 读它）。
 - `tools/lane-register.py`：SessionStart hook。把当前会话登记为角色（角色取自 `--role`、环境变量 `LANE_ROLE` 或标题 `lane: <role>`），原子写入 `roles.json`，保留其他角色；标题从会话记录读取，刚启动的会话可能还没有标题，可靠做法是设 `LANE_ROLE`。`--check` 列出路由引用了但没有登记的角色。`config/settings.example.json` 里有 `SessionStart` 示例。
 - `tools/lane-wind-down.py`：收尾计划，默认 dry run（`--dry-run` 显式写出也可）。列出协调者要停的定时任务和监控、发给每个 lane 的停止消息、恢复记录骨架，并读欠账报告列出仍欠的项。`--apply --resume-file` 才写恢复记录（文件已存在则拒绝，`--overwrite` 才替换）。
-- `templates/lanes/lane-plan.md`：协调者每个项目或阶段提出的 lane 方案模板（中英双语）。
 - `tools/usage-threshold-warn.py`：读限额 JSON 的 `rate_limits.seven_day.used_percentage`（兼容根上的 `seven_day`），达到阈值（默认 85，`LANE_WARN_AT` 可改）退出码为 3。
 - 测试：`python3 -m pytest tools/test_lanes.py`。
 
@@ -322,6 +326,11 @@ EOF
   - `red_test`：pytest 节点 id 的列表，相对仓库根，形如 `tests/test_x.py::test_y`。`verify_cmd` 通过后，同一个验收脚本再跑两遍：在改动后的检出上，每个都必须通过；在基础提交的副本上，只放进补丁里测试文件的改动（`test_*.py`、`*_test.py`、`conftest.py`、`tests/` 或 `test/` 下的文件，以及这些 id 所在的文件），每个都必须以失败结束。结果从 pytest 的 junit XML 读取，error、skipped 和没有收集到的测试都不算失败。副本用 `git read-tree` 和 `git checkout-index` 建在运行的 `$TMPDIR` 下，不登记为 worktree；运行时把副本放在 `PYTHONPATH` 最前面，让它的代码排在已安装的包之前。pytest 命令取配置项 `pytest`（默认 `python3 -m pytest -p no:cacheprovider -q`）。
   - `must_not_change`：路径、目录前缀或 `路径::函数`（类方法写 `类.方法`）的列表。它和白名单一起在验收前检查，补丁碰到任一项就拒绝。`路径::函数` 在派工开始时按基础提交用 `ast` 求出函数的行范围（含装饰器），只有改动的行落在范围内才拒绝；基础提交里没有这个函数时，规格不合格。
 - 每次派工都要求模型在任务文件所在目录写 `report.json`，形如 `{"changed": [{"file", "line", "reason"}], "red": [{"test", "base_outcome", "evidence_line"}], "green": {"cmd", "passed", "failed"}, "pins_to_rerecord": [], "not_done": []}`；没跑测试时 `green` 写空命令和 0。派工器只检查结构和类型，回执打印精简的一行；`last-message.md` 照旧保留。验收已通过、但 `report.json` 缺失或不是 JSON 对象时，派工器不再修复，而是按补丁和验收结果自己写一份最小的 `report.json`（带 `synthesized: true`，`changed` 取自补丁，`pins_to_rerecord` 为空，`not_done` 注明未知），回执的报告行标 `report=synth`；执行方留下的原文改存为 `report.executor.json`。
+- 可选的验收规则，默认都关闭，都是普通配置，示例见 `config/rdispatch.example.json`：
+  - `require_design_record`：`enabled` 为 true 时，有效级别不低于 4 且 `allowed_write_paths` 与 `paths` 重叠的派工必须带 `design_record`，该任务记录的 `State model`、`Invariants`、`Verify` 三节都非空，且 `Verify` 写明测试 id（`路径::名称`）或命令；否则拒绝。
+  - `cheap_verify_first`：`enabled` 为 true 且 `spec.repo` 在 `repos` 里时，验收脚本先运行 `cmd`（仓库的快速检查阶段），失败则不再跑指定的测试；`max_seconds` 是启用它的时长上限（实测值）。
+  - `refuse_added_tests`：`enabled` 为 true 时，补丁新增测试文件或测试函数而规格没有 `test_approval` 就拒绝；`test_approval` 必须是库里存在的、种类为 `ruling`、状态为 `current` 或 `decided` 的记录 id，否则规格被拒绝。
+  - `limits.review_round_budget`（默认 2，规格里的 `review_round_budget` 可覆盖）：写进任务说明，执行方在这个审查轮数用完时停手，在 `not_done` 里报告需要重新设计。
 - `goal` 写一句话，细节放进 `steps`。超过 `limits.goal_sentences` 句（默认 2）时规格不合格，拒绝信息写明句数。
 - 「」检查只看主会话自己写的 `goal`、`steps`、`allow_duplicate` 和 `rulings`。local-agents-run 的 `run` 提供 `--quotes-checked` 时，rdispatch 传这个参数，local-agents-run 就不再检查整份任务正文，因为正文里的仓库内容片段和日志可能引用界面文字。
 - 退出码：0 表示通过；3 表示交回主会话；2 表示规格不合格或环境不允许，没有派工。`run --dry-run` 只打印任务正文和模型梯级。
@@ -370,6 +379,7 @@ EOF
 - 轮次：作者登录名等于 `review_author` 且账户类型为 `Bot` 的审查，正文里有 `review_marker` 标记时计一个 head（按该审查的 `commit_id` 去重，标记只用来选中审查），只统计最近一次被接受的重新设计提交之后的 head。同一分支有多个开放 PR 时逐个检查，任一个到上限就拒绝。
 - 重新设计：提交的尾注块（由 git 解析，正文里引用的同样文字不算）里有 `Redesign-Record: <记录 id>`，且 `redesign_check` 接受该记录。同一个记录 id 只重置一次计数；PR 上已有的 id 再次出现不算。计数和已用 id 都只看 PR 自己的提交（不在 `<remote>/<main>` 上的提交），不设条数上限。
 - 放行：没有开放 PR 的分支；轮次未到上限；本次推送里分支自己的新提交都是合并 `<remote>/<main>` 的两父合并提交（重新生成文件、迁移重新编号和哈希固定值要放在这个合并提交里，合并之后再加的提交会被拒绝）。
+- 检查某个 PR 时，`round-gate.py` 先把它未解决的审查线程打印到标准错误（只是报告，读取失败不打印也不拒绝）。
 - 读不到 GitHub 或记录时拒绝推送，稍后重试。需要比较的已审 head 在本地取不到、校验命令启动失败、超时，或退出码既不是 0 也不在 `redesign_reject_exit` 里，都按读不到处理。
 
 在仓库的 pre-push hook 里对每个推送的引用调用一次（hook 从标准输入逐行读到 `<本地引用> <本地 sha> <远程引用> <远程 sha>`，`branch` 取远程引用去掉 `refs/heads/` 后的部分；hook 的第 2 个参数是推送地址，传给第 4 个参数）：
