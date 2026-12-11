@@ -63,7 +63,7 @@
     "package": {
       "model": "opus",
       "effort": "medium",
-      "note": "effort high when the package designs or redesigns money or order mechanisms",
+      "note": "effort high only when the package must design or decide (ambiguous requirements, cross-module invariants, concurrency, a redesign without a settled record); medium when it applies a settled record or fixes bounded findings; never chosen by area or because it touches money",
       "duties": [
         "own one package end to end: fix rounds, land step, publish",
         "collect its runs through typed subagents",
