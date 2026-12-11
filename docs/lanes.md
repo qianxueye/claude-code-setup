@@ -92,3 +92,14 @@
 - `tools/lane-wind-down.py`：收尾计划。
 - `tools/usage-threshold-warn.py`：用量阈值触发示例。
 - `tools/test_lanes.py`：测试。
+
+## 标准启动清单（`lanes.json`）
+
+- 每个角色的模型、effort、职责、上报事项、要启动和到期重启的监控，以及启动时用的 hook 和工具，都写在一个配置文件里：`LANES_JSON`，默认 `~/.claude/tools/lanes.json`。示例见 `templates/lanes/lanes.example.json`。
+- `tools/lane-start.py <role>` 打印该角色的标准启动说明。协调者只用这份说明启动或替换 lane，所以替换后的会话和原会话启动方式完全一致。
+- 会话的提示里出现 `atc-role: <role>` 一行时，`hooks/role-autoregister.py` 登记角色，并把该角色的启动说明注入会话上下文。
+
+## 切换 Claude 账号之后
+
+- 本机的 hooks、工具、`lanes.json`、`roles.json` 和记录库不随账号变化，不需要处理。`roles.json` 里的会话 id 只是运行时状态：新会话带着角色标记启动时会覆盖旧 id，所以不需要手工清理。
+- 随账号变化的项目，以及每项需要做的一步，写在 `lanes.json` 的 `common.after_account_switch` 里，`lane-start.py` 会把它们打印出来：重连 claude.ai 连接器（例如 Slack）、确认定时任务还在、重新打开 Remote Control、重新启用目录里的插件和 skill、重新发布仍然要用的 artifact。
