@@ -660,6 +660,17 @@ def wave_join(a: argparse.Namespace, tdir: str, meta: Dict[str, Any]) -> None:
     if getattr(a, "fix_round", ""):
         meta["fix_round_of"] = a.fix_round
         save_meta(tdir, meta)
+        try:  # the member's task follows the live run, so wave close waits for the fix round
+            wv = wave_module()
+            with wv.locked():
+                w = wv.load(a.fix_round)
+                for m in w["members"]:
+                    if m.get("branch") == a.branch:
+                        m["task"] = a.task
+                wv.save(w)
+        except Exception as e:  # noqa: BLE001 - the run already started; say how to record it
+            print("warn: wave %s member task not updated (%s); next: edit the member of %s to task %s"
+                  % (a.fix_round, e, a.branch, a.task))
         return
     if not getattr(a, "wave", None):
         return
@@ -3249,6 +3260,7 @@ def cmd_cancel(a: argparse.Namespace) -> None:
         os.kill(pid, signal.SIGTERM)
     meta["cancelled"] = True
     save_meta(tdir, meta)
+    report_run("end", meta, state="cancelled")  # a killed run.sh writes no exit line, so no poll would report the end
     print("cancelled %s" % a.task)
 
 
