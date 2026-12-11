@@ -29,11 +29,11 @@ from typing import Any, Callable, Dict, Iterator, List, NoReturn, Optional, Tupl
 
 Cfg = Dict[str, Any]
 PREV_RE = re.compile(r"\.prev-\d{6}$")  # the set-aside name `run` suggests for an occupied task dir
-REGISTRY_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "codex-local.repos.json")
+REGISTRY_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "local-agents-run.repos.json")
 STRUCTURE_RULES_LOG = "structure-rules.log"
 MODELS_CACHE = os.path.expanduser("~/.codex/models_cache.json")
 SLOTS = 2
-RETENTION_H = float(os.environ.get("CODEX_LOCAL_RETENTION_H") or 24)  # plain configuration: hours an ended, collected run keeps its work
+RETENTION_H = float(os.environ.get("LOCAL_AGENTS_RUN_RETENTION_H") or 24)  # plain configuration: hours an ended, collected run keeps its work
 SLOT_LOCK = os.path.join(os.path.dirname(os.path.realpath(__file__)), ".codex-local-slots.lock")
 RECORDS_PY = os.path.join(os.path.dirname(os.path.realpath(__file__)), "records.py")
 FILL = "<<FILL"
@@ -281,7 +281,7 @@ def slot_lock(wait: int = 120, path: Optional[str] = None) -> Iterator[None]:
                 break
             except OSError:
                 if time.time() > deadline:
-                    die("another `codex-local.py run` held %s for %d s; next: ps -axww | grep 'codex-local.py run', "
+                    die("another `codex-local.py run` held %s for %d s; next: ps -axww | grep -E '(codex-local|local-agents-run)\\.py run', "
                         "wait for it, then rerun" % (path or SLOT_LOCK, wait))
                 time.sleep(0.5)
         yield
@@ -289,8 +289,8 @@ def slot_lock(wait: int = 120, path: Optional[str] = None) -> Iterator[None]:
         os.close(fd)
 
 
-PG_PORT_BASE = int(os.environ.get("CODEX_LOCAL_PG_PORT_BASE") or 55400)  # plain configuration
-PG_PORT_SPAN = int(os.environ.get("CODEX_LOCAL_PG_PORT_SPAN") or 400)  # plain configuration
+PG_PORT_BASE = int(os.environ.get("LOCAL_AGENTS_RUN_PG_PORT_BASE") or 55400)  # plain configuration
+PG_PORT_SPAN = int(os.environ.get("LOCAL_AGENTS_RUN_PG_PORT_SPAN") or 400)  # plain configuration
 
 
 def pg_port(task: str) -> int:
@@ -446,7 +446,7 @@ TEMPLATE_FIX = """# Task: <<FILL: one-line goal>>
 Rulings: <<FILL: record ids, e.g. one id per ruling (Codex reads them with records.py get)>>.
 
 ## Inputs
-GitHub is not reachable from here; use only these files (written by `codex-local.py inputs`):
+GitHub is not reachable from here; use only these files (written by `local-agents-run.py inputs`):
 - `{inputs}/<<FILL: N>>.json`: <<FILL: issue #N, what to read in it>>
 
 ## Files you may change
@@ -474,7 +474,7 @@ Rulings: <<FILL: record ids, e.g. one id per ruling (Codex reads them with recor
 This task only reads. **Do not edit any file in the worktree.** Write only the output files named below.
 
 ## Inputs
-GitHub is not reachable from here; use only these files (written by `codex-local.py inputs`):
+GitHub is not reachable from here; use only these files (written by `local-agents-run.py inputs`):
 - `{inputs}/<<FILL: N>>.json`: <<FILL: what it holds>>
 - `{inputs}/inflight-pr-files.txt`: files that open PRs change, as `#<pr> <path>`.
 
@@ -520,7 +520,7 @@ def cmd_new(a: argparse.Namespace) -> None:
     tpl = TEMPLATE_TRIAGE if a.kind == "triage" else TEMPLATE_FIX
     text = tpl.format(date=datetime.date.today().isoformat(), inputs=os.path.join(real_home, a.task + "-inputs"),
                       outdir=os.path.join(real_home, a.task), red=red)
-    rec_mod.task_put(con, rid, text, rec_mod.default_actor(), "codex-local new", path=tfile, repo=a.repo, task=a.task)
+    rec_mod.task_put(con, rid, text, rec_mod.default_actor(), "local-agents-run new", path=tfile, repo=a.repo, task=a.task)
     if generic:
         os.makedirs(tdir, exist_ok=True)
         with open(os.path.join(tdir, "run-meta.json"), "w", encoding="utf-8") as f:
@@ -815,7 +815,7 @@ def note_dispatch(task: str) -> None:
         spec = importlib.util.spec_from_file_location("dispatch_stop_guard", path)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        mod.note_dispatch("", via="codex-local " + task)
+        mod.note_dispatch("", via="local-agents-run " + task)
     except Exception:
         pass
 
@@ -841,7 +841,7 @@ def cmd_run(a: argparse.Namespace) -> None:
         if os.path.isfile(tfile):
             die("%s is not in the records store; next: records.py import-task %s --repo %s --task %s"
                 % (tfile, shlex.quote(tfile), a.repo, a.task))
-        die("record %s missing; next: codex-local.py new %s --repo %s, then fill it" % (rid, a.task, a.repo))
+        die("record %s missing; next: local-agents-run.py new %s --repo %s, then fill it" % (rid, a.task, a.repo))
     if os.path.realpath(str(rec_mod.task_path(rec))) != os.path.realpath(tfile):
         die("record %s renders to %s, not %s; next: pick the task name that matches the record" % (rid, rec_mod.task_path(rec), tfile))
     text = rec["data"]["body"]
@@ -967,7 +967,7 @@ def cmd_run(a: argparse.Namespace) -> None:
             lf.write(msg)
             sys.stdout.write(msg)
     report_run("end", meta, state="done" if rc == 0 else "failed", pid=proc.pid)
-    print("next: codex-local.py report %s --repo %s" % (a.task, a.repo))
+    print("next: local-agents-run.py report %s --repo %s" % (a.task, a.repo))
     sys.exit(rc)
 
 
@@ -1376,12 +1376,12 @@ def _work_owed_state_dir() -> str:
 
 
 def roles_path() -> str:
-    return os.environ.get("CODEX_LOCAL_ROLES_FILE") or os.path.join(_work_owed_state_dir(), "roles.json")
+    return os.environ.get("LOCAL_AGENTS_RUN_ROLES_FILE") or os.path.join(_work_owed_state_dir(), "roles.json")
 
 
 def enforce_path() -> str:
     """Absent file: a foreign collect only warns."""
-    return os.environ.get("CODEX_LOCAL_ENFORCE_FILE") or os.path.join(_work_owed_state_dir(), "ENFORCE-ON")
+    return os.environ.get("LOCAL_AGENTS_RUN_ENFORCE_FILE") or os.path.join(_work_owed_state_dir(), "ENFORCE-ON")
 
 
 def run_owner(a: argparse.Namespace) -> str:
@@ -1424,7 +1424,7 @@ def check_owner(task: str, repo: str, tdir: str, meta: Cfg, action: str, coordin
         print("warn: run %s is owned by %s, not this session; once enforcement is on this %s is refused" % (task, owner, action))
         return owner
     die("run %s is owned by %s, not this session (%s); next: %s it in the owner's session, or have the owner or coordinator record "
-        "a hand-off: codex-local.py handoff %s --repo %s --to <owner> --reason TEXT" % (task, owner, me or "no CLAUDE_CODE_SESSION_ID", action, task, repo))
+        "a hand-off: local-agents-run.py handoff %s --repo %s --to <owner> --reason TEXT" % (task, owner, me or "no CLAUDE_CODE_SESSION_ID", action, task, repo))
     return owner
 
 
@@ -1449,7 +1449,7 @@ def cmd_report(a: argparse.Namespace) -> None:
     cfg, tdir, tfile = task_paths(a.repo, a.task)
     if not os.path.isdir(tdir):
         state = "task file exists, not started" if os.path.exists(tfile) else "no task file either"
-        die("%s does not exist (%s); next: codex-local.py run %s --repo %s ..." % (tdir, state, a.task, a.repo))
+        die("%s does not exist (%s); next: local-agents-run.py run %s --repo %s ..." % (tdir, state, a.task, a.repo))
     meta = load_meta(tdir)
     check_owner(a.task, a.repo, tdir, meta, "collect")
     triage = cfg["repo"] is None and meta.get("kind") == "triage"
@@ -1978,13 +1978,13 @@ def newest_limits(c: Dict[str, Any], nodes: Optional[Dict[str, Any]] = None) -> 
             "observed_at": max(f["at"] for f in acc.values())}
 
 
-QUOTA_GATE_PCT = int(os.environ.get("CODEX_LOCAL_QUOTA_GATE_PCT") or 98)  # plain configuration: weekly use that stops new launches
-QUOTA_DROP_PCT = int(os.environ.get("CODEX_LOCAL_QUOTA_DROP_PCT") or 20)  # plain configuration: drop that counts as a reset
-QUOTA_TTL_S = int(os.environ.get("CODEX_LOCAL_QUOTA_TTL_S") or 60)  # plain configuration: reuse a reading this long
+QUOTA_GATE_PCT = int(os.environ.get("LOCAL_AGENTS_RUN_QUOTA_GATE_PCT") or 98)  # plain configuration: weekly use that stops new launches
+QUOTA_DROP_PCT = int(os.environ.get("LOCAL_AGENTS_RUN_QUOTA_DROP_PCT") or 20)  # plain configuration: drop that counts as a reset
+QUOTA_TTL_S = int(os.environ.get("LOCAL_AGENTS_RUN_QUOTA_TTL_S") or 60)  # plain configuration: reuse a reading this long
 
 
 def quota_state_path() -> str:
-    return os.environ.get("CODEX_LOCAL_QUOTA_FILE") or os.path.join(STATUS_CACHE, "quota.json")
+    return os.environ.get("LOCAL_AGENTS_RUN_QUOTA_FILE") or os.path.join(STATUS_CACHE, "quota.json")
 
 
 def local_weekly(now: float) -> Optional[Dict[str, Any]]:
@@ -2735,12 +2735,12 @@ def cmd_commit(a: argparse.Namespace) -> None:
 
 # ---------------------------------------------------------------- node hosts
 
-HOSTS_PATH = os.environ.get("CODEX_LOCAL_HOSTS_FILE") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "codex-local.hosts.json")
+HOSTS_PATH = os.environ.get("LOCAL_AGENTS_RUN_HOSTS_FILE") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "local-agents-run.hosts.json")
 SIBLING_ROOT = "/Volumes/WORK/GitHub"
 HOST_TTL_S = 60
 HOST_STALE_S = 180
 HOST_STAMP_S = 15
-SSH_CONNECT_TIMEOUT_S = int(os.environ.get("CODEX_LOCAL_SSH_CONNECT_TIMEOUT_S") or 12)  # plain configuration
+SSH_CONNECT_TIMEOUT_S = int(os.environ.get("LOCAL_AGENTS_RUN_SSH_CONNECT_TIMEOUT_S") or 12)  # plain configuration
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=%d" % SSH_CONNECT_TIMEOUT_S, "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
 EXEC_CMD_RE = re.compile(r"^(?:\S*node\s+)?\S*codex\s+exec\s")
 HOST_KEYS = ("ssh", "codex", "stall_watch", "path_prefix", "env", "work_root", "writable_roots", "max_runs", "os", "enabled", "note", "pi")
@@ -2976,7 +2976,7 @@ def webapp_env_lines(task: str, src: str) -> List[str]:
     status = ('echo "local codex %s exit=%d wt=%s dirty=0 end=$(date +%%s)" > "$D/exit-status.tmp" && mv "$D/exit-status.tmp" "$D/exit-status"'
               % (task, WEB_SYNC_FAIL_EXIT, src.replace("%", "%%")))
     return [
-        'envfail() { echo "codex-local: environment setup failed ($1); Codex was not started; see $D/sync.log" >> "$D/stderr.log"; '
+        'envfail() { echo "local-agents-run: environment setup failed ($1); Codex was not started; see $D/sync.log" >> "$D/stderr.log"; '
         'pg_ctl -D "$D/pg" -m fast stop >/dev/null 2>&1; : > "$D/events.jsonl"; ' + status + "; exit %d; }" % WEB_SYNC_FAIL_EXIT,
         'NC="$HOME/node-check"',
         'export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8  # postmaster refuses to start with LC_ALL unset on a zh_CN node',
@@ -3228,7 +3228,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
     sibs = [parse_sibling(s, repo_dir) for s in getattr(a, "sibling", None) or []]
     wt = os.path.abspath(a.wt) if a.wt else wt_for(cfg, a.branch)
     wait = True if getattr(a, "wait", None) is None else a.wait
-    poll = float(os.environ.get("CODEX_LOCAL_POLL_S") or 20)
+    poll = float(os.environ.get("LOCAL_AGENTS_RUN_POLL_S") or 20)
     gated: Dict[str, bytes] = {}
     for flag, name in (("verify_file", "verify.sh"), ("seed_patch", "seed.patch")):
         path = getattr(a, flag, None)
@@ -3310,7 +3310,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
         script = run_script(h, a, home, rdir, repo_dir)
         require_stall_watch_text(script)
         import tempfile
-        with tempfile.TemporaryDirectory(prefix="codex-local-bundles-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="local-agents-run-bundles-") as tmp:
             shipped_text = text
             extra: List[Tuple[str, bytes, int]] = []
             if webapp:
@@ -3395,7 +3395,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
     print("start %s: %s %s on %s, host %s pid %s, remote dir %s, log %s" % (a.task, a.model, a.effort, a.branch, a.host, pid.group(1), rdir, log))
     sys.stdout.flush()
     if not wait:
-        print("running on %s; next: codex-local.py status, then report %s --repo %s" % (a.host, a.task, a.repo))
+        print("running on %s; next: local-agents-run.py status, then report %s --repo %s" % (a.host, a.task, a.repo))
         return
     lost = 0
     grace = 0
@@ -3406,7 +3406,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
         if r.returncode:
             lost += 1
             if lost >= 8:
-                die("lost contact with %s (%s); the run continues there; next: codex-local.py report %s --repo %s when it is back"
+                die("lost contact with %s (%s); the run continues there; next: local-agents-run.py report %s --repo %s when it is back"
                     % (a.host, ssh_err(r), a.task, a.repo))
             continue
         lost = 0
@@ -3424,7 +3424,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
     with open(log, "a", encoding="utf-8") as lf:
         lf.write(line + "\n")
     print(line)
-    print("next: codex-local.py report %s --repo %s" % (a.task, a.repo))
+    print("next: local-agents-run.py report %s --repo %s" % (a.task, a.repo))
     sys.exit(exit_code_of(line) or 0)
 
 
@@ -4059,7 +4059,7 @@ def cmd_auto_collect(a: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(prog="codex-local.py", description=__doc__,
+    ap = argparse.ArgumentParser(prog="local-agents-run.py", description=__doc__,
                                  epilog="flow: inputs -> new -> edit task -> run (background) -> report -> review diff -> commit")
     sub = ap.add_subparsers(dest="cmd", required=True)
 

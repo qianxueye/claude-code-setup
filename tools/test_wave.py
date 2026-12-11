@@ -1,4 +1,4 @@
-"""Tests of wave.py and the wave rules in work-owed-guard, work-owed-watch and codex-local; scratch git repos only.
+"""Tests of wave.py and the wave rules in work-owed-guard, work-owed-watch and local-agents-run; scratch git repos only.
 
 Run with: /usr/bin/python3 -m pytest -q test_wave.py
 """
@@ -70,7 +70,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("WORK_OWED_CONFIG", str(owed / "config.json"))
     monkeypatch.setenv("WAVE_TOOL", os.path.join(TOOLS, "wave.py"))
     monkeypatch.setenv("WAVE_CONFIG", str(tmp_path / "wave.json"))
-    for k in ("WAVE_DIR", "WAVE_REPO", "WAVE_SOURCE", "WAVE_CODEX_LOCAL"):
+    for k in ("WAVE_DIR", "WAVE_REPO", "WAVE_SOURCE", "WAVE_LOCAL_AGENTS_RUN"):
         monkeypatch.delenv(k, raising=False)
     script = tmp_path / "verify.py"
     script.write_text(VERIFY % (str(tmp_path / "give.json"), str(tmp_path / "seen.json")))
@@ -372,14 +372,14 @@ def test_open_triage_reads_the_queue_file_and_takes_open_prs_as_members(env, mon
     assert {p["item"]: p["why"] for p in w["pending"]} == {"1": "ready", "3": "wait delivered", "4": "waits on 1", "2": "waits on #11"}
 
 
-def codex_local(e):
-    """codex-local.py loaded from a copy next to its own registry, which it reads at import."""
+def local_agents_run(e):
+    """local-agents-run.py loaded from a copy next to its own registry, which it reads at import."""
     d = e.tmp / "cl"
     d.mkdir()
-    (d / "codex-local.py").write_text(open(os.path.join(TOOLS, "codex-local.py"), encoding="utf-8").read(), encoding="utf-8")
-    (d / "codex-local.repos.json").write_text(json.dumps({"project-a": {
+    (d / "local-agents-run.py").write_text(open(os.path.join(TOOLS, "local-agents-run.py"), encoding="utf-8").read(), encoding="utf-8")
+    (d / "local-agents-run.repos.json").write_text(json.dumps({"project-a": {
         "home": str(e.tmp / "home"), "launcher": "launcher.sh", "wt_parent": str(e.tmp / "wt"), "gh": "your-account/your-repo", "repo": e.repo}}))
-    return load("codex_local_wave_test", str(d / "codex-local.py"))
+    return load("local_agents_run_wave_test", str(d / "local-agents-run.py"))
 
 
 def test_open_refuses_when_open_prs_are_unreadable(env, monkeypatch):
@@ -396,9 +396,9 @@ def test_open_refuses_when_open_prs_are_unreadable(env, monkeypatch):
     assert not os.path.exists(env.wave.wave_path("w3"))
 
 
-def test_codex_local_run_wave_needs_an_open_wave_of_its_repo_and_its_base(env, capsys):
+def test_local_agents_run_run_wave_needs_an_open_wave_of_its_repo_and_its_base(env, capsys):
     make_wave(env)
-    cl = codex_local(env)
+    cl = local_agents_run(env)
     other = commit(env.repo, {"x.txt": "x\n"}, "main moved")
     a = argparse.Namespace(wave="w1", repo="project-a", base=other, branch="fix/new", item="9")
     with pytest.raises(SystemExit):
@@ -464,7 +464,7 @@ def test_rechain_refuses_without_restoring_when_the_member_worktree_changes_midw
 
 def test_wave_join_keeps_meta_saved_while_the_member_was_being_added(env, monkeypatch):
     make_wave(env)
-    cl = codex_local(env)
+    cl = local_agents_run(env)
     tdir = env.tmp / "task2"
     tdir.mkdir()
     (tdir / "run-meta.json").write_text(json.dumps({"task": "t1"}))
@@ -483,5 +483,5 @@ def test_wave_join_keeps_meta_saved_while_the_member_was_being_added(env, monkey
 
 def test_signal_handlers_are_installed_before_the_wave_join_blocks(env):
     import inspect
-    src = inspect.getsource(codex_local(env).cmd_run)
+    src = inspect.getsource(local_agents_run(env).cmd_run)
     assert src.index("signal.signal(sig") < src.index("wave_join(a, tdir, meta)")

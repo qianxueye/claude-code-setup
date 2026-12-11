@@ -18,7 +18,7 @@ TOOLS = os.path.expanduser("~/.claude/tools")
 DEFAULTS = {
     "COLLECT_GH": "gh",
     "COLLECT_NODE_CHECK": "/usr/bin/python3 %s/node-check.py" % TOOLS,
-    "COLLECT_CODEX_LOCAL": "/usr/bin/python3 %s/codex-local.py" % TOOLS,
+    "COLLECT_LOCAL_AGENTS_RUN": "/usr/bin/python3 %s/local-agents-run.py" % TOOLS,
     "COLLECT_RECORDS": "/usr/bin/python3 %s/records.py" % TOOLS,
 }
 WAVE_TOOL = os.environ.get("WAVE_TOOL") or os.path.join(TOOLS, "wave.py")
@@ -218,7 +218,7 @@ def queue_line(cfg, qid):
 def main():
     global DRY
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--repo", required=True, help="codex-local repo key")
+    ap.add_argument("--repo", required=True, help="local-agents-run repo key")
     ap.add_argument("--branch")
     ap.add_argument("--wave", help="publish this closed wave (wave.py) as one PR from its integration branch")
     ap.add_argument("--spec", help="with --wave: JSON file or - with {branch: {title, body, draft}} for members without a PR")
@@ -328,7 +328,7 @@ def publish(args):
     failed = []
     for task in args.retire:
         try:
-            run(tool("COLLECT_CODEX_LOCAL") + ["retire", "--repo", args.repo, task, "--reason", "collected into #%s (%s)" % (num, head[:7])], write=True)
+            run(tool("COLLECT_LOCAL_AGENTS_RUN") + ["retire", "--repo", args.repo, task, "--reason", "collected into #%s (%s)" % (num, head[:7])], write=True)
         except Stop as e:
             failed.append("retire %s: %s" % (task, e))
     note = ""

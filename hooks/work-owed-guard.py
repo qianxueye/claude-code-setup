@@ -245,7 +245,7 @@ def owner_of(item):
     """The single owner (a role or a session id) of one item; an owner with no live session falls to fallback_role.
 
     Resolved at stop time: a hand-off (a new CLAIMED file) moves the block to the new owner; a run with no claim belongs to the
-    owner its run-meta.json records, as `codex-local.py report` reads it, not to the lane its host routes to."""
+    owner its run-meta.json records, as `local-agents-run.py report` reads it, not to the lane its host routes to."""
     fallback, roles, live = cfg()["fallback_role"], _roles(), live_sessions()
     if item.get("kind") == "wait":
         return fallback

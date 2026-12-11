@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """One local entry point for coding work sent to remote models: spec on stdin, external acceptance, escalation ladder, compact receipt.
 
-The Codex engine is codex-local.py next to this file; this tool drives it and never changes its run directories by hand.
+The Codex engine is local-agents-run.py next to this file; this tool drives it and never changes its run directories by hand.
 """
 import argparse
 import ast
@@ -30,17 +30,17 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 TOOLS = os.path.dirname(os.path.realpath(__file__))
 CONFIG_PATH = os.environ.get("RDISPATCH_CONFIG") or os.path.join(TOOLS, "rdispatch.json")
-CODEX_LOCAL = os.environ.get("RDISPATCH_CODEX_LOCAL") or os.path.join(TOOLS, "codex-local.py")
+LOCAL_AGENTS_RUN = os.environ.get("RDISPATCH_LOCAL_AGENTS_RUN") or os.path.join(TOOLS, "local-agents-run.py")
 WAVE_TOOL = os.environ.get("RDISPATCH_WAVE_TOOL") or os.path.join(TOOLS, "wave.py")
 PY = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
 _RUN_FLAGS: List[frozenset] = []
 
 
 def run_flags() -> frozenset:
-    """Options `codex-local.py run` accepts, read once from its --help; empty when that fails."""
+    """Options `local-agents-run.py run` accepts, read once from its --help; empty when that fails."""
     if not _RUN_FLAGS:
         try:
-            out = subprocess.run([PY, CODEX_LOCAL, "run", "--help"], capture_output=True, text=True, timeout=30).stdout
+            out = subprocess.run([PY, LOCAL_AGENTS_RUN, "run", "--help"], capture_output=True, text=True, timeout=30).stdout
         except (OSError, subprocess.SubprocessError):
             out = ""
         _RUN_FLAGS.append(frozenset(re.findall(r"(?<![\w-])--[a-z][a-z0-9-]*", out)))
@@ -89,7 +89,7 @@ DEFAULT_CONFIG = {
                            r"usage limit", r"unauthori[sz]ed", r"connection (reset|refused|closed)", r"timed? ?out"],
 }
 FINAL = {"accepted", "handback", "refused", "orphaned"}
-LAUNCH_GRACE_SEC = 360  # above codex-local's 300 s ssh cap for the start step
+LAUNCH_GRACE_SEC = 360  # above local-agents-run's 300 s ssh cap for the start step
 IDLE_PY = "import os,sys,time;m=[os.path.getmtime(p) for p in sys.argv[1:] if os.path.exists(p)];print(int(time.time()-max(m)) if m else '')"
 STEP_RE = r'^\{"type":"item\.completed","item":\{"id":"[^"]*","type":"(command_execution|file_change|mcp_tool_call|web_search)"'
 SPEC_KEYS = {"repo", "task", "difficulty", "difficulty_reason", "review_round", "design_record", "provider", "provider_reason", "fallback_provider", "red_test", "must_not_change", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
@@ -286,7 +286,7 @@ def wave_tool() -> Any:
 
 
 def open_wave(spec: Dict[str, Any]) -> Tuple[Any, Dict[str, Any]]:
-    """spec.wave as an open wave of spec.repo that spec.branch has not joined; a member branch's fix round stays with codex-local."""
+    """spec.wave as an open wave of spec.repo that spec.branch has not joined; a member branch's fix round stays with local-agents-run."""
     mod = wave_tool()
     try:
         w = mod.load(spec["wave"])
@@ -297,7 +297,7 @@ def open_wave(spec: Dict[str, Any]) -> Tuple[Any, Dict[str, Any]]:
     if w.get("state") != "open":
         raise Refuse("wave %s is %s; members join only while it is open" % (spec["wave"], w.get("state")))
     if any(m.get("branch") == spec["branch"] for m in w["members"]):
-        raise Refuse("branch %s is already a member of wave %s; its fix round runs as codex-local.py run without --wave"
+        raise Refuse("branch %s is already a member of wave %s; its fix round runs as local-agents-run.py run without --wave"
                      % (spec["branch"], spec["wave"]))
     return mod, w
 
@@ -355,7 +355,7 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
         if not isinstance(spec["allow_duplicate"], str) or not spec["allow_duplicate"].strip():
             raise Refuse("spec.allow_duplicate must be the reason, a non-empty string")
         if "--allow-duplicate" not in run_flags():
-            raise Refuse("spec.allow_duplicate needs `codex-local.py run --allow-duplicate`, which this codex-local.py does not offer")
+            raise Refuse("spec.allow_duplicate needs `local-agents-run.py run --allow-duplicate`, which this local-agents-run.py does not offer")
     paths = spec.get("allowed_write_paths")
     if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p.strip() for p in paths):
         raise Refuse("spec.allowed_write_paths is required: a non-empty list of repo-relative paths, dir/ prefixes or globs")
@@ -365,14 +365,14 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
             raise Refuse("allowed path %r is absolute, climbs out, or allows everything" % p)
     for k in ("item", "dest"):
         if k in spec and (not isinstance(spec[k], str) or not spec[k].strip() or "\0" in spec[k]):
-            raise Refuse("spec.%s must be a non-empty string without NUL (codex-local --%s)" % (k, k))
+            raise Refuse("spec.%s must be a non-empty string without NUL (local-agents-run --%s)" % (k, k))
         if k in spec and "--" + k not in run_flags():
-            raise Refuse("spec.%s needs `codex-local.py run --%s`, which this codex-local.py does not offer" % (k, k))
+            raise Refuse("spec.%s needs `local-agents-run.py run --%s`, which this local-agents-run.py does not offer" % (k, k))
     arts = spec.get("artifacts", [])
     if not isinstance(arts, list) or not all(isinstance(p, str) and p.strip() and not p.startswith("/") and ".." not in p.split("/") for p in arts):
-        raise Refuse("spec.artifacts must be a list of relative paths without .. (codex-local --artifact)")
+        raise Refuse("spec.artifacts must be a list of relative paths without .. (local-agents-run --artifact)")
     if arts and "--artifact" not in run_flags():
-        raise Refuse("spec.artifacts needs `codex-local.py run --artifact`, which this codex-local.py does not offer")
+        raise Refuse("spec.artifacts needs `local-agents-run.py run --artifact`, which this local-agents-run.py does not offer")
     diff = spec.get("difficulty")
     if not isinstance(diff, int) or isinstance(diff, bool) or not 1 <= diff <= 5:
         raise Refuse("spec.difficulty is required: an integer 1-5")
@@ -923,7 +923,7 @@ def load_full(text: str) -> bool:
 
 
 def launch_failure_kind(rc: int, text: str) -> Optional[str]:
-    """Infra kind of a failed codex-local launch, or None for a refusal; a timeout without ssh errors is local queueing, not a down node."""
+    """Infra kind of a failed local-agents-run launch, or None for a refusal; a timeout without ssh errors is local queueing, not a down node."""
     if re.search(r"runs active on \S+ \(limit|runs active \(limit|Codex runs active on|at or above its \d+ cores|another `codex-local.py run` held", text):
         return "busy"
     if re.search(r"cannot reach host|shipping to|starting the run on|returned no home|ssh timed out", text):
@@ -944,15 +944,15 @@ def in_peak(now: float, peak: Dict[str, Any]) -> bool:
     return False
 
 
-def load_codex_local() -> Any:
-    spec = importlib.util.spec_from_file_location("codex_local_engine", CODEX_LOCAL)
+def load_local_agents_run() -> Any:
+    spec = importlib.util.spec_from_file_location("local_agents_run_engine", LOCAL_AGENTS_RUN)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)  # type: ignore[union-attr]
     return mod
 
 
 class CodexProvider(Provider):
-    """Codex models on the build nodes through codex-local.py (subprocess for run/report/retire, imported helpers for probes)."""
+    """Codex models on the build nodes through local-agents-run.py (subprocess for run/report/retire, imported helpers for probes)."""
     name = "codex"
     engine = "codex"
 
@@ -965,13 +965,13 @@ class CodexProvider(Provider):
     @property
     def cl(self) -> Any:
         if self._cl is None:
-            self._cl = load_codex_local()
+            self._cl = load_local_agents_run()
         return self._cl
 
     def fresh(self, fn: str, *args: Any) -> Any:
-        """Call a codex-local helper that re-reads its config files, reloading codex-local once if it refuses them.
+        """Call a local-agents-run helper that re-reads its config files, reloading local-agents-run once if it refuses them.
 
-        An install can give those files a field that only the new codex-local.py accepts, while this process still holds the old module.
+        An install can give those files a field that only the new local-agents-run.py accepts, while this process still holds the old module.
         """
         try:
             return getattr(self.cl, fn)(*args)
@@ -1008,7 +1008,7 @@ class CodexProvider(Provider):
         cl = self.cl
         hosts = {n: h for n, h in registry.items()
                  if (not allow or n in allow) and h.get("enabled", True) and not h.get("reverted") and not h.get("cloud")
-                 and not h.get("local_shell")  # codex-local refuses --verify-file there, and every launch carries one
+                 and not h.get("local_shell")  # local-agents-run refuses --verify-file there, and every launch carries one
                  and (not flag or h.get(flag)) and (self.engine == "codex" or h.get(self.engine))}
         out: Dict[str, int] = {}
 
@@ -1020,7 +1020,7 @@ class CodexProvider(Provider):
             if r.returncode:
                 self.health.fail(name, "down", cl.ssh_err(r))
                 return
-            if load_full(cl.ssh_text(r)):  # codex-local refuses a launch at this load, so skip the node rather than spend an attempt
+            if load_full(cl.ssh_text(r)):  # local-agents-run refuses a launch at this load, so skip the node rather than spend an attempt
                 return
             info = cl.parse_probe(cl.ssh_text(r))
             live = [d for d, x in info["runs"].items() if x["alive"] and not x["exit"]]
@@ -1064,7 +1064,7 @@ class CodexProvider(Provider):
         vfile = os.path.join(logdir, "verify.sh")
         with open(vfile, "w", encoding="utf-8") as f:
             f.write("set -o pipefail\n%s\n" % verify_cmd)
-        cmd = [PY, CODEX_LOCAL, "run", task, "--repo", repo, "--base", att["base_sha"], "--branch", att["branch"],
+        cmd = [PY, LOCAL_AGENTS_RUN, "run", task, "--repo", repo, "--base", att["base_sha"], "--branch", att["branch"],
                "--model", self.worker_model(att), "--effort", att["effort"], "--host", node, "--no-wait",
                "--verify-file", vfile, "--verify-timeout", str(self.lim["verify_timeout_sec"]),
                "--verify-gate-sec", str(self.lim["verify_gate_sec"])]
@@ -1092,13 +1092,13 @@ class CodexProvider(Provider):
             try:
                 g = subprocess.run(cmd + ["--gate-only"], capture_output=True, text=True, env=env, timeout=self.lim["launch_timeout_sec"])
             except subprocess.TimeoutExpired:
-                raise InfraError("busy", node, "codex-local run --gate-only timed out after %ss" % self.lim["launch_timeout_sec"], reusable=True)
+                raise InfraError("busy", node, "local-agents-run run --gate-only timed out after %ss" % self.lim["launch_timeout_sec"], reusable=True)
             if g.returncode:
                 glast = ((g.stderr + g.stdout).strip().splitlines() or ["rc=%d" % g.returncode])[-1][:300]
                 gkind = launch_failure_kind(g.returncode, g.stderr + g.stdout)
                 if gkind:
                     raise InfraError(gkind, node, glast, reusable=True)
-                raise Refuse("codex-local refused the launch: %s" % glast)
+                raise Refuse("local-agents-run refused the launch: %s" % glast)
         if rec:  # an earlier attempt of this dispatch wrote it, then its launch started no run
             try:
                 r = subprocess.run([PY, cl.RECORDS_PY, "task-update", rid, "--body-file", "-", "--reason", "rdispatch %s retry" % att["dispatch"]],
@@ -1123,7 +1123,7 @@ class CodexProvider(Provider):
                     rc = p.wait(timeout=min(5, left) if left > 0 else 5)
                     break
                 except subprocess.TimeoutExpired:
-                    # Once run-meta names the remote dir, codex-local is starting the run (ssh step capped at 300 s): killing it would orphan the run.
+                    # Once run-meta names the remote dir, local-agents-run is starting the run (ssh step capped at 300 s): killing it would orphan the run.
                     if time.monotonic() < deadline or (cl.load_meta(tdir).get("remote_dir") and time.monotonic() < deadline + LAUNCH_GRACE_SEC):
                         continue
                     p.kill()
@@ -1139,7 +1139,7 @@ class CodexProvider(Provider):
             if kind:
                 raise InfraError(kind, node, last if rc != 124 else "launch timed out after %ss: %s" % (self.lim["launch_timeout_sec"], last),
                                  reusable=not meta.get("remote_dir") and not os.path.exists(tdir))
-            raise Refuse("codex-local refused the launch: %s" % last[:300])
+            raise Refuse("local-agents-run refused the launch: %s" % last[:300])
         return {"node": node, "host": host, "task": task, "repo": repo, "tdir": tdir, "rdir": meta["remote_dir"], "pid": meta["pid"],
                 "base_sha": meta.get("base_sha") or att["base_sha"], "gate": meta["gate_dir"] + "/" + task,
                 "repo_dir": meta.get("repo_dir"), "run_sh_sha256": meta.get("run_sh_sha256"),
@@ -1285,7 +1285,7 @@ class CodexProvider(Provider):
             log = os.path.join(h["logdir"], "report.log")
             with open(log, "wb") as lf:
                 try:
-                    r = subprocess.run([PY, CODEX_LOCAL, "report", h["task"], "--repo", h["repo"], "--expect-sha256", h["digest"]],
+                    r = subprocess.run([PY, LOCAL_AGENTS_RUN, "report", h["task"], "--repo", h["repo"], "--expect-sha256", h["digest"]],
                                        stdout=lf, stderr=subprocess.STDOUT, timeout=900)
                 except subprocess.TimeoutExpired:
                     return "apply failed: report timed out after 900 s; check whether the patch was applied before applying it again"
@@ -1297,7 +1297,7 @@ class CodexProvider(Provider):
         log = os.path.join(h["logdir"], "retire.log")
         with open(log, "wb") as lf:
             try:
-                r = subprocess.run([PY, CODEX_LOCAL, "retire", h["task"], "--repo", h["repo"], "--reason",
+                r = subprocess.run([PY, LOCAL_AGENTS_RUN, "retire", h["task"], "--repo", h["repo"], "--reason",
                                     "rdispatch %s: %s" % (h.get("dispatch", "?"), reason)], stdout=lf, stderr=subprocess.STDOUT, timeout=600)
             except subprocess.TimeoutExpired:
                 return "retire failed: timed out after 600 s"
@@ -1874,13 +1874,13 @@ def receipt(st: Dict[str, Any], res: Optional[Dict[str, Any]], lim: Dict[str, An
             L += [cut("  " + x) for x in res["verify_tail"]]
         L.append(cut("result: %s; patch %s" % (res.get("applied"), res.get("patch"))))
         if st["status"] == "handback" and res.get("outcome") == "accepted":
-            L.append(cut("next: `codex-local.py report %s --repo %s --wt <clean worktree at %s>` applies the verified patch, then `rdispatch.py ack %s`"
+            L.append(cut("next: `local-agents-run.py report %s --repo %s --wt <clean worktree at %s>` applies the verified patch, then `rdispatch.py ack %s`"
                          % (res["task"], st["spec"]["repo"], str(st.get("base_sha") or "-")[:12], st["id"])))
         elif st["status"] == "handback":
             L.append(cut("next: re-dispatch with a corrected spec and \"seed_dispatch\": \"%s\" to start from %s, or take it over; then `rdispatch.py ack %s`"
                          % (st["id"], res.get("patch"), st["id"])))
         elif st["spec"].get("apply", True):
-            L.append("next: review the hunks, then codex-local.py commit %s --repo %s -m ... (or discard)" % (res["task"], st["spec"]["repo"]))
+            L.append("next: review the hunks, then local-agents-run.py commit %s --repo %s -m ... (or discard)" % (res["task"], st["spec"]["repo"]))
         else:
             L.append(cut("next: the run is retired; to use the change, dispatch it with \"seed_dispatch\": \"%s\" and \"apply\": true (or discard)"
                          % st["id"]))
@@ -1900,10 +1900,10 @@ def receipt(st: Dict[str, Any], res: Optional[Dict[str, Any]], lim: Dict[str, An
 
 def resolver(cfg: Dict[str, Any]) -> Callable[[Dict[str, Any]], Tuple[str, str, List[str]]]:
     def resolve(spec: Dict[str, Any]) -> Tuple[str, str, List[str]]:
-        reg = read_json(os.path.join(TOOLS, "codex-local.repos.json"), {})
+        reg = read_json(os.path.join(TOOLS, "local-agents-run.repos.json"), {})
         repo = reg.get(spec["repo"])
         if not isinstance(repo, dict) or not repo.get("repo"):
-            raise Refuse("repo %s is not a codex-local repository with a path" % spec["repo"])
+            raise Refuse("repo %s is not a local-agents-run repository with a path" % spec["repo"])
         path = repo["repo"]
         base, wave = spec.get("base"), None
         if spec.get("wave"):
@@ -1933,7 +1933,7 @@ def resolver(cfg: Dict[str, Any]) -> Callable[[Dict[str, Any]], Tuple[str, str, 
 
 
 class PiProvider(CodexProvider):
-    """A non-Codex model run through pi on nodes whose codex-local hosts entry has a pi wrapper; skipped, never failed, while disabled or in its peak window.
+    """A non-Codex model run through pi on nodes whose local-agents-run hosts entry has a pi wrapper; skipped, never failed, while disabled or in its peak window.
 
     With providers.<name>.tunnel, the model's server is reachable only from this machine: each run gets its own ssh reverse tunnel,
     closed at finish and bounded by a remote sleep, and a models file that points pi at the tunnel (README "pi 节点").
@@ -1957,7 +1957,7 @@ class PiProvider(CodexProvider):
         if in_peak(now, self.pcfg.get("peak_utc") or {}):
             return False, "%s peak window (UTC)" % self.name
         if "--engine" not in run_flags():
-            return False, "codex-local.py run offers no --engine"
+            return False, "local-agents-run.py run offers no --engine"
         if self.pcfg.get("tunnel"):
             why = self.endpoint_state()
             if why:

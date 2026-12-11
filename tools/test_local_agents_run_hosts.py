@@ -1,4 +1,4 @@
-"""Tests for `codex-local.py run --host`, host reports and host status; run: /usr/bin/python3 -m pytest -q test_codex_local_hosts.py"""
+"""Tests for `local-agents-run.py run --host`, host reports and host status; run: /usr/bin/python3 -m pytest -q test_local_agents_run_hosts.py"""
 import argparse
 import importlib.util
 import io
@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-SRC = Path(__file__).with_name("codex-local.py")
+SRC = Path(__file__).with_name("local-agents-run.py")
 FAKE_SSH = '''#!/usr/bin/python3
 import json, os, sys
 d = os.environ["FAKE_SSH_DIR"]
@@ -83,7 +83,7 @@ class FakeRecords:
 
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
-    spec = importlib.util.spec_from_file_location("codex_local_hosts_under_test", SRC)
+    spec = importlib.util.spec_from_file_location("local_agents_run_hosts_under_test", SRC)
     cl = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(cl)
     home = tmp_path / "home"
@@ -121,7 +121,7 @@ def env(tmp_path, monkeypatch):
     (sd / "probe.out").write_text(BASE_PROBE)
     monkeypatch.setenv("PATH", str(fake) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("FAKE_SSH_DIR", str(sd))
-    monkeypatch.setenv("CODEX_LOCAL_POLL_S", "0")
+    monkeypatch.setenv("LOCAL_AGENTS_RUN_POLL_S", "0")
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "sess-1")
     monkeypatch.setattr(cl, "records_store",
                         lambda: (FakeRecords(home / "task-t1.md", "Change a.txt."), SimpleNamespace(close=lambda: None)))
@@ -225,7 +225,7 @@ def test_run_wait_prints_exit_line_with_local_worktree(env, capsys):
         env.cl.cmd_run(run_args(env, wait=None))
     assert exc.value.code == 3
     out = capsys.readouterr().out
-    assert "local codex t1 exit=3 wt=%s dirty=2 end=1500" % env.wt in out and "next: codex-local.py report t1 --repo demo" in out
+    assert "local codex t1 exit=3 wt=%s dirty=2 end=1500" % env.wt in out and "next: local-agents-run.py report t1 --repo demo" in out
     assert "local codex t1 exit=3 wt=%s dirty=2" % env.wt in (env.home / "t1" / "launch.log").read_text()
     events = [json.loads(p.read_text()) for p in sorted((env.tmp / "events").glob("*.json"))]
     assert [(e["kind"], e["run"]["state"], e["run"]["host"], e["run"]["task"]) for e in events] == [
