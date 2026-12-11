@@ -17,7 +17,7 @@ Terms
 
 - Verify live issue, PR and branch state before writing a brief; stop if the item is already delivered. [manual]
 - Look for a branch or worktree already carrying the item (`git branch --list`, `git worktree list`, open PRs); it folds into that PR, never a new run. [manual]
-- Open a wave with one triage of every ready item: `wave.py open` records the base commit, the members that already have a PR and the close deadline; each new run joins with `codex-local.py run --wave <id>` and starts at that base. A wave takes packages of one type, so its PR holds one type (rul-directive-2026-12-08-general-gates-no-domain-lists). [wave.py, codex-local.py]
+- Open a wave with one triage: `wave.py open` takes the named items (`--item`, `--pr`) and the opening lane's own ready items (`--lane`, the lane named in an item's newest note), records the base commit, the members that already have a PR and the close deadline; each new run joins with `codex-local.py run --wave <id>` and starts at that base. A wave takes packages of one type, so its PR holds one type. [wave.py, codex-local.py]
 - Before a parallel wave, run `conflict-matrix.py --repo <clone> --open-prs --local-ahead --fetch`, generated files excluded. [conflict-matrix.py: report]
 - Packages with a real conflict (overlapping hunks or a shared migration chain) share one worktree and one PR; overlap without a conflict runs in parallel. [conflict-matrix.py: report]
 - Work that depends on an unmerged PR stacks on that PR's pushed head instead of waiting; the stacked PR names its base, merge order and acceptance. [manual]
@@ -131,6 +131,7 @@ Every brief states:
 - Delete a branch or worktree only when every commit is reachable from the default branch or its head equals a merged or closed PR head that is still fetchable (`git ls-remote origin refs/pull/<n>/head` returns that head), nothing is uncommitted and no Owner retention applies; re-check the head at deletion. [manual]
 - Remove a worktree with `git worktree remove`, then `git worktree prune`; never delete its directory. [manual]
 - Record every deletion of a branch, worktree or file set in the PR description or a record. [manual]
+- Branch owner for stop-guard refusals: the owner of an unpushed branch is, in order, its Codex run's owner (the run's `CLAIMED` file, then its run-meta owner), then the `owner=` field of the queue line naming the branch or its open PR, then that line's newest note, then the routing rules. A queue line for a PR's branch therefore carries `owner=<lane>`; without one, a refusal for the unpushed branch (a land merge, for example) falls to routing. [work-owed-guard.py `owner_of`, work_sources/gh_queue.py]
 - Before reporting, run `stray-procs.sh <own worktree>` and name what it lists; only the coordinator kills, with scoped evidence. [stray-procs.sh: refuses unsafe kill scopes]
 - Close issues verified as delivered on the default branch; leave a partly delivered umbrella issue open with its remaining work. [manual]
 
