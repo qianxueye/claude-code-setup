@@ -9,6 +9,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MARKER = os.environ.get("ROLE_MARKER") or "lane-role"
+LANE_START = os.path.join(os.path.expanduser("~/.claude/tools"), "lane-start.py")
 GUARD = os.path.expanduser(os.environ.get("STOP_GUARD_PATH") or "") or os.path.join(HERE, "dispatch-stop-guard.py")
 
 
@@ -36,6 +37,15 @@ def register(name):
     return p.stdout.strip()
 
 
+def checklist(name):
+    """The role's standard start brief from lanes.json, or "" when the role has none."""
+    try:
+        p = subprocess.run([sys.executable, LANE_START, name], capture_output=True, text=True, timeout=10)
+        return p.stdout.strip() if p.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def main():
     data = json.load(sys.stdin)
     names = roles_in(data.get("prompt") or "")
@@ -51,6 +61,9 @@ def main():
             continue
         if result.startswith("role "):
             done.append("registered " + result)
+            brief = checklist(name)
+            if brief:
+                done.append("start checklist for %s:\n%s" % (name, brief))
         else:
             print("role-autoregister: %s: %s" % (name, result), file=sys.stderr)
     if done:
