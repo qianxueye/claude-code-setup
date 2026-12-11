@@ -96,6 +96,8 @@ def register(roles_path, role, session, now=None):
             raise RuntimeError("roles.json is not a registry object with a roles map, refusing to overwrite it")
         roles = doc.setdefault("roles", {})
         roles[role] = {"session": session, "at": now if now is not None else time.time()}
+        if os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET"):
+            roles[role]["socket"] = os.environ["CLAUDE_CODE_MESSAGING_SOCKET"]
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(roles_path) or ".", prefix=".roles.")
         with os.fdopen(fd, "w") as f:
             json.dump(doc, f, indent=1)

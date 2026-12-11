@@ -107,10 +107,18 @@ def redesign_ok(rid: str, pr: int) -> bool:
 
 def report_unanswered(repo: str, n: int) -> None:
     """Print the PR's unresolved review threads; a read failure prints nothing and never refuses."""
-    q = "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){reviewThreads(first:100){nodes{isResolved path line comments(first:1){nodes{author{login}}}}}}}}"
+    q = ("query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){pullRequest(number:$n){reviewThreads(first:100,after:$c)"
+         "{pageInfo{hasNextPage endCursor} nodes{isResolved path line comments(first:1){nodes{author{login}}}}}}}}")
+    nodes, cursor = [], None
     try:
         o, r = repo.split("/")
-        nodes = json.loads(sh("gh", "api", "graphql", "-f", f"query={q}", "-f", f"o={o}", "-f", f"r={r}", "-F", f"n={n}"))["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
+        for _ in range(50):  # bounded: 5000 threads
+            args = ["gh", "api", "graphql", "-f", f"query={q}", "-f", f"o={o}", "-f", f"r={r}", "-F", f"n={n}"] + (["-f", f"c={cursor}"] if cursor else [])
+            page = json.loads(sh(*args))["data"]["repository"]["pullRequest"]["reviewThreads"]
+            nodes += page["nodes"]
+            if not page["pageInfo"]["hasNextPage"]:
+                break
+            cursor = page["pageInfo"]["endCursor"]
     except Exception:
         return
     open_ = [t for t in nodes if not t["isResolved"]]

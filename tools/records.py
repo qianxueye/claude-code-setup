@@ -3326,9 +3326,9 @@ def cmd_queue_compact(con, a):
 
 
 ARCHIVE_AGE_HOURS = 24  # plain configuration: hours a [done] queue line stays unchanged before queue-archive moves it
-ARCHIVE_ITEM = re.compile(r"^(\d+[a-z]?(?:\.\d+)?)\. \[done\] ")
-WAIT_ITEM = re.compile(r"^\d+[a-z]?(?:\.\d+)?\. \[wait ([^\]]+)\]")
-QUEUE_ID_OF = re.compile(r"^(\d+[a-z]?(?:\.\d+)?)\. \[")
+ARCHIVE_ITEM = re.compile(r"^\s*-?\s*(\d+[a-z]?(?:\.\d+)?)\. \[done\] ")
+WAIT_ITEM = re.compile(r"^\s*-?\s*\d+[a-z]?(?:\.\d+)?\. \[wait ([^\]]+)\]")
+QUEUE_ID_OF = re.compile(r"^\s*-?\s*(\d+[a-z]?(?:\.\d+)?)\. \[")
 
 
 def waited_ids(body, ids):
@@ -3345,12 +3345,17 @@ def waited_ids(body, ids):
 
 
 def unchanged_since(con, rid, lines, cutoff):
-    """Subset of lines present verbatim in the newest stored body of rid at or before cutoff (ISO UTC)."""
-    row = con.execute("SELECT json_extract(payload,'$.body') FROM changes WHERE record_id=? AND at<=? "
-                      "AND json_extract(payload,'$.body') IS NOT NULL ORDER BY id DESC LIMIT 1", (rid, cutoff)).fetchone()
-    if row is None:
-        return set()
-    return lines & set(row[0].split("\n"))
+    """Subset of lines present verbatim in every stored version of rid from the newest one at or before cutoff (ISO UTC) to the latest."""
+    keep, started = set(lines), False
+    for ch, _, state in record_versions(con, rid):
+        body = state.get("body")
+        if not isinstance(body, str):
+            continue
+        if ch["at"] <= cutoff:
+            keep, started = set(lines) & set(body.split("\n")), True
+        elif started:
+            keep &= set(body.split("\n"))
+    return keep if started else set()
 
 
 def archive_plan(con, body, abody, rid, hours, only=None):
@@ -3398,7 +3403,6 @@ def queue_archive(con, rid, apply=False, hours=ARCHIVE_AGE_HOURS, actor="records
     if not apply or not move:
         return plan
     con.execute("BEGIN IMMEDIATE")
-    published = None
     try:
         rec = get_record(con, rid)
         old_body = rec["data"]["body"]
@@ -3417,26 +3421,12 @@ def queue_archive(con, rid, apply=False, hours=ARCHIVE_AGE_HOURS, actor="records
             insert_change(con, "task", aid, "update", {"body": atext, "title": task_title(atext)}, actor, "queue-archive")
         else:
             insert_change(con, "task", aid, "add", task_payload(atext, None), actor, "queue-archive")
-            try:
-                write_readonly(apath, atext, exclusive=True)
-            except FileExistsError:
-                raise FileGuard("%s appeared during the archive move and is kept; nothing was changed" % apath)
-            made = os.lstat(str(apath))
-            published = (apath, made.st_dev, made.st_ino)
         con.execute("COMMIT")
     except BaseException:
         con.execute("ROLLBACK")
-        if published:
-            try:
-                st = os.lstat(str(published[0]))
-                if (st.st_dev, st.st_ino) == published[1:]:
-                    os.unlink(str(published[0]))
-            except OSError:
-                pass
         raise
     render_task(get_record(con, rid), old_body)
-    if arec:
-        render_task(get_record(con, aid), abody)
+    render_task(get_record(con, aid), abody)
     render_kind_index(con, "task")
     plan.update(lines_moved=len(move), already_archived=len(dup), active_bytes_after=len(new.encode()), archive_bytes_after=len(atext.encode()))
     return plan

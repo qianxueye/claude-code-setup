@@ -313,6 +313,7 @@ def _wave_exempt(branch, now=None):
 
 
 _DISPATCH = {}
+_DISPATCH_UNREADABLE = [False]
 
 
 def _dispatch_item(now):
@@ -332,6 +333,7 @@ def _dispatch_item(now):
         o = _DISPATCH[p].owed(now, c["dispatch_wake_idle_min"])
     except Exception as e:  # noqa: BLE001 - a broken dispatch guard must not stop the work-owed wake
         _log("dispatch guard failed (%r); no dispatch wake this pass" % e)
+        _DISPATCH_UNREADABLE[0] = True
         return None
     if not o or o[2] is None:  # no dispatch ever recorded: no dispatching session to wake
         return None
@@ -418,6 +420,9 @@ def owned_items(sid, now):
         except Exception as e:
             record_error("moved", e)
             unverified = True
+        if time.time() >= end:  # the check itself used the budget: its answer may be an unknown from a timed-out read
+            _log("verify-timeout item=%s; stop passes" % i.get("id"))
+            continue
         if _head_key(i) in (_load(item_state_path(i["id"]), {}) or {}).get("refused_heads", []):
             _count_refusal([i], sid, now, escalate=True)
             continue
@@ -455,22 +460,29 @@ def _head_key(item):
 
 
 def _count_refusal(items, sid, now, escalate):
-    """Add one refusal and its head to each item's state file, or mark the item escalated; False when a state file could not be written."""
-    ok = True
+    """Add one refusal and its head to each item's state file, or mark the item escalated at its head; all or none are stored (False when none)."""
+    done = []
     for i in items:
         p = item_state_path(i["id"])
-        ent = _load(p, {}) or {}
-        ent.update(id=i["id"], owner_sid=sid, refusals=int(ent.get("refusals") or 0) + (0 if escalate else 1))
+        old = _load(p, {}) or {}
+        ent = dict(old, id=i["id"], owner_sid=sid, refusals=int(old.get("refusals") or 0) + (0 if escalate else 1))
+        hk = _head_key(i)
         if not escalate:
-            ent["refused_heads"] = (ent.get("refused_heads") or [])[-4:] + [_head_key(i)]
-        if escalate and not ent.get("escalated_at"):
-            ent.update(escalated_at=now, escalated_sid=sid)
+            ent["refused_heads"] = (old.get("refused_heads") or []) + [hk]
+        elif not old.get("escalated_at") or old.get("escalated_head") != hk:
+            ent.update(escalated_at=now, escalated_sid=sid, escalated_head=hk)
         try:
             _save(p, ent)
+            done.append((p, old))
         except OSError as e:
             record_error("item-state write", e)
-            ok = False
-    return ok
+            for q, prev in done:
+                try:
+                    _save(q, prev)
+                except OSError:
+                    pass
+            return False
+    return True
 
 
 def _items_text(items):
@@ -605,6 +617,7 @@ def _wake(now, ws):
         return ok
 
     rep, _at = _fresh_report(now)
+    _DISPATCH_UNREADABLE[0] = False
     (notices, unknown), gseen = global_notices(rep), ws.setdefault("global_woken", {})
     fb = _session_of(c["fallback_role"], _roles())
     if fb:
@@ -625,15 +638,18 @@ def _wake(now, ws):
     if by_sid.pop("", None):
         _log("wake unresolved owners: no session registered for the owner role (register with --role)")
     woken = ws.setdefault("woken", {})
-    if rep and not os.path.exists(path("HOLD")):
+    if rep and not os.path.exists(path("HOLD")) and not _DISPATCH_UNREADABLE[0]:
         for sid in [x for x in woken if x not in by_sid]:
             del woken[sid]  # an emptied set is woken again when it returns
     for sid, items in sorted(by_sid.items()):
         key = ",".join(sorted(i["id"] if _head_key(i) == i["id"] else "%s@%s" % (i["id"], _head_key(i)) for i in items))
-        if (woken.get(sid) or {}).get("key") == key:
+        ent = woken.get(sid) or {}
+        if ent.get("key") == key and ent.get("seen", key) == key:
             continue
         if send(sid, key, "Work owed by this session: %s. Act on each now." % _items_text(items), ""):
-            woken[sid] = {"key": key, "at": now}
+            woken[sid] = {"key": key, "seen": key, "at": now}
+        else:
+            woken[sid] = dict(ent, seen=key)  # the batch changed but was not delivered: a later return to the delivered batch is announced again
     try:
         _save(path("wake-state.json"), ws)
     except OSError:

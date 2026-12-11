@@ -19,13 +19,14 @@ def read(path):
 
 
 def with_imports(path, seen):
+    path = os.path.realpath(path)
     if path in seen:
         return []
     seen.add(path)
     text = read(path)
     out = [(path, len(text))] if text else []
     for m in re.finditer(r"(?m)^@(\S+)", text):
-        out += with_imports(os.path.expanduser(m.group(1)), seen)
+        out += with_imports(os.path.join(os.path.dirname(path), os.path.expanduser(m.group(1))), seen)
     return out
 
 
@@ -33,7 +34,7 @@ def project_files(cwd):
     files, d = [], cwd
     while d and d != os.path.dirname(d):
         p = os.path.join(d, "CLAUDE.md")
-        if os.path.isfile(p) and p != os.path.join(HOME, ".claude", "CLAUDE.md"):
+        if os.path.isfile(p) and os.path.realpath(p) != os.path.realpath(os.path.join(HOME, ".claude", "CLAUDE.md")):
             files.append(p)
         d = os.path.dirname(d)
     return files

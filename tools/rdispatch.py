@@ -329,22 +329,45 @@ def wave_end(spec: Dict[str, Any]) -> str:
 DESIGN_SECTIONS = ("State model", "Invariants", "Verify")
 
 
-def design_record_gap(rid: str) -> str:
-    """Why task record rid is not a design record (empty when it is): State model, Invariants and Verify are non-empty and Verify names a test id or CLI."""
+APPROVAL_KIND = "ruling"  # plain configuration: record kind that can approve added tests
+APPROVAL_STATUSES = ("current", "decided")  # plain configuration: statuses of such a record that count as approved
+
+
+def read_record(rid: str) -> Optional[Dict[str, Any]]:
+    """The record rid as records.py prints it, or None when it does not exist or cannot be read."""
     try:
         r = subprocess.run([PY, os.path.expanduser("~/.claude/tools/records.py"), "get", rid], capture_output=True, text=True, timeout=60,
                            env=dict(os.environ, RECORDS_ACTOR=os.environ.get("RECORDS_ACTOR") or "rdispatch"))
-        body = str((json.loads(r.stdout).get("data") or {}).get("body") or "") if r.returncode == 0 else None
+        doc = json.loads(r.stdout) if r.returncode == 0 else None
     except (OSError, ValueError, subprocess.SubprocessError):
-        body = None
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def approval_gap(rid: str) -> str:
+    """Why rid is not a stored approval for added tests (empty when it is): a record of APPROVAL_KIND in one of APPROVAL_STATUSES."""
+    rec = read_record(rid)
+    if rec is None:
+        return "record %s does not exist or cannot be read" % rid
+    if rec.get("kind") != APPROVAL_KIND or rec.get("status") not in APPROVAL_STATUSES:
+        return "record %s is not a %s with status %s" % (rid, APPROVAL_KIND, "/".join(APPROVAL_STATUSES))
+    return ""
+
+
+def design_record_gap(rid: str) -> str:
+    """Why task record rid is not a design record (empty when it is): State model, Invariants and Verify are non-empty and Verify names a test id or command."""
+    rec = read_record(rid)
+    body = str(((rec or {}).get("data") or {}).get("body") or "") if rec else None
     if body is None:
         return "record %s does not exist or cannot be read" % rid
-    heads = [(m.start(), m.end(), m.group(1)) for m in re.finditer(r"^\s*(%s)\s*:?\s*$" % "|".join(DESIGN_SECTIONS), body, re.M)]
-    text = {h[2]: body[h[1]:(heads[i + 1][0] if i + 1 < len(heads) else len(body))].strip() for i, h in enumerate(heads)}
+    names = {x.lower(): x for x in DESIGN_SECTIONS}
+    heads = [(m.start(), m.end(), names.get((m.group("h") or m.group("b")).strip("*: ").lower()) or "")
+             for m in re.finditer(r"^\s*(?:#{1,6}\s*(?P<h>.+?)|(?P<b>%s))\**\s*:?\s*$" % "|".join(DESIGN_SECTIONS), body, re.M | re.I)]
+    text = {h[2]: body[h[1]:(heads[i + 1][0] if i + 1 < len(heads) else len(body))].strip() for i, h in enumerate(heads) if h[2]}
     empty = [x for x in DESIGN_SECTIONS if not text.get(x)]
     if empty:
         return "record %s lacks non-empty section(s): %s" % (rid, ", ".join(empty))
-    if not re.search(r"\S+\.py::\S+|[\w./-]+\.(?:py|sh)\s+[\w-]+", text["Verify"]):
+    if not re.search(r"\S+\.py::\S+|[\w./-]+\.(?:py|sh)\s+[\w-]+|`[^`\n]*\s[^`\n]*`|^\s*\$\s*\S+|\b(?:make|pytest|npm|cargo|go)\s+\S+", text["Verify"], re.M):
         return "record %s: its Verify section names no test id (path::name) or CLI command" % rid
     return ""
 
@@ -428,12 +451,16 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
         gap = (design_record_gap(design) if design else "spec.design_record is not set") if hit else ""
         if hit and gap:
             raise Refuse("difficulty L%d touching a path of require_design_record.paths (%s) needs spec.design_record: %s" % (level, hit[0], gap))
-    rb = spec.get("review_round_budget")
-    if rb is not None and (not isinstance(rb, int) or isinstance(rb, bool) or rb < 1):
-        raise Refuse("spec.review_round_budget must be a positive integer")
+    rb = spec["review_round_budget"] if "review_round_budget" in spec else cfg["limits"]["review_round_budget"]
+    if not isinstance(rb, int) or isinstance(rb, bool) or rb < 1:
+        raise Refuse("spec.review_round_budget (or limits.review_round_budget) must be a positive integer")
     ta = spec.get("test_approval")
     if ta is not None and (not isinstance(ta, str) or not ta.strip()):
         raise Refuse("spec.test_approval must be the approval id, a non-empty string")
+    if ta is not None and (cfg.get("refuse_added_tests") or {}).get("enabled"):
+        gap = approval_gap(ta.strip())
+        if gap:
+            raise Refuse("spec.test_approval is not a stored approval: %s" % gap)
     if spec.get("provider") and level <= cfg["limits"]["provider_reason_max_level"] and not (isinstance(spec.get("provider_reason"), str) and spec["provider_reason"].strip()):
         raise Refuse("spec.provider pins an executor at L%d; leave it unset so the ladder picks, or give spec.provider_reason" % level)
     if spec.get("timeout_sec") is not None:
@@ -553,7 +580,7 @@ def verify_script(spec: Dict[str, Any], cfg: Dict[str, Any], base_sha: str) -> s
     cv = cfg.get("cheap_verify_first") or {}
     first = ""
     if cv.get("enabled") and cv.get("cmd") and spec.get("repo") in (cv.get("repos") or []):
-        first = ('C="$TMPDIR/rdispatch-cheap.log"; { %s; } > "$C" 2>&1 || { echo "cheap phase failed: %s"; tail -n 40 "$C"; exit 1; }\n'
+        first = ('C="$TMPDIR/rdispatch-cheap.log"; ( %s ) > "$C" 2>&1 || { echo "cheap phase failed: %s"; tail -n 40 "$C"; exit 1; }\n'
                  % (cv["cmd"], cv["cmd"].replace('"', "'")))
     if not spec.get("red_test"):
         return first + spec["verify_cmd"]
@@ -709,8 +736,15 @@ def added_tests(files: List[Dict[str, Any]]) -> List[str]:
         if f["new"]:
             out.append(path)
             continue
-        defs = {k: {m.group(1) for l in f["lines"] if l.startswith(k) for m in [re.match(r"^.\s*(?:async\s+)?def\s+(test\w*)", l)] if m} for k in "+-"}
-        out += ["%s::%s" % (path, n) for n in sorted(defs["+"] - defs["-"])]
+        ctx, defs = "", {"+": set(), "-": set()}
+        for l in f["lines"]:  # a test is identified by its hunk's enclosing class or function, its indentation and its name
+            if l.startswith("@@"):
+                ctx = l.split("@@", 2)[2].strip() if l.count("@@") >= 2 else ""
+                continue
+            m = re.match(r"^([+-])(\s*)(?:async\s+)?def\s+(test\w*)", l)
+            if m:
+                defs[m.group(1)].add((ctx, len(m.group(2)), m.group(3)))
+        out += ["%s::%s" % (path, n) for _, _, n in sorted(defs["+"] - defs["-"])]
     return out
 
 
@@ -754,7 +788,8 @@ def touches_paths(allowed: List[str], patterns: List[str]) -> List[str]:
     """Allowed entries that can change a file under patterns; a plain entry hits only when a pattern covers it or lies below it."""
     wild = re.compile(r"[*?\[]")
     return ["%s ~ %s" % (a, p) for a in allowed for p in patterns if
-            (_may_meet(a, p) if wild.search(a) else path_allowed(a, [p]) or wild.split(p, 1)[0].startswith(a.rstrip("/") + "/"))]
+            (_may_meet(a, p) if wild.search(a) else path_allowed(a, [p]) or wild.split(p, 1)[0].startswith(a.rstrip("/") + "/")
+             or (a.endswith("/") and _may_meet(a + "*", p)))]
 
 
 def paths_overlap(a: List[str], b: List[str]) -> List[str]:

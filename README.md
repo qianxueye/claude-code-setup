@@ -185,8 +185,8 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 - 释放：只有守卫自己能核实的状态变化才释放一项：提交或推送、合并、关闭、标记 ready、新的 head、分支被删、运行开始或退役。消息、队列备注、台账行都不释放。
 - 交接：运行目录里的 `CLAIMED` 文件写入新负责人，阻拦随之转给新负责人。负责人在停止时即时解析，不读报告里旧的标注。
 - 等待：`[wait]` 行只在依赖未解决时有效（依赖是开着的 PR、没标 done 的队列行；PR 状态读不到时按未解决处理）。`[later]` 行引用一个有效的 `ruling:<id>` 时，其分支被搁置。
-- 每个 head 只拒绝一次：对一个工作项，停止被拒绝一次，记下当时的 head（PR 的 head、分支或遗留项的 sha，没有时用项 id）；同一 head 上之后的停止放行，该项记为已升级，进入报告的 `escalations`，由监督者读取。head 变了再拒绝一次。一轮的续停链里最多拒绝 `refusal_cap` 次，超过后放行并把这些项记为已升级。项不再出现在新报告里时，它记下的 head 被清空。拒绝没能写进状态文件时，这次停止直接放行。
-- 监督者路由：`config/work-owed.example.json` 把 `run`、`leftover`、`dispatch` 路由到 `supervisor`；监督者没有在线会话时这些项按上面的规则落到 `fallback_role`。
+- 每个 head 只拒绝一次：对一个工作项，停止被拒绝一次，记下当时的 head（PR 的 head、分支或遗留项的 sha，没有时用项 id）；同一 head 上之后的停止放行，该项记为已升级，进入报告的 `escalations`，由监督者读取；报告生成器对每次升级只输出一行 `ESCALATED-NEW`（供监控匹配），完整列表仍每次输出 `ESCALATED`。head 变了再拒绝一次。一轮的续停链里最多拒绝 `refusal_cap` 次，超过后放行并把这些项记为已升级。项不再出现在新报告里时，它记下的 head 被清空。拒绝没能写进状态文件时，这次停止直接放行。
+- 监督者路由：`config/work-owed.example.json` 把 `run`、`leftover`、`dispatch` 路由到 `supervisor`；监督者没有在线会话时这些项按上面的规则落到 `fallback_role`。路由只对没有记录负责人的运行生效；运行默认属于启动它的会话，要让监督者收，启动时加 `--owner supervisor`。
 - 角色过期：角色登记超过 `role_expiry_min` 分钟，且记录过的收件 socket 都已不存在时，不再拥有工作项，这些项落到 `fallback_role`；从未记录过 socket（没有 `CLAUDE_CODE_MESSAGING_SOCKET`）或登记里没有时间的条目不过期。
 - 读取失败不丢项：来源某个采集器失败时，报告保留它上一轮的项并标 `unverified`，在 `suppressed` 里列出。
 - 可见性：报告里的 `suppressed` 列出所有被隐藏的项和原因，`escalations` 列出所有升级项。
@@ -329,7 +329,7 @@ EOF
 - 可选的验收规则，默认都关闭，都是普通配置，示例见 `config/rdispatch.example.json`：
   - `require_design_record`：`enabled` 为 true 时，有效级别不低于 4 且 `allowed_write_paths` 与 `paths` 重叠的派工必须带 `design_record`，该任务记录的 `State model`、`Invariants`、`Verify` 三节都非空，且 `Verify` 写明测试 id（`路径::名称`）或命令；否则拒绝。
   - `cheap_verify_first`：`enabled` 为 true 且 `spec.repo` 在 `repos` 里时，验收脚本先运行 `cmd`（仓库的快速检查阶段），失败则不再跑指定的测试；`max_seconds` 是启用它的时长上限（实测值）。
-  - `refuse_added_tests`：`enabled` 为 true 时，补丁新增测试文件或测试函数而规格没有 `test_approval`（批准 id，非空字符串）就拒绝。
+  - `refuse_added_tests`：`enabled` 为 true 时，补丁新增测试文件或测试函数而规格没有 `test_approval` 就拒绝；`test_approval` 必须是库里存在的、种类为 `ruling`、状态为 `current` 或 `decided` 的记录 id，否则规格被拒绝。
   - `limits.review_round_budget`（默认 2，规格里的 `review_round_budget` 可覆盖）：写进任务说明，执行方在这个审查轮数用完时停手，在 `not_done` 里报告需要重新设计。
 - `goal` 写一句话，细节放进 `steps`。超过 `limits.goal_sentences` 句（默认 2）时规格不合格，拒绝信息写明句数。
 - 「」检查只看主会话自己写的 `goal`、`steps`、`allow_duplicate` 和 `rulings`。local-agents-run 的 `run` 提供 `--quotes-checked` 时，rdispatch 传这个参数，local-agents-run 就不再检查整份任务正文，因为正文里的仓库内容片段和日志可能引用界面文字。

@@ -55,7 +55,7 @@
           "name": "work-owed watch",
           "timeout_min": 30,
           "rearm": "at expiry",
-          "command": "tail -n 0 -F ~/.claude/tools/work-owed-watch.log | grep -E --line-buffered 'dispatch now|dispatch owed|could not wake|uncollected|ended|stale|ESCALATED|Traceback|Error' | awk '{print substr($0,1,220); fflush()}'"
+          "command": "tail -n 0 -F ~/.claude/tools/work-owed-watch.log | grep -E --line-buffered 'dispatch now|dispatch owed|could not wake|uncollected|ended|stale|ESCALATED-NEW|Traceback|Error' | awk '{print substr($0,1,220); fflush()}'"
         }
       ]
     },

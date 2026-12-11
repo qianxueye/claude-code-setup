@@ -368,6 +368,6 @@
   "limits.review_round_budget": "plain configuration; reviewed heads an executor may spend on a package before the owner sends the redesign packet; printed in each brief, spec.review_round_budget overrides",
   "require_design_record": "plain configuration; with enabled true, a run at difficulty 4 or higher whose allowed_write_paths overlap paths needs spec.design_record (a task record with non-empty State model, Invariants and Verify sections); paths lists the code that needs a design record first",
   "cheap_verify_first": "plain configuration; with enabled true and spec.repo in repos, verify runs cmd (the repository's cheap check phase) before the named tests; max_seconds is the longest measured cheap-phase duration under which it may be enabled",
-  "refuse_added_tests": "plain configuration; with enabled true, check_patch refuses a patch that adds a test file or test function unless spec.test_approval names an approval id"
+  "refuse_added_tests": "plain configuration; with enabled true, check_patch refuses a patch that adds a test file or test function unless spec.test_approval names a stored approval record (kind ruling, status current or decided)"
  }
 }
