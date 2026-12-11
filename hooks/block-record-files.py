@@ -17,7 +17,7 @@ ROOTS = sorted({
     os.path.realpath(os.path.join(HOME, ".claude", "projects")),
 })
 EXTS = (".md", ".markdown", ".txt", ".text", ".rst", ".adoc")
-REPOS = os.path.join(HOME, ".claude", "tools", "codex-local.repos.json")
+REPOS = os.path.join(HOME, ".claude", "tools", "local-agents-run.repos.json")
 
 
 def preamble_paths():
