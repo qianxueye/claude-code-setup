@@ -605,13 +605,13 @@ def codex_active_count(session_id):
     if not session_id:
         return 0
     probe = subprocess.run(
-        ["pgrep", "-f", r"codex exec --json|(local|mobile)-impl\.sh|codex-local\.py run"],
+        ["pgrep", "-f", r"codex exec --json|(local|mobile)-impl\.sh|(codex-local|local-agents-run)\.py run"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.5,
     )
     if probe.returncode != 0:
         return 0
     out = subprocess.run(
-        ["/usr/bin/python3", os.path.expanduser("~/.claude/tools/codex-local.py"),
+        ["/usr/bin/python3", os.path.expanduser("~/.claude/tools/local-agents-run.py"),
          "status", "--json", "--active-only", "--session", str(session_id)],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=1.5,
     )

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Per-host FIFO queue of codex-local launches; args are stored as a JSON list and run without a shell.
+"""Per-host FIFO queue of local-agents-run launches; args are stored as a JSON list and run without a shell.
 
 POLL_S and MAX_AGE_S are plain configuration (env CODEX_QUEUE_POLL_S, CODEX_QUEUE_MAX_AGE_S).
 """
@@ -14,10 +14,10 @@ import time
 import uuid
 
 DIR = os.environ.get("CODEX_QUEUE_DIR") or os.path.expanduser("~/.claude/state/codex-queue")
-CL = os.environ.get("CODEX_QUEUE_CL") or os.path.expanduser("~/.claude/tools/codex-local.py")
+CL = os.environ.get("CODEX_QUEUE_CL") or os.path.expanduser("~/.claude/tools/local-agents-run.py")
 POLL_S = float(os.environ.get("CODEX_QUEUE_POLL_S", "30"))
 MAX_AGE_S = float(os.environ.get("CODEX_QUEUE_MAX_AGE_S", str(6 * 3600)))
-NO_SLOT = ("Codex runs active on", "is at or above its")  # codex-local wait_for_free_slot / wait_for_host_load die text
+NO_SLOT = ("Codex runs active on", "is at or above its")  # local-agents-run wait_for_free_slot / wait_for_host_load die text
 
 
 def _path(host, ext):

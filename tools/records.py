@@ -1369,12 +1369,31 @@ def task_path(rec):
     return pathlib.Path(s["path"]) if s.get("path") else record_path("task", rec["record_id"])
 
 
+QUEUE_TASKS = tuple(t for t in os.environ.get("RECORDS_QUEUE_TASKS", "").split(",") if t)
+QUEUE_ITEM_RE = re.compile(os.environ.get("RECORDS_QUEUE_ITEM_RE") or r"^\s*-?\s*(\S+)\. \[")
+
+
+def check_queue_ids(rid, body):
+    """Refuses a configured queue task whose body has two lines that start with the same item id."""
+    if rid not in QUEUE_TASKS:
+        return
+    seen, dup = set(), []
+    for line in body.splitlines():
+        m = QUEUE_ITEM_RE.match(line)
+        if m:
+            if m.group(1) in seen and m.group(1) not in dup:
+                dup.append(m.group(1))
+            seen.add(m.group(1))
+    if dup:
+        raise SystemExit("refused: duplicate queue line ids %s; renumber them" % ", ".join(dup))
+
+
 def task_warnings(body):
     out = []
     if FILL_MARK in body:
-        out.append("body still has %d %s…>> placeholders; codex-local.py run refuses it" % (body.count(FILL_MARK), FILL_MARK))
+        out.append("body still has %d %s…>> placeholders; local-agents-run.py run refuses it" % (body.count(FILL_MARK), FILL_MARK))
     if "「" in body or "」" in body:
-        out.append("body quotes text in 「」; cite record ids instead; codex-local.py run refuses it")
+        out.append("body quotes text in 「」; cite record ids instead; local-agents-run.py run refuses it")
     return out
 
 
@@ -2163,7 +2182,7 @@ def plan_priority(old):
 def cmd_normalise(con, a):
     wanted = set(a.project or [])
     actor = a.actor or default_actor()
-    base = a.reason or "normalise closed sets (rul-ruling-2026-11-13-coordinator-enforcement 丙)"
+    base = a.reason or "normalise closed sets"
     if not a.dry_run:
         con.execute("BEGIN IMMEDIATE")
     try:
@@ -2811,6 +2830,7 @@ def task_put(con, rid, body, actor, reason, path=None, repo=None, task=None, pro
         raise SystemExit("refused: %s" % e)
     if tp.exists():
         raise SystemExit("refused: %s exists; next: records.py import-task %s" % (tp, tp))
+    check_queue_ids(rid, body)
     for w in task_warnings(body):
         print("warn: " + w, file=sys.stderr)
     cid = write_change(con, "task", rid, "add", p, actor, reason)
@@ -2841,6 +2861,7 @@ def cmd_task_update(con, a):
     if cur is not None and cur != old and not a.body_file:
         raise SystemExit("refused: %s differs from the store; next: task-update %s --body-file %s to take it"
                          % (task_path(rec), a.id, task_path(rec)))
+    check_queue_ids(a.id, body)
     for w in task_warnings(body):
         print("warn: " + w, file=sys.stderr)
     cid = write_change(con, "task", a.id, "update", {"body": body, "title": task_title(body)},
@@ -2898,17 +2919,17 @@ def cmd_import_task(con, a):
 TASK_CLOSED = ("done",)
 LIVING_TASKS = tuple(t for t in os.environ.get("RECORDS_LIVING_TASKS", "").split(",") if t)
 LIVING_PREFIXES = tuple(t for t in os.environ.get("RECORDS_LIVING_PREFIXES", "task-workspace-").split(",") if t)
-REPOS_JSON = os.environ.get("RECORDS_REPOS_JSON") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "codex-local.repos.json")
+REPOS_JSON = os.environ.get("RECORDS_REPOS_JSON") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "local-agents-run.repos.json")
 GH = os.environ.get("RECORDS_GH") or "gh"
 FOLLOWUPS_TSV = os.environ.get("RECORDS_FOLLOWUPS") or os.path.expanduser("~/.claude/tools/merge-train/followups.tsv")
-NO_REF_REPOS = ("atc",)  # a run whose branch is gone closes only in these Codex repos
+NO_REF_REPOS = tuple(t for t in os.environ.get("RECORDS_NO_REF_REPOS", "").split(",") if t)  # plain configuration: Codex repo keys where a run whose branch is gone may close
 CMD_TIMEOUT = 120  # plain configuration: seconds one git or gh call may take before the record stays as it is
 NOTE_STAMP = re.compile(r"(\d\d)-(\d\d) (\d\d):(\d)(\d|x)Z")
 NOTE_SPLIT = re.compile(r" \| (?=\d\d-\d\d \d\d:\d[\dx]Z)")
 DONE_ITEM = re.compile(r"^((\S+)\. \[done\] (?:\{[^}]*\} )?)(.*)$")
 COMMENT_ID = re.compile(r"(?<!\d)\d{10}(?!\d)")
 FILE_LINE = re.compile(r"^\s*`?([\w./-]+\.\w+):(\d+)")
-QUEUE_REF = re.compile(r"(?<![\w&/])#(\d{2,6})(?!\w)")  # atc-reconcile.py REF_RE: the watch's refs_all
+QUEUE_REF = re.compile(r"(?<![\w&/])#(\d{2,6})(?!\w)")  # same PR reference form as the queue watcher
 DIGIT_RUN = re.compile(r"\d+")  # train_followups.py DIGITS: comment ids matched with the line's mark
 QUEUE_REFS_TAIL = " | refs: "
 
@@ -2923,7 +2944,7 @@ def run_out(args, cwd=None):
 
 
 def repo_configs(homes_only=False):
-    """Codex repos with a GitHub name and a local clone, from codex-local.repos.json; homes_only keeps every repo with a run home."""
+    """Codex repos with a GitHub name and a local clone, from local-agents-run.repos.json; homes_only keeps every repo with a run home."""
     with open(REPOS_JSON, encoding="utf-8") as f:
         cfg = json.load(f)
     if homes_only:
@@ -3157,7 +3178,7 @@ STALE_TASK_PR = re.compile(r"(?:\bpr=#?\d+\b|\bPR\s*#?\d+\b|/pull/\d+|#\d{4,5}\b
 
 
 def task_archive_stale(con, older_than=14, apply=False, actor="records"):
-    """Archive open task records older than N days that are not living, have no Codex run and name no PR (rul-ruling-2026-12-04-archive-stale-tasks)."""
+    """Archive open task records older than N days that are not living, have no Codex run and name no PR."""
     repos = repo_configs(homes_only=True)
     floor = (datetime.date.today() - datetime.timedelta(days=older_than)).isoformat()
     counts, ids = {"young": 0, "living": 0, "has_run": 0, "mentions_pr": 0}, []
@@ -3173,7 +3194,7 @@ def task_archive_stale(con, older_than=14, apply=False, actor="records"):
             counts["mentions_pr"] += 1
         else:
             ids.append(rid)
-    why = "rul-ruling-2026-12-04-archive-stale-tasks: >%d days, no run dir, no PR" % older_than
+    why = "archive stale tasks: >%d days, no run dir, no PR" % older_than
     archived = []
     if apply and ids:
         con.execute("BEGIN IMMEDIATE")
@@ -4158,7 +4179,7 @@ def build_parser():
     s.add_argument("--apply", action="store_true", help="write the closes; default writes nothing")
     s.add_argument("--since", type=int, metavar="DAYS", help="only task records dated within DAYS days")
     s.add_argument("--pr", type=int, action="append", help="only runs whose branch is the head of this PR (repeatable)")
-    s.add_argument("--repo", help="Codex repo key from codex-local.repos.json (default: all)")
+    s.add_argument("--repo", help="Codex repo key from local-agents-run.repos.json (default: all)")
     common(s)
     s.set_defaults(fn=cmd_task_close_merged)
 
