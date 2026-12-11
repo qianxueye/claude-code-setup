@@ -63,7 +63,7 @@ def git(*args, check=True, net=False):
 def load_config(key):
     path = os.environ.get("COLLECT_CONFIG") or os.path.join(TOOLS, "collect-to-pr.json")
     cfg = {"pr_text_chinese": False, "tests_dir": "tests", "default_base": "main",
-           "marker_dirs": ["targeted-ok", "preflight-ok"], "queue_record": None, "followup_mode": "single_stack"}
+           "marker_dirs": ["targeted-ok", "preflight-ok"], "max_test_files": 40, "queue_record": None, "followup_mode": "single_stack"}
     if os.path.exists(path):
         data = json.load(open(path, encoding="utf-8"))
         cfg.update(data.get("*", {}))
@@ -150,18 +150,19 @@ def decide_new(args, cfg, gh, head):
     raise Stop(problem)
 
 
-def source_tests(base, branch, tests_dir):
-    """Changed test files plus tests that import a changed source module."""
+def source_tests(base, branch, tests_dir, cap=40):
+    """Changed test files, direct importers of changed modules and neighbours of changed test helpers; over the cap, in that order."""
     changed = git("diff", "--name-only", "%s...%s" % (base, branch)).splitlines()
-    found = set()
+    edited, neighbours = set(), set()
     for f in changed:
         if not (f.startswith(tests_dir + "/") and f.endswith(".py") and os.path.exists(f)):
             continue
         if TEST_FILE.match(os.path.basename(f)):
-            found.add(f)
+            edited.add(f)
         else:
             d = os.path.dirname(f) + "/"
-            found.update(t for t in git("ls-files", d).splitlines() if TEST_FILE.match(os.path.basename(t)) and os.path.exists(t))
+            neighbours.update(t for t in git("ls-files", d).splitlines() if TEST_FILE.match(os.path.basename(t)) and os.path.exists(t))
+    importers = set()
     for f in changed:
         if not f.endswith(".py") or f.startswith(tests_dir + "/") or not os.path.exists(f):
             continue
@@ -175,8 +176,13 @@ def source_tests(base, branch, tests_dir):
         rx = re.compile("|".join(pats))
         for t in git("ls-files", tests_dir).splitlines():
             if t.endswith(".py") and rx.search(open(t, encoding="utf-8", errors="replace").read()):
-                found.add(t)
-    return sorted(found)
+                importers.add(t)
+    found = sorted(edited | importers | neighbours)
+    if len(found) <= cap:
+        return found
+    chosen = (sorted(edited) + sorted(importers - edited) + sorted(neighbours - edited - importers))[:cap]
+    print("collect-to-pr: selected %d test file(s), skipped %d; the batch gate covers the rest" % (len(chosen), len(found) - len(chosen)))
+    return chosen
 
 
 def ensure_tests(args, cfg, base, head):
@@ -185,7 +191,7 @@ def ensure_tests(args, cfg, base, head):
         if os.path.exists(os.path.join(common, kind, head)):
             return "skipped, %s marker exists for %s" % (kind, head[:7])
     if args.tests == ["auto"]:
-        files = source_tests(base, args.branch, cfg["tests_dir"])
+        files = source_tests(base, args.branch, cfg["tests_dir"], cfg["max_test_files"])
         if not files:
             raise Stop("no test file maps to the changed files; pass --tests <files...> explicitly")
     else:
@@ -351,7 +357,7 @@ def wave_module():
 
 
 def publish_wave(args):
-    """A closed wave as one PR from its integration branch; member branches are never pushed (rul-directive-2026-12-08-wave-no-pr-per-member)."""
+    """A closed wave as one PR from its integration branch; member branches are never pushed."""
     wv = wave_module()
     try:
         w, plan = wv.publish_plan(args.wave)
