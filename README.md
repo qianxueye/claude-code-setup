@@ -45,6 +45,7 @@
   - 退出码 0；用法或 git 错误为 2；读不出的分支只报告，不中断。示例：`python3 ~/.claude/tools/conflict-matrix.py --open-prs --exclude 'uv.lock'`。
 - `work-owed-watch.py`、`work_sources/gh_queue.py`：欠账守卫的报告生成器和一个示例工作来源（`gh` 加队列文件）。
 - `wave.py`：wave 的分拣、集成、验证和状态，见下文「Wave」。`rdispatch.py run` 的规格带 `wave` 时，把分支登记为成员。
+- `round-gate.py`：pre-push 时检查审查轮次上限，见下文「审查轮次上限」。
 - `codex-stall-watch.py`：Codex 卡住时发现并处理。
 - `pi-exec.py`：节点上代替 `codex exec` 运行 pi，用于 Codex 以外的模型，见下文「pi 节点」。
 - `rdispatch.py`：远程派工的统一入口，包在 `codex-local.py run --host` 外面，自己做验收，只交回一张简短回执，见下文「远程派工 rdispatch」。
@@ -72,6 +73,7 @@
 - `work-owed.example.json`：欠账守卫的配置示例。
 - `wave.example.json`：`wave.py` 的配置示例。
 - `rdispatch.example.json`：`rdispatch.py` 的配置示例，复制为 `~/.claude/tools/rdispatch.json`。
+- `round-gate.example.json`：`round-gate.py` 的配置示例。
 - `conflict-matrix.example.json`：`conflict-matrix.py` 默认排除文件的示例，复制到仓库根目录并改名为 `.conflict-matrix.json`。
 - `settings.example.json`：主题、状态栏、hooks 和插件启用项的示例，自己合并进 `~/.claude/settings.json`。
 - `codex/AGENTS.md`：Codex 任务运行的通用说明。装到每台运行 Codex 的主机上（见「安装」里的「Codex 主机」）；仓库自己的 `AGENTS.md` 在它之上补充本仓库的细则。
@@ -176,7 +178,7 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 - 读取失败不丢项：来源某个采集器失败时，报告保留它上一轮的项并标 `unverified`，在 `suppressed` 里列出。
 - 可见性：报告里的 `suppressed` 列出所有被隐藏的项和原因，`escalations` 列出所有升级项。
 - 年龄：从首次看到起算（`age_min`），`minutes` 是来源报告的距上次动作的时间。
-- 未知不放行：`gh` 或 `git` 读取失败时来源返回 `None` 或 `0`，该项保持阻拦。守卫自身异常时放行并记入 `guard-errors.log`，报告列在 `suppressed`。
+- 未知不放行：`gh` 或 `git` 读取失败时来源返回 `None` 或 `0`，该项保持阻拦。守卫自身异常时记入 `guard-errors.log`，报告列在 `suppressed`；对已登记、已启用（`ENFORCE-ON`）的会话，`error_refusal` 为真时这一轮拒绝一次并写明「could not check owed work」，续停（`stop_hook_active`）放行，不因故障而放走欠账。
 
 ### 文件
 
@@ -187,9 +189,15 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 
 ### 配置（都是普通配置，有默认值）
 
-`state_dir`、`report`、`runs_dir`、`source`、`fallback_role`、`routing`（按工作项类型分发：`rules` 里 `match` 文字出现在路由键中则用该 `role`，否则用 `default`）、`refusal_cap`（3，一轮内最多拒绝的次数）、`stop_budget_s`（20，一次停止用于核实的总时间，超出的项按「无法核实」拒绝而不是放行）、`report_stale_min`（40）、`branch_min_age_min`（60，分支和遗留项从首次看到起算）、`seen_keep_min`（45）。示例来源的 `gh_queue` 段：`repo`、`clone`、`queue_file`、`rulings_file`、`stale_pr_min`、`unpushed_min`、`uncollected_min`、`run_start_grace_min`、`gh_budget_s`（8）、`git_budget_s`（5）。
+`state_dir`、`report`、`runs_dir`、`source`、`fallback_role`、`routing`（按工作项类型分发：`rules` 里 `match` 文字出现在路由键中则用该 `role`，否则用 `default`）、`refusal_cap`（3，一轮内最多拒绝的次数）、`stop_budget_s`（20，一次停止用于核实的总时间，超出的项按「无法核实」拒绝而不是放行）、`report_stale_min`（40）、`branch_min_age_min`（60，分支和遗留项从首次看到起算）、`seen_keep_min`（45）、`wake_repeat_min`（20，同一负责人、同一批项最多这么久唤醒一次）、`message_prefix`（`[work-owed] `，唤醒消息的开头）、`week_stop_pct`（99）、`rate_limits_file`（空表示不检查；JSON，含 `seven_day.used_percentage`，也可在 `rate_limits` 下）、`error_refusal`（true）。示例来源的 `gh_queue` 段：`repo`、`clone`、`queue_file`、`rulings_file`、`stale_pr_min`、`unpushed_min`、`uncollected_min`、`run_start_grace_min`、`gh_budget_s`（8）、`git_budget_s`（5）、`wait_stale_min`（1440，等一个仍在动的基础 PR 时最多搁置这么久，超过后按欠账列出并写明「waits on moving #N for H h」）、`contained_budget_s`（60，一次采集比较补丁的时间上限，没来得及检查的分支仍算欠账）、`base_ref`（`origin/main`）。
 
 守卫在停止时会调用来源的 `pr_state`、`branch_tip`、`branch_activity`。这些调用的超时之和要明显小于 hook 超时（示例为 30 秒），否则 hook 被杀掉就无法拒绝。
+
+### 唤醒与全局通知
+
+报告写出后，`work-owed-watch.py` 调用守卫的 `wake`：向每个逾期项负责人会话的收件 socket 发一条 JSON 用户消息（socket 路径取自环境变量 `CLAUDE_CODE_MESSAGING_SOCKET`，在 `--role` 登记时和每次 Stop 时记入 `sockets.json`；socket 文件必须存在）。同一负责人、同一批项每 `wake_repeat_min` 分钟最多发一次，只有发送成功才计入；没有 `ENFORCE-ON` 时只在 `guard.log` 写 `would-wake`。多个报告生成器同时运行时，唤醒状态的读取、发送和写回在 `wake.lock` 下进行，锁被占用时本次跳过唤醒；`sockets.json` 的更新同样加锁（`sockets.lock`）。
+
+全局通知只发给 `fallback_role` 的会话，条件成立期间每个 key 只发一次，条件确认消失后再出现会再发（输入读不到时不算消失：`rate_limits_file` 没有可读的数值，或没有新鲜报告时的来源通知）：`HOLD` 文件存在；`rate_limits_file` 里的周用量达到 `week_stop_pct`；来源 `collect()` 返回的 `notices`。
 
 `state_dir` 下的开关文件：`ENFORCE-ON` 存在时才真正拒绝（缺失时只写日志 `would-refuse`）；`HOLD` 存在时暂停全部拒绝。
 
@@ -197,14 +205,16 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 
 `source` 指向一个 Python 文件，里面的 `Source(cfg)` 提供：
 
-- `collect(now)`：返回 `{"items": [...], "suppressed": [(规则, 项)], "failed": [采集器名]}`。项含 `id`、`kind`（`run`、`pr`、`branch`、`leftover`、`wait`）、`minutes`、`branch`、`sha`、`pr`、`head`、`draft`、`busy`、`owner_hint`、`route_key`、`next`。
+- `collect(now)`：返回 `{"items": [...], "suppressed": [(规则, 项)], "failed": [采集器名]}`。项含 `id`、`kind`（`run`、`pr`、`branch`、`leftover`、`wait`）、`minutes`、`branch`、`sha`、`pr`、`head`、`draft`、`busy`、`owner_hint`、`owner_fallback`（`owner_hint` 没有在线会话时再试的角色）、`route_key`、`next`。返回值可另含 `notices`：`[{"key": ..., "text": ...}]`，写入报告，由唤醒器发给 `fallback_role` 的会话。
 - `pr_state(number)`：`{"state": "OPEN"|"CLOSED", "isDraft", "headRefOid"}`，未知返回 `None`。
 - `branch_tip(branch)`：sha；分支已不存在返回 `""`；未知返回 `None`。
 - `branch_activity(branch)`：最新提交或推送的 epoch 秒，未知返回 `0`。
 
-示例来源读取的队列文件，每行一项：`<id>. [<标记> <目标>] {k=v} <时间> (<角色>): <备注> | <更早的备注>`。标记为 `run`、`wait`、`ask`（等协调者回答）、`later`、`done`；目标是 `#N`（PR）或别的行 id。运行目录 `runs_dir/<名字>/` 里：`run-meta.json` 含 `branch`、`started`、`ended_at`（epoch 秒）；`CLAIMED` 写当前负责人，交接就是改写它；`RETIRED` 或 `STOPPED` 表示这次运行已退役。
+示例来源读取的队列文件，每行一项：`<id>. [<标记> <目标>] {k=v} <时间> (<角色>): <备注> | <更早的备注>`。标记为 `run`、`wait`、`ask`（等协调者回答）、`later`、`done`；目标是 `#N`（PR）或别的行 id。`{pr=#N}` 记这一项的开放 PR，`{owner=<角色>}` 指定负责人。运行目录 `runs_dir/<名字>/` 里：`run-meta.json` 含 `branch`、`started`、`ended_at`（epoch 秒）；`CLAIMED` 写当前负责人，交接就是改写它；`RETIRED` 或 `STOPPED` 表示这次运行已退役。
 
-示例来源没有做的事：不设置 `busy`（守卫支持，来源可自行设置）；`[wait]` 只搁置分支，不搁置 PR；没有唤醒、心跳、合并队列搁置和运行事件上报。
+没推送的分支按下列顺序确定负责人：分支上最近一次 Codex 运行的负责人（`CLAIMED`，其次 `run-meta.json` 的 `owner`）；点名该分支的队列行，或点名该分支开放 PR（`pr=#N`）的队列行上的 `owner=`；该行最新备注里的角色（`owner=` 的角色没有在线会话时也会试它）；`routing`。PR 关联只认同一仓库的 PR，来自 fork 的同名分支不算；`[later]` 裁定写在 `pr=#N` 队列行上时同样作用于该分支。开放 PR 列表读不到时，没推送分支的检查记为失败，沿用上一次的项。所以给 PR 分支的队列行写上 `owner=<角色>`，否则这个分支上没推送的提交（例如合并基础分支）被拦下时，按 `routing` 分派。
+
+示例来源还做这几件事：没推送的分支若与某个开放 PR 的 head 是同一提交（即使远端跟踪引用没拉取）则搁置；分支的提交全部已在 `base_ref` 或某个开放 PR 的 head 里（先看祖先关系；含合并提交的分支只认祖先关系；其余用 `git cherry` 判断补丁等价，结果按各 tip 的 sha 缓存在 `state_dir/contained-cache.json`）则不列为没推送或遗留项；停滞 PR 的负责人先取队列行 `{pr=#N}` 花括号里的 `owner=`，再取备注里的角色；最近 `run_start_grace_min` 分钟内有提交、并流入该 PR 的本地分支（PR 的 head 分支、`pr=#N` 队列行点名的分支、PR head 的祖先）使该 PR 被搁置。示例来源没有做的事：不设置 `busy`（守卫支持，来源可自行设置）；`[wait]` 只搁置分支，不搁置 PR；没有心跳、合并队列搁置和运行事件上报。
 
 ### 运行前必须具备
 
@@ -242,11 +252,11 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 
 ## Wave
 
-一次分拣选出所有就绪的队列项，从同一个基础提交并行开发。成员分支在 wave 收尾前不推送；收尾时整批集成一次、验证一次，然后一起发布。
+一次分拣选出点名的队列项和本 lane 的就绪项，从同一个基础提交并行开发。成员分支在 wave 收尾前不推送；收尾时整批集成一次、验证一次，然后一起发布。
 
 ### 流程
 
-1. `wave.py open`：读队列文件，选出就绪项，记录基础提交（先 fetch，默认取 `<remote>/<main>`）和收尾期限。已有开放 PR 的项直接成为成员，其余列为待派。
+1. `wave.py open`：读队列文件，选出点名的项和本 lane 的就绪项（见下面「就绪」），记录基础提交（先 fetch，默认取 `<remote>/<main>`）和收尾期限。已有开放 PR 的项直接成为成员，其余列为待派。
 2. 派工：`rdispatch.py run` 的规格写 `"wave": "<id>"`，可省略 `base`，默认取 wave 的基础提交；写了 `base` 时，它解析出的提交必须等于 wave 的基础提交。派工开始时分支登记为成员，派工结束（通过、交回、拒绝或被 `reap` 收尾）时标记为已结束。已是成员的分支再修一轮，仍用 `codex-local.py run <task> --repo <repo_key> --base <基础提交> --branch <分支> --wave <id>`。没有 Codex 运行的分支用 `wave.py add` 登记，用 `wave.py mark --branch <分支> --ended` 标记结束。
 3. 收尾 `wave.py close <id>`：所有成员运行都已结束，或开启后已满 `close_after_h` 小时，才能收尾。到期仍在运行的成员移出 wave，按普通规则处理。`--dry-run` 用 `git merge-tree` 预演合并顺序和冲突，不写任何引用或工作树。
    - 带迁移的成员先合，按迁移链排序：先把链上前一个成员合进来，再运行 `migrations.rechain` 重新编号。
@@ -274,7 +284,7 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 
 ### 就绪
 
-队列文件沿用欠账守卫示例来源的格式（见上文「工作来源接口」），由 `tools/work_sources/gh_queue.py` 读取。下列行会被选中：标记属于 `ready_marks`；被 `open --item` 点名；`[wait]` 行的依赖都已解决（判断与欠账守卫相同）；`[wait]` 行的每个目标都在本次选中的项或它们的 PR 里。带 `{hold=…}` 的行和标记为 `done`、`later`、`ask` 的行不选。行上的 `{pr=#N}` 指向开放 PR 时，该 PR 的分支直接成为成员。
+队列文件沿用欠账守卫示例来源的格式（见上文「工作来源接口」），由 `tools/work_sources/gh_queue.py` 读取。候选行只有两类：被 `open --item` 点名、或其 `{pr=#N}` 被 `open --pr` 点名的行；最新备注里的角色等于 `open --lane` 的行。候选行中下列行会被选中：被点名；标记属于 `ready_marks`；`[wait]` 行的依赖都已解决（判断与欠账守卫相同）；`[wait]` 行的每个目标都在本次选中的项或它们的 PR 里。不给 `--item`、`--pr`、`--lane` 时什么都不选。`--pr` 给出的编号没有对应的队列行时拒绝，不建波次。带 `{hold=…}` 的行和标记为 `done`、`later`、`ask` 的行不选。行上的 `{pr=#N}` 指向开放 PR 时，该 PR 的分支直接成为成员。
 
 ### 验证命令约定
 
@@ -342,6 +352,31 @@ EOF
 - `limits` 里的值都是普通配置，有默认值，可以逐项覆盖。
 - 不支持 wave：wave 成员继续用 `codex-local.py run --wave`。
 - 测试：`python3 -m pytest -q tools/test_rdispatch.py hooks/tests/test_remote_dispatch_guard.py`。
+
+## 审查轮次上限
+
+一个 PR 自上次重新设计以来，远程审查已在 `max_rounds`（默认 3）个或更多 head 上运行过时，`tools/round-gate.py` 拒绝再向它推送修复，要求先重新设计。
+
+- 轮次：作者登录名等于 `review_author` 且账户类型为 `Bot` 的审查，正文里有 `review_marker` 标记时计一个 head（按该审查的 `commit_id` 去重，标记只用来选中审查），只统计最近一次被接受的重新设计提交之后的 head。同一分支有多个开放 PR 时逐个检查，任一个到上限就拒绝。
+- 重新设计：提交的尾注块（由 git 解析，正文里引用的同样文字不算）里有 `Redesign-Record: <记录 id>`，且 `redesign_check` 接受该记录。同一个记录 id 只重置一次计数；PR 上已有的 id 再次出现不算。计数和已用 id 都只看 PR 自己的提交（不在 `<remote>/<main>` 上的提交），不设条数上限。
+- 放行：没有开放 PR 的分支；轮次未到上限；本次推送里分支自己的新提交都是合并 `<remote>/<main>` 的两父合并提交（重新生成文件、迁移重新编号和哈希固定值要放在这个合并提交里，合并之后再加的提交会被拒绝）。
+- 读不到 GitHub 或记录时拒绝推送，稍后重试。需要比较的已审 head 在本地取不到、校验命令启动失败、超时，或退出码既不是 0 也不在 `redesign_reject_exit` 里，都按读不到处理。
+
+在仓库的 pre-push hook 里对每个推送的引用调用一次（hook 从标准输入逐行读到 `<本地引用> <本地 sha> <远程引用> <远程 sha>`，`branch` 取远程引用去掉 `refs/heads/` 后的部分；hook 的第 2 个参数是推送地址，传给第 4 个参数）：
+
+```sh
+/usr/bin/python3 ~/.claude/tools/round-gate.py "$local_sha" "$remote_sha" "$branch" "$2" || rc=1
+```
+
+配置：`ROUND_GATE_CONFIG`（默认 `~/.claude/tools/round-gate.json`），示例见 `config/round-gate.example.json`。都是普通配置：
+
+- `gh_repo`：存放 PR 的仓库 `owner/name`，留空时用推送目的地（未给推送地址时取 `remote` 的推送地址）；PR 的 head 归属取推送目的地的 owner，所以从 fork 推送时把 `gh_repo` 设为上游仓库，并把 `pr_remote` 设为指向上游的远程名（PR 引用从它拉取，留空时用 `remote`）。`remote`、`main`：默认 `origin`、`main`。
+- `max_rounds`（3）：允许的审查轮次。
+- `review_author`（`remote-codex-review[bot]`）：审查 App 的完整登录名；只计登录名完全相同且账户类型为 `Bot` 的审查。
+- `review_marker`：审查正文里标记已审 head 的正则，第 1 组是 head 的 sha。
+- `trailer`（`Redesign-Record`）：重新设计提交的尾注名。
+- `redesign_check`：检查记录的命令（参数数组，`{id}` 换成记录 id，`{pr}` 换成 PR 编号），退出码为 0 且输出含 `redesign_cite`（同样替换 `{id}`、`{pr}`）时接受。命令要能证明这是协调者为该 PR 批准的重新设计，例如记录里写明规则编号和 `#{pr}`。留空时不接受任何重新设计，示例配置也留空：装好能读取结构化字段（记录类型、PR 编号、批准人）并确认协调者已为该 PR 批准的校验命令后再填。
+- `redesign_reject_exit`（`[1]`）：校验命令表示“记录被拒绝”的退出码；其他非 0 退出码表示读不到记录。校验命令应给读取失败单独的退出码。
 
 ## 本地敏感信息不提交
 
