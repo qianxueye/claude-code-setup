@@ -31,7 +31,7 @@ def collector(body):
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             seen.append(self.path)
-            data = body.encode()
+            data = (body(self.path) if callable(body) else body).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
@@ -78,6 +78,15 @@ def test_bad_answer_falls_back(cl, monkeypatch):
         monkeypatch.setenv("AGENT_COLLECTOR_URL", url)
         assert cl.dispatch_run_id("d1") == "dispatch:box:d1"
     with collector('{"run_id": ""}') as (url, _):
+        monkeypatch.setenv("AGENT_COLLECTOR_URL", url)
+        assert cl.dispatch_run_id("d1") == "dispatch:box:d1"
+
+
+@pytest.mark.parametrize("rid", ["dispatch:h:d1\u0000", "dispatch:h:d1\nX=1", "dispatch:h:d1 ", "dispatch:h:d\ud8001",
+                                 "dispatch:h:other", "claude-code:h:d1", "dispatch:h:" + "x" * 600 + ":d1"])
+def test_malformed_or_foreign_run_id_falls_back(cl, monkeypatch, rid):
+    monkeypatch.setattr(cl.socket, "gethostname", lambda: "box")
+    with collector(json.dumps({"run_id": rid})) as (url, _):
         monkeypatch.setenv("AGENT_COLLECTOR_URL", url)
         assert cl.dispatch_run_id("d1") == "dispatch:box:d1"
 
@@ -165,7 +174,10 @@ def test_launch_env_survives_a_failing_lookup(cl, monkeypatch):
 def test_host_run_exports_child_env_in_run_sh(node_env, monkeypatch):
     env = node_env
     monkeypatch.setenv("AGENT_RUN_ID", "claude-code:box:sess-1")
-    with collector('{"run_id": "dispatch:collector-host:from-collector", "host": "collector-host"}') as (url, seen):
+    def answer(path):
+        sid = urllib.parse.parse_qs(path.partition("?")[2])["session_id"][0]
+        return json.dumps({"run_id": "dispatch:collector-host:" + sid, "host": "collector-host"})
+    with collector(answer) as (url, seen):
         monkeypatch.setenv("AGENT_COLLECTOR_URL", url)
         env.cl.cmd_run(run_args(env))
     meta = json.loads((env.home / "t1" / "run-meta.json").read_text())
@@ -175,9 +187,10 @@ def test_host_run_exports_child_env_in_run_sh(node_env, monkeypatch):
     lines = files["run.sh"].decode().splitlines()
     i = next(n for n, line in enumerate(lines) if line.startswith("export AGENT_"))
     assert shlex.split(lines[i]) == ["export", "AGENT_LABELS=engine=codex,effort=medium,task=t1",
-                                     "AGENT_PARENT_RUN_ID=dispatch:collector-host:from-collector"]
+                                     "AGENT_PARENT_RUN_ID=dispatch:collector-host:" + meta["dispatch_id"]]
     assert i < next(n for n, line in enumerate(lines) if " exec --json " in line)
-    assert all("AGENT_RUN_ID" not in line for line in lines)
+    assert lines[i - 1] == "unset AGENT_RUN_ID AGENT_PARENT_RUN_ID AGENT_LABELS"
+    assert all("AGENT_RUN_ID" not in line for line in lines[:i - 1] + lines[i:])
     start = events(env.cl)[0]
     assert start["run"]["dispatch_id"] == meta["dispatch_id"] and start["run"]["claude_session"] == "sess-1"
 
@@ -189,5 +202,9 @@ def test_run_script_quotes_child_env(node_env):
                                child_env={"AGENT_PARENT_RUN_ID": "a b'$(x)", "AGENT_LABELS": "task=t1"})
     line = next(line for line in script.splitlines() if line.startswith("export AGENT_"))
     assert shlex.split(line) == ["export", "AGENT_LABELS=task=t1", "AGENT_PARENT_RUN_ID=a b'$(x)"]
-    assert not any(line.startswith("export AGENT_") for line in env.cl.run_script(
-        h, run_args(env), "/Users/node", "/Users/node/work/runs/t1", "demo-demo").splitlines())
+    bare = env.cl.run_script(h, run_args(env), "/Users/node", "/Users/node/work/runs/t1", "demo-demo").splitlines()
+    assert not any(line.startswith("export AGENT_") for line in bare)
+    # stale links from the node's own environment or an ssh-forwarded variable never reach the child
+    unset = bare.index("unset AGENT_RUN_ID AGENT_PARENT_RUN_ID AGENT_LABELS")
+    assert unset < next(n for n, line in enumerate(bare) if " exec --json " in line)
+    assert unset > max(n for n, line in enumerate(bare) if line.startswith("export "))

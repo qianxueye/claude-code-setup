@@ -3069,6 +3069,7 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
           "export GIT_CONFIG_COUNT=3 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false GIT_CONFIG_KEY_1=user.name "
           "GIT_CONFIG_VALUE_1=%s GIT_CONFIG_KEY_2=user.email GIT_CONFIG_VALUE_2=noreply@openai.com"
           % shlex.quote("codex (%s) via %s" % (a.model, a.host))]
+    L.append("unset %s" % " ".join(CHILD_ENV_KEYS))  # never a node env's or an ssh-forwarded run id, parent or labels
     if child_env:  # parent = the dispatch run on this machine; the node's collector names the child run itself
         L.append("export " + " ".join("%s=%s" % (k, shlex.quote(v)) for k, v in sorted(child_env.items())))
     L += ["mkdir -p \"$D/tmp\"", "cd %s" % shlex.quote(src)]
@@ -3572,6 +3573,7 @@ INFLIGHT_EVENTS = os.environ.get("INFLIGHT_EVENTS_DIR") or os.path.expanduser("~
 COLLECTOR_URL = "http://127.0.0.1:4777"  # agent-collector daemon on this machine; AGENT_COLLECTOR_URL overrides
 CHILD_ENV_KEYS = ("AGENT_RUN_ID", "AGENT_PARENT_RUN_ID", "AGENT_LABELS")  # the dispatching session's own; a child never inherits them
 LABEL_BAD_RE = re.compile(r"[^A-Za-z0-9_.:/@+-]")
+RUN_ID_RE = re.compile(r"^[!-~]{1,512}$")  # printable ASCII, no spaces
 
 
 def run_id_part(s: str) -> str:
@@ -3593,7 +3595,8 @@ def dispatch_run_id(dispatch_id: str) -> str:
         url = base + "/v1/run-id?" + urllib.parse.urlencode({"source": "dispatch", "session_id": dispatch_id})
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=0.5) as r:
             rid = json.loads(r.read(65536).decode("utf-8")).get("run_id")
-        if isinstance(rid, str) and rid:
+        # a malformed answer (control characters, another dispatch's id) must not reach Popen or run.sh
+        if isinstance(rid, str) and RUN_ID_RE.match(rid) and rid.startswith("dispatch:") and rid.endswith(":" + run_id_part(dispatch_id)):
             return rid
     except Exception:
         pass
