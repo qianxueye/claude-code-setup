@@ -80,7 +80,7 @@ def resolve(args, env, hook):
     return (role, sid, "title") if role else ("", sid, "")
 
 
-def register(roles_path, role, session, now=None):
+def register(roles_path, role, session, now=None, socket=""):
     """Set roles[role] under a lock and replace the file atomically; every other role is kept as it was."""
     os.makedirs(os.path.dirname(roles_path) or ".", exist_ok=True)
     with open(roles_path + ".lock", "w") as lock:
@@ -95,9 +95,12 @@ def register(roles_path, role, session, now=None):
         if not isinstance(doc, dict) or not isinstance(doc.get("roles", {}), dict):
             raise RuntimeError("roles.json is not a registry object with a roles map, refusing to overwrite it")
         roles = doc.setdefault("roles", {})
+        old = roles.get(role)
         roles[role] = {"session": session, "at": now if now is not None else time.time()}
-        if os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET"):
-            roles[role]["socket"] = os.environ["CLAUDE_CODE_MESSAGING_SOCKET"]
+        if not socket and isinstance(old, dict) and old.get("session") == session:
+            socket = old.get("socket") or ""  # the same session keeps the socket it saved earlier
+        if socket:
+            roles[role]["socket"] = socket
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(roles_path) or ".", prefix=".roles.")
         with os.fdopen(fd, "w") as f:
             json.dump(doc, f, indent=1)
@@ -161,7 +164,8 @@ def main(argv=None, env=None, stdin=None):
         return 2
     sd = os.path.expanduser(a.state_dir) if a.state_dir else state_dir()
     try:
-        register(os.path.join(sd, "roles.json"), role, sid)
+        own = sid == env.get("CLAUDE_CODE_SESSION_ID")  # the inbox socket belongs to the calling session only
+        register(os.path.join(sd, "roles.json"), role, sid, socket=env.get("CLAUDE_CODE_MESSAGING_SOCKET", "") if own else "")
     except RuntimeError as e:
         print("lane-register: %s" % e, file=sys.stderr)
         return 2

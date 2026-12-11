@@ -38,6 +38,7 @@
       "effort": "medium",
       "duties": [
         "own the merge-queue and work-owed-watch monitors",
+        "read the report's escalation list at each tick",
         "collect, retire and route ended runs",
         "triage a batch gate failure: culprit with evidence, mark it draft, lift the pause",
         "route free executor slots",
@@ -55,14 +56,14 @@
           "name": "work-owed watch",
           "timeout_min": 30,
           "rearm": "at expiry",
-          "command": "tail -n 0 -F ~/.claude/tools/work-owed-watch.log | grep -E --line-buffered 'dispatch now|dispatch owed|could not wake|uncollected|ended|stale|ESCALATED-NEW|Traceback|Error' | awk '{print substr($0,1,220); fflush()}'"
+          "command": "tail -n 0 -F ~/.claude/tools/work-owed-watch.log | grep -v --line-buffered '^ESCALATED ' | grep -E --line-buffered 'dispatch now|dispatch owed|could not wake|uncollected|ended|stale|Traceback|Error' | awk '{print substr($0,1,220); fflush()}'"
         }
       ]
     },
     "package": {
       "model": "opus",
       "effort": "medium",
-      "note": "effort high when the package designs or redesigns money or order mechanisms",
+      "note": "effort high only when the package must design or decide (ambiguous requirements, cross-module invariants, concurrency, a redesign without a settled record); medium when it applies a settled record or fixes bounded findings; never chosen by area or because it touches money",
       "duties": [
         "own one package end to end: fix rounds, land step, publish",
         "collect its runs through typed subagents",

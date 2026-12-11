@@ -185,8 +185,8 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 - 释放：只有守卫自己能核实的状态变化才释放一项：提交或推送、合并、关闭、标记 ready、新的 head、分支被删、运行开始或退役。消息、队列备注、台账行都不释放。
 - 交接：运行目录里的 `CLAIMED` 文件写入新负责人，阻拦随之转给新负责人。负责人在停止时即时解析，不读报告里旧的标注。
 - 等待：`[wait]` 行只在依赖未解决时有效（依赖是开着的 PR、没标 done 的队列行；PR 状态读不到时按未解决处理）。`[later]` 行引用一个有效的 `ruling:<id>` 时，其分支被搁置。
-- 每个 head 只拒绝一次：对一个工作项，停止被拒绝一次，记下当时的 head（PR 的 head、分支或遗留项的 sha，没有时用项 id）；同一 head 上之后的停止放行，该项记为已升级，进入报告的 `escalations`，由监督者读取；报告生成器对每次升级只输出一行 `ESCALATED-NEW`（供监控匹配），完整列表仍每次输出 `ESCALATED`。head 变了再拒绝一次。一轮的续停链里最多拒绝 `refusal_cap` 次，超过后放行并把这些项记为已升级。项不再出现在新报告里时，它记下的 head 被清空。拒绝没能写进状态文件时，这次停止直接放行。
-- 监督者路由：`config/work-owed.example.json` 把 `run`、`leftover`、`dispatch` 路由到 `supervisor`；监督者没有在线会话时这些项按上面的规则落到 `fallback_role`。路由只对没有记录负责人的运行生效；运行默认属于启动它的会话，要让监督者收，启动时加 `--owner supervisor`。
+- 每个 head 只拒绝一次：对一个工作项，停止被拒绝一次，记下当时的 head（PR 的 head、分支或遗留项的 sha，没有时用项 id）；同一 head 上之后的停止放行，该项记为已升级，进入报告的 `escalations`；监督者每次巡检时读取它，或读 `work-owed-watch.py --report` 输出的 `ESCALATED` 行。head 变了再拒绝一次。一轮的续停链里最多拒绝 `refusal_cap` 次，超过后放行并把这些项记为已升级。项不再出现在新报告里时，它记下的 head 和升级记录一并清空（拒绝次数保留）。每个项的状态文件单独写入，只拒绝写入成功的项；一项都没写成时，这次停止直接放行。
+- 监督者路由：`config/work-owed.example.json` 把 `run`、`leftover`、`dispatch` 路由到 `supervisor`；监督者没有在线会话时这些项按上面的规则落到 `fallback_role`。路由只对没有记录负责人的运行生效；运行默认属于启动它的会话，要让监督者收，启动时加 `--owner supervisor`。路由唤醒不转移收取权：只有记录的负责人能收取，所以收到唤醒的 `fallback_role` 会话要先执行 `local-agents-run.py handoff <任务> --repo <键> --to <自己的会话 id 或角色> --reason <原因>`，再收取。
 - 角色过期：角色登记超过 `role_expiry_min` 分钟，且记录过的收件 socket 都已不存在时，不再拥有工作项，这些项落到 `fallback_role`；从未记录过 socket（没有 `CLAUDE_CODE_MESSAGING_SOCKET`）或登记里没有时间的条目不过期。
 - 读取失败不丢项：来源某个采集器失败时，报告保留它上一轮的项并标 `unverified`，在 `suppressed` 里列出。
 - 可见性：报告里的 `suppressed` 列出所有被隐藏的项和原因，`escalations` 列出所有升级项。
@@ -210,7 +210,7 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 
 报告写出后，`work-owed-watch.py` 调用守卫的 `wake`：向每个逾期项负责人会话的收件 socket 发一条 JSON 用户消息（socket 路径取自环境变量 `CLAUDE_CODE_MESSAGING_SOCKET`，在 `--role` 登记时和每次 Stop 时记入 `sockets.json`；socket 文件必须存在）。同一负责人、同一批项（项 id 加 head）只发一次，只有发送成功才计入；这批项变了，或清空后又出现，才再发；没有 `ENFORCE-ON` 时只在 `guard.log` 写 `would-wake`。多个报告生成器同时运行时，唤醒状态的读取、发送和写回在 `wake.lock` 下进行，锁被占用时本次跳过唤醒；`sockets.json` 的更新同样加锁（`sockets.lock`）。
 
-唤醒器还读取派工守卫（`dispatch_guard`）的 `owed()`：记录过派工、有空闲槽位和待办项、并且 `dispatch_wake_idle_min` 分钟没有派工（或派工监控报告已过期）时，加一项 `dispatch`，按 `routing.dispatch` 分派，没有规则时发给 `fallback_role`。派工守卫文件不存在或出错时跳过这一项，不影响其他唤醒；它自己的 `HOLD-DISPATCH` 和周用量上限同样让这一项不出现。
+唤醒器还读取派工守卫（`dispatch_guard`）的 `owed()`：记录过派工、有空闲槽位和待办项、并且 `dispatch_wake_idle_min` 分钟没有派工（或派工监控报告已过期）时，加一项 `dispatch`，按 `routing.dispatch` 分派，没有规则时发给 `fallback_role`。派工守卫文件不存在时跳过这一项；派工守卫出错，或派工状态文件存在但读不出来时，这一轮既不给派工负责人发唤醒，也不清除它的唤醒记录，其他负责人不受影响；它自己的 `HOLD-DISPATCH` 和周用量上限同样让这一项不出现。
 
 全局通知只发给 `fallback_role` 的会话，条件成立期间每个 key 只发一次，条件确认消失后再出现会再发（输入读不到时不算消失：`rate_limits_file` 没有可读的数值，或没有新鲜报告时的来源通知）：`HOLD` 文件存在；`rate_limits_file` 里的周用量达到 `week_stop_pct`；来源 `collect()` 返回的 `notices`。
 

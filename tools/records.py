@@ -3326,9 +3326,9 @@ def cmd_queue_compact(con, a):
 
 
 ARCHIVE_AGE_HOURS = 24  # plain configuration: hours a [done] queue line stays unchanged before queue-archive moves it
-ARCHIVE_ITEM = re.compile(r"^\s*-?\s*(\d+[a-z]?(?:\.\d+)?)\. \[done\] ")
-WAIT_ITEM = re.compile(r"^\s*-?\s*\d+[a-z]?(?:\.\d+)?\. \[wait ([^\]]+)\]")
-QUEUE_ID_OF = re.compile(r"^\s*-?\s*(\d+[a-z]?(?:\.\d+)?)\. \[")
+ARCHIVE_ITEM = re.compile(r"^\s*-?\s*(\S+)\. \[done\] ")
+WAIT_ITEM = re.compile(r"^\s*-?\s*\S+\. \[wait ([^\]]+)\]")
+QUEUE_ID_OF = QUEUE_ITEM_RE
 
 
 def waited_ids(body, ids):
@@ -3336,10 +3336,10 @@ def waited_ids(body, ids):
     targets = [t for line in body.split("\n") for m in [WAIT_ITEM.match(line)] if m for t in re.split(r"[,\s]+", m.group(1)) if t]
     hit = set()
     for iid in ids:
-        lead = int(re.match(r"\d+", iid).group(0))
+        lm = re.match(r"\d+", iid)
         for t in targets:
             r = re.fullmatch(r"(\d+)-(\d+)", t)
-            if t == iid or iid.startswith(t + ".") or (r and int(r.group(1)) <= lead <= int(r.group(2))):
+            if t == iid or iid.startswith(t + ".") or (r and lm and int(r.group(1)) <= int(lm.group(0)) <= int(r.group(2))):
                 hit.add(iid)
     return hit
 
@@ -3347,6 +3347,8 @@ def waited_ids(body, ids):
 def unchanged_since(con, rid, lines, cutoff):
     """Subset of lines present verbatim in every stored version of rid from the newest one at or before cutoff (ISO UTC) to the latest."""
     keep, started = set(lines), False
+    if not keep:
+        return set()
     for ch, _, state in record_versions(con, rid):
         body = state.get("body")
         if not isinstance(body, str):
@@ -3358,8 +3360,8 @@ def unchanged_since(con, rid, lines, cutoff):
     return keep if started else set()
 
 
-def archive_plan(con, body, abody, rid, hours, only=None):
-    """Return (new active body, appended archive lines, ids moved, ids already archived, moved line texts); only skips the age check for those lines."""
+def archive_plan(con, body, abody, rid, hours):
+    """Return (new active body, appended archive lines, ids moved, ids already archived, moved line texts)."""
     lines = body.split("\n")
     done = {}
     for i, line in enumerate(lines):
@@ -3370,7 +3372,7 @@ def archive_plan(con, body, abody, rid, hours, only=None):
     ids -= waited_ids(body, ids)
     cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
     cand = {lines[done[i][0]] for i in ids}
-    old = unchanged_since(con, rid, cand, cutoff) if only is None else cand & only
+    old = unchanged_since(con, rid, cand, cutoff)
     have = {m.group(1): line for line in (abody or "").split("\n") for m in [QUEUE_ID_OF.match(line)] if m}
     move = sorted((i for i in ids if lines[done[i][0]] in old), key=lambda i: done[i][0])
     clash = [i for i in move if i in have and have[i] != lines[done[i][0]]]
@@ -3408,7 +3410,12 @@ def queue_archive(con, rid, apply=False, hours=ARCHIVE_AGE_HOURS, actor="records
         old_body = rec["data"]["body"]
         arec = get_record(con, aid)
         abody = arec["data"]["body"] if arec else None
-        new, fresh, move, dup, texts = archive_plan(con, old_body, abody, rid, hours, only=texts)
+        new, fresh, move, dup, texts = archive_plan(con, old_body, abody, rid, hours)
+        if not move:
+            con.execute("ROLLBACK")
+            plan.update(dry_run=False, lines_moved=0, already_archived=0, active_bytes_after=plan["active_bytes_before"],
+                        archive_bytes_after=plan["archive_bytes_before"])
+            return plan
         atext = archive_text(aid, abody, fresh, now())
         apath = task_path(arec or {"record_id": aid, "data": {}})
         if arec is None and read_text(apath) is not None:
@@ -3416,6 +3423,8 @@ def queue_archive(con, rid, apply=False, hours=ARCHIVE_AGE_HOURS, actor="records
         guard_overwrite(task_path(rec), old_body, new, False)
         if arec:
             guard_overwrite(apath, abody, atext, False)
+        else:
+            write_readonly(apath, atext, exclusive=True)  # a failure here rolls back; an exclusive create never overwrites
         insert_change(con, "task", rid, "update", {"body": new, "title": task_title(new)}, actor, "queue-archive")
         if arec:
             insert_change(con, "task", aid, "update", {"body": atext, "title": task_title(atext)}, actor, "queue-archive")
