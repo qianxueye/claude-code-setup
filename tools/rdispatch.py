@@ -2021,6 +2021,8 @@ def receipt(st: Dict[str, Any], res: Optional[Dict[str, Any]], lim: Dict[str, An
             st.get("wall", "?"), human(tok["input_tokens"]), human(tok["cached_input_tokens"]), human(tok["output_tokens"]))]
     if st.get("reason"):
         L.append(cut("reason: " + st["reason"]))
+    for n in (st.get("spec") or {}).get("verify_path_notes") or []:
+        L.append(cut("note: " + n))
     red = next((a["red_test"] for a in reversed(atts) if a.get("red_test")), [])
     for r in red:
         L.append(cut("  red_test %s: change=%s base=%s" % (r["test"], r["change"], r["base"])))
@@ -2090,30 +2092,31 @@ def receipt(st: Dict[str, Any], res: Optional[Dict[str, Any]], lim: Dict[str, An
 
 # ---------------------------------------------------------------- CLI
 
-def verify_path_gap(spec: Dict[str, Any], path: str, sha: str) -> None:
-    """Refuse a verify_cmd that names a repo file absent on the base unless the run may create it."""
-    if spec.get("wave") or not isinstance(spec.get("verify_cmd"), str):
-        return
-    allowed = spec.get("allowed_write_paths") or []
-    for tok in re.split(r"[\s;&|<>()=]+", spec["verify_cmd"]):
-        tok = tok.strip("'\"")
-        if tok.startswith("./"):
-            tok = tok[2:]
-        if not re.fullmatch(r"[\w.-]+(/[\w.-]+)+\.(py|sh|ts|tsx|js)", tok) or tok.startswith(".."):
-            continue
-        if any(tok == a or (a.endswith("/") and tok.startswith(a)) or fnmatch.fnmatchcase(tok, a) for a in allowed):
-            continue
-        try:
-            r = subprocess.run(["git", "-C", path, "cat-file", "-e", "%s:%s" % (sha, tok)], capture_output=True, timeout=60)
-        except (OSError, subprocess.SubprocessError):
-            print("rdispatch: verify_cmd path check skipped: lookup failed")
-            return
-        if r.returncode == 0:
-            continue
-        if subprocess.run(["git", "-C", path, "cat-file", "-e", sha + "^{commit}"], capture_output=True, timeout=60).returncode:
-            print("rdispatch: verify_cmd path check skipped: base %s unreadable" % sha[:12])
-            return
-        raise Refuse("verify_cmd names %s, absent on base %s" % (tok, sha[:12]))
+def verify_path_gap(spec: Dict[str, Any], path: str, sha: str) -> List[str]:
+    """Advisory notes for verify_cmd tokens that look like repo files absent on the base and outside the write paths; never refuses.
+
+    Each note also goes to stderr, so stdout stays receipt-only; the token-to-file match is a guess."""
+    if not isinstance(spec.get("verify_cmd"), str):
+        return []
+    allowed, out = spec.get("allowed_write_paths") or [], []
+    try:
+        for tok in re.split(r"[\s;&|<>()=]+", spec["verify_cmd"]):
+            tok = tok.strip("'\"").split("::", 1)[0]
+            if tok.startswith("./"):
+                tok = tok[2:]
+            if not re.fullmatch(r"[\w.-]+(/[\w.-]+)*\.(py|sh|ts|tsx|js)", tok) or tok.startswith("..") or path_allowed(tok, allowed):
+                continue
+            if subprocess.run(["git", "-C", path, "cat-file", "-e", "%s:%s" % (sha, tok)], capture_output=True, timeout=60).returncode == 0:
+                continue
+            if subprocess.run(["git", "-C", path, "cat-file", "-e", sha + "^{commit}"], capture_output=True, timeout=60).returncode:
+                out = ["verify_cmd path check skipped: base %s unreadable" % sha[:12]]
+                break
+            out.append("verify_cmd names %s, absent on base %s and outside allowed_write_paths; check the spec" % (tok, sha[:12]))
+    except (OSError, subprocess.SubprocessError):
+        out.append("verify_cmd path check skipped: git lookup failed")
+    for n in out:
+        print("rdispatch: " + n, file=sys.stderr)
+    return out
 
 
 def resolver(cfg: Dict[str, Any]) -> Callable[[Dict[str, Any]], Tuple[str, str, List[str]]]:
@@ -2146,7 +2149,7 @@ def resolver(cfg: Dict[str, Any]) -> Callable[[Dict[str, Any]], Tuple[str, str, 
             if wt and subprocess.run(["git", "-C", wt, "status", "--porcelain"], capture_output=True, text=True, timeout=60).stdout.strip():
                 raise Refuse("worktree %s of branch %s is not clean; commit or discard its changes first" % (wt, spec["branch"]))
             sha = tip
-        verify_path_gap(spec, path, sha)
+        spec["verify_path_notes"] = verify_path_gap(spec, path, sha)  # shown in the receipt
         return sha, path, context_section(spec, path, sha, cfg["limits"]["context_lines"])
     return resolve
 
