@@ -40,7 +40,8 @@ class FakeSource:
 def env(tmp_path, monkeypatch):
     conf = {"state_dir": str(tmp_path), "runs_dir": str(tmp_path / "runs"), "fallback_role": "coordinator",
             "routing": {"run": {"default": "lane-1"}, "pr": {"default": "lane-1"}, "branch": {"default": "lane-1"}},
-            "gh_queue": {"queue_file": str(tmp_path / "queue.txt"), "clone": str(tmp_path / "repo")}}
+            "gh_queue": {"queue_file": str(tmp_path / "queue.txt"), "clone": str(tmp_path / "repo")},
+            "dispatch_guard": str(tmp_path / "no-dispatch-guard.py")}
     (tmp_path / "config.json").write_text(json.dumps(conf))
     monkeypatch.setenv("WORK_OWED_CONFIG", str(tmp_path / "config.json"))
     (tmp_path / "ENFORCE-ON").write_text("")

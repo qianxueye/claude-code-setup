@@ -37,6 +37,8 @@ DEFAULTS = {
     "week_stop_pct": 99,  # weekly usage at or above this sends the fallback-role session a notice
     "rate_limits_file": "",  # JSON with seven_day.used_percentage (optionally under rate_limits); empty disables the notice
     "error_refusal": True,  # a gate exception refuses once per turn for an armed registered session instead of releasing
+    "dispatch_guard": "",  # dispatch Stop guard whose owed() the waker reads; default: dispatch-stop-guard.py next to this hook
+    "dispatch_wake_idle_min": 20,  # minutes without any dispatch, with free slots and ready items, before the dispatch owner is woken
 }
 SESSION_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _SOURCE = []
@@ -47,7 +49,7 @@ def cfg():
     path = os.environ.get("WORK_OWED_CONFIG") or os.path.join(DEFAULTS["state_dir"], "config.json")
     doc = _load(path, {})
     out = dict(DEFAULTS, **(doc if isinstance(doc, dict) else {}))
-    for k in ("state_dir", "report", "runs_dir", "source"):
+    for k in ("state_dir", "report", "runs_dir", "source", "dispatch_guard"):
         out[k] = os.path.expanduser(out[k])
     out["report"] = out["report"] or os.path.join(out["state_dir"], "report.json")
     return out
@@ -299,6 +301,35 @@ def _wave_exempt(branch, now=None):
         return ""
 
 
+_DISPATCH = {}
+
+
+def _dispatch_item(now):
+    """A "dispatch" item when the dispatch guard's owed() reports free slots and ready items past dispatch_wake_idle_min; else None.
+
+    None also when no dispatch was ever recorded, or the dispatch guard is missing or fails (the work-owed wake still runs)."""
+    c = cfg()
+    p = c["dispatch_guard"] or os.path.join(HERE, "dispatch-stop-guard.py")
+    if not os.path.isfile(p):
+        return None
+    try:
+        if p not in _DISPATCH:
+            spec = importlib.util.spec_from_file_location("dispatch_stop_guard", p)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _DISPATCH[p] = mod
+        o = _DISPATCH[p].owed(now, c["dispatch_wake_idle_min"])
+    except Exception as e:  # noqa: BLE001 - a broken dispatch guard must not stop the work-owed wake
+        _log("dispatch guard failed (%r); no dispatch wake this pass" % e)
+        return None
+    if not o or o[2] is None:  # no dispatch ever recorded: no dispatching session to wake
+        return None
+    free, nxt, idle, stale = o
+    text = ("dispatch owed: free worker slots %s, %d ready items, no dispatch for %s min" % (free, nxt, idle) if free else
+            "dispatch watch report %s and no dispatch for %s min" % ("%s min old" % stale if stale is not None else "missing", idle))
+    return {"id": "dispatch", "kind": "dispatch", "minutes": idle, "next": text}
+
+
 def _owed_item(item):
     """False for a branch or leftover item younger than branch_min_age_min since it was first seen, or a wave member before close + grace."""
     if item.get("kind") not in ("branch", "leftover"):
@@ -532,10 +563,13 @@ def _wake(now, ws):
             done += new
         gseen[fb] = done
     by_sid = {}
-    if rep and not os.path.exists(path("HOLD")):
-        for i in rep.get("items") or []:
+    if not os.path.exists(path("HOLD")):
+        for i in (rep or {}).get("items") or []:
             if _owed_item(i):
                 by_sid.setdefault(owner_session(i), []).append(i)
+        d = _dispatch_item(now)
+        if d:
+            by_sid.setdefault(owner_session(d), []).append(d)
     if by_sid.pop("", None):
         _log("wake unresolved owners: no session registered for the owner role (register with --role)")
     woken = ws.setdefault("woken", {})

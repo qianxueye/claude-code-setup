@@ -22,7 +22,7 @@
 - `dispatch-stop-guard.py`：派工 Stop 守卫，由 `chinese-reply-guard.py` 的同一个 Stop 入口调用。会话近期派过活，而监控报告显示有空闲 worker、队列里有待办、已有 `IDLE_MIN` 分钟没派新活时（监控报告过期同样算），拒绝结束这一轮（每次停止只拒绝一次）。
   - 会话由 `note_dispatch()` 登记：在派工前的 hook 或启动器里调用（`local-agents-run.py run` 已调用）。
   - 在 `DISPATCH_GUARD_STATE_DIR` 下建 `HOLD-DISPATCH` 文件即可停止拦截；周用量到 99% 也会放行。
-  - `--heartbeat` 给定时任务用：输出 `OK`，或 `WAKE` 加要唤醒的会话。
+  - `owed()` 也由欠账守卫的唤醒器读取，用来唤醒负责派工的会话（见「唤醒与全局通知」）。
   - 路径可用 `DISPATCH_GUARD_STATE_DIR`、`DISPATCH_GUARD_REPORT`、`DISPATCH_GUARD_RATE_FILE`、`DISPATCH_GUARD_LOG` 覆盖。
 - `main-merge-guard.py`：PreToolUse（Bash）守卫。分支里已经有一次未落地的「合入基线」提交（`BASE..HEAD` 中第二个及之后的父提交可从基线到达）时，拒绝再次 `git merge <base>` 或 `git pull [origin] <base>`，退出码 2。基线只合一次，放在推送前的落地步骤。
   - 识别 `git [-C dir] merge origin/main|main|origin/master|master` 和 `git pull [origin] main|master`，也识别 `cd dir && git ...`；echo、提交说明里出现这些词不算。当前分支就是基线时放行。
@@ -197,13 +197,15 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 
 ### 配置（都是普通配置，有默认值）
 
-`state_dir`、`report`、`runs_dir`、`source`、`fallback_role`、`routing`（按工作项类型分发：`rules` 里 `match` 文字出现在路由键中则用该 `role`，否则用 `default`）、`refusal_cap`（3，一轮内最多拒绝的次数）、`stop_budget_s`（20，一次停止用于核实的总时间，超出的项按「无法核实」拒绝而不是放行）、`report_stale_min`（40）、`branch_min_age_min`（60，分支和遗留项从首次看到起算）、`seen_keep_min`（45）、`wake_repeat_min`（20，同一负责人、同一批项最多这么久唤醒一次）、`message_prefix`（`[work-owed] `，唤醒消息的开头）、`week_stop_pct`（99）、`rate_limits_file`（空表示不检查；JSON，含 `seven_day.used_percentage`，也可在 `rate_limits` 下）、`error_refusal`（true）。示例来源的 `gh_queue` 段：`repo`、`clone`、`queue_file`、`rulings_file`、`stale_pr_min`、`unpushed_min`、`uncollected_min`、`run_start_grace_min`、`gh_budget_s`（8）、`git_budget_s`（5）、`wait_stale_min`（1440，等一个仍在动的基础 PR 时最多搁置这么久，超过后按欠账列出并写明「waits on moving #N for H h」）、`contained_budget_s`（60，一次采集比较补丁的时间上限，没来得及检查的分支仍算欠账）、`base_ref`（`origin/main`）。
+`state_dir`、`report`、`runs_dir`、`source`、`fallback_role`、`routing`（按工作项类型分发：`rules` 里 `match` 文字出现在路由键中则用该 `role`，否则用 `default`）、`refusal_cap`（3，一轮内最多拒绝的次数）、`stop_budget_s`（20，一次停止用于核实的总时间，超出的项按「无法核实」拒绝而不是放行）、`report_stale_min`（40）、`branch_min_age_min`（60，分支和遗留项从首次看到起算）、`seen_keep_min`（45）、`wake_repeat_min`（20，同一负责人、同一批项最多这么久唤醒一次）、`message_prefix`（`[work-owed] `，唤醒消息的开头）、`week_stop_pct`（99）、`rate_limits_file`（空表示不检查；JSON，含 `seven_day.used_percentage`，也可在 `rate_limits` 下）、`error_refusal`（true）、`dispatch_guard`（空表示同目录的 `dispatch-stop-guard.py`）、`dispatch_wake_idle_min`（20）。示例来源的 `gh_queue` 段：`repo`、`clone`、`queue_file`、`rulings_file`、`stale_pr_min`、`unpushed_min`、`uncollected_min`、`run_start_grace_min`、`gh_budget_s`（8）、`git_budget_s`（5）、`wait_stale_min`（1440，等一个仍在动的基础 PR 时最多搁置这么久，超过后按欠账列出并写明「waits on moving #N for H h」）、`contained_budget_s`（60，一次采集比较补丁的时间上限，没来得及检查的分支仍算欠账）、`base_ref`（`origin/main`）。
 
 守卫在停止时会调用来源的 `pr_state`、`branch_tip`、`branch_activity`。这些调用的超时之和要明显小于 hook 超时（示例为 30 秒），否则 hook 被杀掉就无法拒绝。
 
 ### 唤醒与全局通知
 
 报告写出后，`work-owed-watch.py` 调用守卫的 `wake`：向每个逾期项负责人会话的收件 socket 发一条 JSON 用户消息（socket 路径取自环境变量 `CLAUDE_CODE_MESSAGING_SOCKET`，在 `--role` 登记时和每次 Stop 时记入 `sockets.json`；socket 文件必须存在）。同一负责人、同一批项每 `wake_repeat_min` 分钟最多发一次，只有发送成功才计入；没有 `ENFORCE-ON` 时只在 `guard.log` 写 `would-wake`。多个报告生成器同时运行时，唤醒状态的读取、发送和写回在 `wake.lock` 下进行，锁被占用时本次跳过唤醒；`sockets.json` 的更新同样加锁（`sockets.lock`）。
+
+唤醒器还读取派工守卫（`dispatch_guard`）的 `owed()`：记录过派工、有空闲槽位和待办项、并且 `dispatch_wake_idle_min` 分钟没有派工（或派工监控报告已过期）时，加一项 `dispatch`，按 `routing.dispatch` 分派，没有规则时发给 `fallback_role`。派工守卫文件不存在或出错时跳过这一项，不影响其他唤醒；它自己的 `HOLD-DISPATCH` 和周用量上限同样让这一项不出现。
 
 全局通知只发给 `fallback_role` 的会话，条件成立期间每个 key 只发一次，条件确认消失后再出现会再发（输入读不到时不算消失：`rate_limits_file` 没有可读的数值，或没有新鲜报告时的来源通知）：`HOLD` 文件存在；`rate_limits_file` 里的周用量达到 `week_stop_pct`；来源 `collect()` 返回的 `notices`。
 

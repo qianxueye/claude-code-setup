@@ -2,7 +2,7 @@
 """Keep a dispatching session from going idle while worker slots are free and queue items wait.
 
 Used three ways: imported by the Stop hook (stop_reason), called by a launcher or pre-dispatch hook on each
-dispatch (note_dispatch), and run with --heartbeat by a scheduled task.
+dispatch (note_dispatch), and read by the work-owed waker (owed) to wake the dispatch owner.
 Paths: DISPATCH_GUARD_STATE_DIR, DISPATCH_GUARD_REPORT, DISPATCH_GUARD_RATE_FILE, DISPATCH_GUARD_LOG.
 """
 from __future__ import annotations
@@ -21,7 +21,6 @@ REPORT = os.environ.get("DISPATCH_GUARD_REPORT") or HOME + "/.claude/dispatch-gu
 RATE = os.environ.get("DISPATCH_GUARD_RATE_FILE") or HOME + "/.claude/rate-limits.json"
 LOG = os.environ.get("DISPATCH_GUARD_LOG") or HOME + "/.claude/hooks/dispatch-stop-guard.log"
 IDLE_MIN = 15  # plain configuration: minutes without any dispatch before a stop is refused
-HEARTBEAT_IDLE_MIN = 20  # plain configuration: minutes without any dispatch before the heartbeat wakes a session
 UNCOLLECTED_BLOCK_MIN = 15  # plain configuration: minutes a finished run may wait for collection before a stop is refused
 REGISTERED_H = 48  # plain configuration: a session counts as a dispatcher this long after its last dispatch
 REPORT_STALE_MIN = 40  # the watch runs every 15 min; an older report is not judged
@@ -193,27 +192,7 @@ def _dispatch_reason(payload, now=None):
             % (sum(free.values()), slots, nxt, idle if idle is not None else "?", HOLD, WEEK_STOP_PCT))
 
 
-def heartbeat():
-    """Print OK, or WAKE with the facts and the dispatcher sessions to wake; for the durable scheduled task."""
-    now = time.time()
-    o = owed(now, HEARTBEAT_IDLE_MIN)
-    if not o:
-        print("OK")
-        return 0
-    free, nxt, idle, stale = o
-    targets = _load(STATE_DIR + "/dispatcher-sessions.json", {}) or {}
-    if free:
-        print("WAKE free=%s next=%d idle_min=%s" % (",".join("%s:%d" % kv for kv in sorted(free.items())), nxt, idle))
-    else:
-        print("WAKE watch report stale (%s min) and idle_min=%s: regenerate the report and fill free slots" % (stale, idle))
-    print("SESSIONS " + json.dumps(targets.get("sessions") or [], ensure_ascii=False))
-    _log("heartbeat wake free=%s next=%d idle=%s" % (free, nxt, idle))
-    return 0
-
-
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--heartbeat"]:
-        sys.exit(heartbeat())
     if sys.argv[1:2] == ["--note"]:
         note_dispatch(sys.argv[2] if len(sys.argv) > 2 else "", via="cli")
         sys.exit(0)

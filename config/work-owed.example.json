@@ -6,7 +6,8 @@
     "run": {"rules": [{"match": ["remote-node"], "role": "collector"}], "default": "collector"},
     "pr": {"rules": [], "default": "closeout"},
     "branch": {"rules": [], "default": "closeout"},
-    "leftover": {"rules": [], "default": "closeout"}
+    "leftover": {"rules": [], "default": "closeout"},
+    "dispatch": {"rules": [], "default": "coordinator"}
   },
   "refusal_cap": 3,
   "stop_budget_s": 20,
@@ -17,6 +18,8 @@
   "week_stop_pct": 99,
   "rate_limits_file": "",
   "error_refusal": true,
+  "dispatch_guard": "",
+  "dispatch_wake_idle_min": 20,
   "gh_queue": {
     "repo": "your-account/your-repo",
     "clone": "~/src/your-repo",

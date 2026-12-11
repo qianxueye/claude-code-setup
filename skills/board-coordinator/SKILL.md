@@ -11,7 +11,7 @@ The coordinator decides and routes. It does not implement in bulk. Every status 
 
 While the board has ready items, every free worker slot is filled. Backlog (finished runs, unpushed branches, looping branches) gets an owner acting **in parallel** with new dispatch. Backlog never holds new dispatch back. The only skip is an item that changes the **same functions** as a waiting or in-flight package, or moves pinned identity values. A shared file is not a reason to skip; a shared function is.
 
-## Each tick (schedule, heartbeat, Stop-guard block, or "dispatch now" event)
+## Each tick (schedule, waker message, Stop-guard block, or "dispatch now" event)
 
 1. **Read live state:**
    - the stale-work watch report (JSON written by a scheduled watch);
@@ -36,8 +36,8 @@ While the board has ready items, every free worker slot is filled. Backlog (fini
 ## Lessons (each one cost hours once)
 
 - **A verdict word that suppresses the alert is a freeze.** A watch that reported "drain first" instead of "dispatch now" silenced the monitor that only matched "dispatch now". Looping branches never clear, so dispatch stopped for hours. Alerts always carry "dispatch now" when slots are free.
-- **"Waiting on X" is not idleness.** A dispatcher that ends its turn "waiting for lands" while slots are free is stalled. The dispatch Stop guard (`hooks/dispatch-stop-guard.py` in this repo) refuses an idle stop in a registered dispatcher session. A 20-minute heartbeat task wakes the dispatcher sessions when nobody has dispatched for 20 minutes.
-- **A message is not a dispatch.** The guard's idle clock moves only when a real worker slot fills (the launcher's run). Coordination calls register the session but do not reset the clock. Otherwise frequent coordination messages keep the guard and the heartbeat silent forever.
+- **"Waiting on X" is not idleness.** A dispatcher that ends its turn "waiting for lands" while slots are free is stalled. The dispatch Stop guard (`hooks/dispatch-stop-guard.py` in this repo) refuses an idle stop in a registered dispatcher session. When nobody has dispatched for 20 minutes while slots are free, the work-owed waker wakes the session that owns dispatch.
+- **A message is not a dispatch.** The guard's idle clock moves only when a real worker slot fills (the launcher's run). Coordination calls register the session but do not reset the clock. Otherwise frequent coordination messages keep the guard and the waker silent forever.
 - **Finished means collected.** A run that ended but has no commit is work waiting until forgotten; the Stop guard also refuses a dispatcher's stop while any finished run has waited 15 min uncollected, and a dispatcher's monitor must fire on every run end, not only on lands.
 - **Priority orders, never caps.** Clear items go out highest priority first until every slot is full; holding clear items back "for priority" leaves slots idle. Report run counts only from the launcher's status (running or setup), never from a list of what was dispatched.
 - **Codex starts, Claude finishes; add a session before work waits.** The worker pool writes each package's first code; a Claude agent takes each finished run through review, commit, land, push, CI and review fixes; when those agents are full, a free worker slot takes the follow-up fix round. When the existing sessions cannot keep up, start a new session for that lane (a collector that owns every finished run, with a claim file) instead of letting a dispatcher collect serially.
@@ -66,9 +66,9 @@ While the board has ready items, every free worker slot is filled. Backlog (fini
 |---|---|
 | stale-work watch (scheduled, about every 15 min) | free slots, ready count, uncollected and never-started runs, waiting and looping branches, report JSON |
 | pre-dispatch reconcile hook (PreToolUse on Agent/SendMessage/Workflow) | live PR blocks, dispatch-hygiene lines, dispatcher registration |
-| `hooks/dispatch-stop-guard.py` (Stop hook, via `chinese-reply-guard.py`) | refuses an idle stop; `--heartbeat` for the scheduled task |
+| `hooks/dispatch-stop-guard.py` (Stop hook, via `chinese-reply-guard.py`) | refuses an idle stop; its `owed()` feeds the work-owed waker |
 | `local-agents-run.py` (`tools/` in this repo) | runs Codex; `run` refreshes the last-dispatch time |
-| scheduled heartbeat task (every 20 min) | wakes the sessions registered as dispatchers |
+| `hooks/work-owed-guard.py` waker (run by `tools/work-owed-watch.py`) | wakes the dispatch owner (`routing.dispatch`, else `fallback_role`) |
 
 The watch and reconcile hooks are project-specific and are not shipped here; write equivalents that fit your queue format.
 
