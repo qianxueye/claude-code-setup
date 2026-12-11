@@ -29,7 +29,7 @@ The brief and the repository's own AGENTS.md add project specifics; where one of
 ## Git
 
 - Commit only when the brief says so, with the signing wrapper it names; a regression test and its fix are one commit. Otherwise leave every change uncommitted.
-- Never push any branch; the collector publishes. Never merge or rebase the base branch, `git stash`, or rewrite history. Never open, edit or comment on issues or PRs.
+- Never push any branch; the session that collects the run publishes. Never merge or rebase the base branch, `git stash`, or rewrite history. Never open, edit or comment on issues or PRs.
 
 ## Environment
 

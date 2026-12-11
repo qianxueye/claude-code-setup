@@ -3,10 +3,10 @@
   "runs_dir": "~/.claude/work-owed/runs",
   "fallback_role": "coordinator",
   "routing": {
-    "run": {"rules": [{"match": ["remote-node"], "role": "collector"}], "default": "collector"},
-    "pr": {"rules": [], "default": "closeout"},
-    "branch": {"rules": [], "default": "closeout"},
-    "leftover": {"rules": [], "default": "closeout"},
+    "run": {"rules": [{"match": ["remote-node"], "role": "supervisor"}], "default": "supervisor"},
+    "pr": {"rules": [], "default": "coordinator"},
+    "branch": {"rules": [], "default": "coordinator"},
+    "leftover": {"rules": [], "default": "supervisor"},
     "dispatch": {"rules": [], "default": "coordinator"}
   },
   "refusal_cap": 3,

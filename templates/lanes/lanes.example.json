@@ -22,9 +22,10 @@
       "model": "opus",
       "effort": "high",
       "duties": [
-        "dispatch to lanes and report to the user",
-        "records, rulings and user questions",
-        "start and replace lanes only from lane-start.py"
+        "dispatch to executors and short-lived subagents and report to the user",
+        "write records, rulings, redesign and gate-only task records",
+        "ask the user the decisions that need them",
+        "start and replace sessions only from lane-start.py"
       ],
       "escalates": [
         "user decisions"
@@ -39,14 +40,15 @@
         "own the merge-queue and work-owed-watch monitors",
         "collect, retire and route ended runs",
         "triage a batch gate failure: culprit with evidence, mark it draft, lift the pause",
-        "route free executor slots"
+        "route free executor slots",
+        "write the verdict marker for a head whose only findings are P2/P3 with 0 unresolved threads"
       ],
       "escalates": [
-        "redesigns",
+        "redesign and gate-only records",
         "user questions",
         "design choices",
         "cross-lane conflicts",
-        "holds"
+        "holds and drop markers"
       ],
       "monitors": [
         {
@@ -57,51 +59,19 @@
         }
       ]
     },
-    "collector": {
+    "package": {
       "model": "opus",
       "effort": "medium",
+      "note": "effort high when the package designs or redesigns money or order mechanisms",
       "duties": [
-        "collect ended runs routed to it",
-        "land branches and publish"
+        "own one package end to end: fix rounds, land step, publish",
+        "collect its runs through typed subagents",
+        "write a handoff task record and end when the PR merges or is handed back"
       ],
       "escalates": [
-        "design choices",
-        "cross-lane conflicts"
-      ],
-      "monitors": []
-    },
-    "review-threads": {
-      "model": "opus",
-      "effort": "medium",
-      "duties": [
-        "answer and resolve review threads",
-        "fix in place findings that need fixing; record the rest as deferred"
-      ],
-      "escalates": [
-        "PRs past the review round cap"
-      ],
-      "monitors": []
-    },
-    "design": {
-      "model": "opus",
-      "effort": "high",
-      "duties": [
-        "design and land packages on money, order or protection paths"
-      ],
-      "escalates": [
-        "design choices",
+        "redesign past the review round cap",
+        "design choices outside the package's rulings",
         "user questions"
-      ],
-      "monitors": []
-    },
-    "docs": {
-      "model": "sonnet",
-      "effort": "medium",
-      "duties": [
-        "documentation and handbook PRs"
-      ],
-      "escalates": [
-        "behaviour questions"
       ],
       "monitors": []
     }

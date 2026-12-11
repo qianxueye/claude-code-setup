@@ -138,7 +138,7 @@ def main(argv=None, env=None, stdin=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--role")
     p.add_argument("--session")
-    p.add_argument("--title", help="session title such as 'lane: closeout (pushes and PRs)'")
+    p.add_argument("--title", help="session title such as 'lane: supervisor (queue monitors)'")
     p.add_argument("--state-dir")
     p.add_argument("--check", action="store_true", help="list roles referenced by routing but not registered; exit 1 if any")
     a = p.parse_args(argv)
