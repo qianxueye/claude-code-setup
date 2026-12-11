@@ -12,8 +12,6 @@
     ],
     "after_account_switch": [
       "start every lane from `lane-start.py <role>`; the marker line re-registers the role, overwriting the old session id in roles.json",
-      "reconnect the claude.ai connectors the scheduled reports use (for example Slack)",
-      "check that each scheduled task is listed under Scheduled in the app; re-create a missing one from its SKILL.md",
       "turn Remote Control back on for the sessions you follow from another device",
       "re-enable claude.ai catalog plugins and skills the lanes use; local ~/.claude hooks, tools and state need nothing",
       "artifacts published under the old account stay there; republish any a lane still needs"
