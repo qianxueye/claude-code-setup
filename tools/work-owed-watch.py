@@ -91,8 +91,8 @@ def escalations(st, items, healthy=True):
         if not gate.get("escalated_at") or (k not in by_id and healthy):
             continue
         i = by_id.get(k) or {}
-        if i and gate.get("escalated_head") and g._head_key(i) != gate["escalated_head"]:
-            continue  # a new head has not earned the escalation of the old one
+        if i and gate.get("escalated_head") != g._head_key(i):
+            continue  # an escalation bound to no head or to another head is not this head's
         out.append({"id": k, "owner": i.get("owner") or e.get("owner"), "first_seen": _iso(e["first"]),
                     "refusals": int(gate.get("refusals") or 0), "last_move": i.get("last_move"),
                     "escalated_at": _iso(gate["escalated_at"]), "listed_now": k in by_id})
@@ -169,12 +169,6 @@ def main():
     for e in doc["escalations"]:
         line = "%s owner=%s refusals=%d first_seen=%s" % (e["id"], e["owner"], e["refusals"], e["first_seen"])
         print("ESCALATED " + line)
-        p = g.item_state_path(e["id"])
-        gate = g._load(p, {}) or {}
-        if gate.get("announced_at") != gate.get("escalated_at"):  # one monitor event per escalation
-            print("ESCALATED-NEW " + line)
-            if "--report" not in sys.argv:
-                g._save(p, dict(gate, announced_at=gate.get("escalated_at")))
     return 0
 
 

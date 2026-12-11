@@ -313,17 +313,16 @@ def _wave_exempt(branch, now=None):
 
 
 _DISPATCH = {}
-_DISPATCH_UNREADABLE = [False]
 
 
 def _dispatch_item(now):
-    """A "dispatch" item when the dispatch guard's owed() reports free slots and ready items past dispatch_wake_idle_min; else None.
+    """(item, unknown): a "dispatch" item when owed() reports free slots and ready items past dispatch_wake_idle_min, else None.
 
-    None also when no dispatch was ever recorded, or the dispatch guard is missing or fails (the work-owed wake still runs)."""
+    unknown is True when the dispatch guard failed or its state was unreadable; no item is None when no dispatch was ever recorded."""
     c = cfg()
     p = c["dispatch_guard"] or os.path.join(HERE, "dispatch-stop-guard.py")
     if not os.path.isfile(p):
-        return None
+        return None, False
     try:
         if p not in _DISPATCH:
             spec = importlib.util.spec_from_file_location("dispatch_stop_guard", p)
@@ -333,14 +332,13 @@ def _dispatch_item(now):
         o = _DISPATCH[p].owed(now, c["dispatch_wake_idle_min"])
     except Exception as e:  # noqa: BLE001 - a broken dispatch guard must not stop the work-owed wake
         _log("dispatch guard failed (%r); no dispatch wake this pass" % e)
-        _DISPATCH_UNREADABLE[0] = True
-        return None
+        return None, True
     if not o or o[2] is None:  # no dispatch ever recorded: no dispatching session to wake
-        return None
+        return None, False
     free, nxt, idle, stale = o
     text = ("dispatch owed: free worker slots %s, %d ready items, no dispatch for %s min" % (free, nxt, idle) if free else
             "dispatch watch report %s and no dispatch for %s min" % ("%s min old" % stale if stale is not None else "missing", idle))
-    return {"id": "dispatch", "kind": "dispatch", "minutes": idle, "next": text}
+    return {"id": "dispatch", "kind": "dispatch", "minutes": idle, "next": text}, False
 
 
 def _owed_item(item):
@@ -431,7 +429,7 @@ def owned_items(sid, now):
 
 
 def _prune_refused_heads(listed, deadline):
-    """Empty refused_heads of every item-state file whose item is no longer in the fresh report; refusals stay."""
+    """Clear refused heads and the escalation of every item-state file whose item is no longer in the fresh report; refusal counts stay."""
     d = path("item-state")
     try:
         names = os.listdir(d)
@@ -442,8 +440,10 @@ def _prune_refused_heads(listed, deadline):
             return
         p = os.path.join(d, n)
         ent = _load(p, {}) or {}
-        if ent.get("refused_heads") and ent.get("id") not in listed:
+        if (ent.get("refused_heads") or ent.get("escalated_at")) and ent.get("id") not in listed:
             ent["refused_heads"] = []
+            for k in ("escalated_at", "escalated_head", "escalated_sid"):
+                ent.pop(k, None)
             try:
                 _save(p, ent)
             except OSError as e:
@@ -460,8 +460,8 @@ def _head_key(item):
 
 
 def _count_refusal(items, sid, now, escalate):
-    """Add one refusal and its head to each item's state file, or mark the item escalated at its head; all or none are stored (False when none)."""
-    done = []
+    """Add one refusal and its head to each item's state file, or mark the item escalated at its head; returns the items written."""
+    written = []
     for i in items:
         p = item_state_path(i["id"])
         old = _load(p, {}) or {}
@@ -473,16 +473,10 @@ def _count_refusal(items, sid, now, escalate):
             ent.update(escalated_at=now, escalated_sid=sid, escalated_head=hk)
         try:
             _save(p, ent)
-            done.append((p, old))
+            written.append(i)
         except OSError as e:
             record_error("item-state write", e)
-            for q, prev in done:
-                try:
-                    _save(q, prev)
-                except OSError:
-                    pass
-            return False
-    return True
+    return written
 
 
 def _items_text(items):
@@ -520,8 +514,10 @@ def enforce_reason(payload, now):
         _save(path("state.json"), st)
     except OSError as e:
         record_error("state write", e)
-    if not _count_refusal(items, sid, now, escalate=False):
-        _log("refusal-not-recorded session=%s items=%s; stop passes" % (sid, key))  # an unrecorded refusal would repeat every turn
+    items = _count_refusal(items, sid, now, escalate=False)
+    key = ",".join(sorted(i["id"] for i in items))
+    if not items:
+        _log("refusal-not-recorded session=%s; stop passes" % sid)  # an unrecorded refusal would repeat every turn
         return None
     _log("block session=%s n=%d items=%s" % (sid, chain + 1, key))
     return ("Work owed by this session: %s. Act on each now; only the item's own state change releases it: a commit or push "
@@ -617,7 +613,6 @@ def _wake(now, ws):
         return ok
 
     rep, _at = _fresh_report(now)
-    _DISPATCH_UNREADABLE[0] = False
     (notices, unknown), gseen = global_notices(rep), ws.setdefault("global_woken", {})
     fb = _session_of(c["fallback_role"], _roles())
     if fb:
@@ -627,21 +622,25 @@ def _wake(now, ws):
         if new and send(fb, ",".join(new), "; ".join(notices[k] for k in new), "-global"):
             done += new
         gseen[fb] = done
-    by_sid = {}
+    by_sid, frozen = {}, ""
     if not os.path.exists(path("HOLD")):
         for i in (rep or {}).get("items") or []:
             if _owed_item(i):
                 by_sid.setdefault(owner_session(i), []).append(i)
-        d = _dispatch_item(now)
+        d, unknown_dispatch = _dispatch_item(now)
+        if unknown_dispatch:
+            frozen = owner_session({"id": "dispatch", "kind": "dispatch"})  # the dispatch owner keeps its wake record untouched this pass
         if d:
             by_sid.setdefault(owner_session(d), []).append(d)
     if by_sid.pop("", None):
         _log("wake unresolved owners: no session registered for the owner role (register with --role)")
     woken = ws.setdefault("woken", {})
-    if rep and not os.path.exists(path("HOLD")) and not _DISPATCH_UNREADABLE[0]:
-        for sid in [x for x in woken if x not in by_sid]:
+    if rep and not os.path.exists(path("HOLD")):
+        for sid in [x for x in woken if x not in by_sid and x != frozen]:
             del woken[sid]  # an emptied set is woken again when it returns
     for sid, items in sorted(by_sid.items()):
+        if frozen and sid == frozen:
+            continue
         key = ",".join(sorted(i["id"] if _head_key(i) == i["id"] else "%s@%s" % (i["id"], _head_key(i)) for i in items))
         ent = woken.get(sid) or {}
         if ent.get("key") == key and ent.get("seen", key) == key:
