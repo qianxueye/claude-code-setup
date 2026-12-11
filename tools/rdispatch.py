@@ -346,9 +346,9 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
             raise Refuse("spec.%s must be a list of non-blank strings without spaces" % k)
         for x in v:
             p = x.split("::")[0]
-            if p.startswith("/") or ".." in p.split("/") or (k == "red_test" and ("::" not in x or not p.endswith(".py"))):
+            if p.startswith("/") or {"..", "."} & set(p.split("/")) or "" in p.split("/")[:-1] or (k == "red_test" and ("::" not in x or not p.endswith(".py"))):
                 raise Refuse("spec.%s entry %r must be %s" % (k, x, "a pytest node id such as tests/test_x.py::test_y" if k == "red_test" else
-                                                               "a repo-relative path, directory prefix or path::function without .."))
+                                                               "a normalized repo-relative path, directory prefix or path::function (no ., .. or //)"))
     if "seed_dispatch" in spec and not re.fullmatch(r"d\d{8}-[0-9a-f]{6}", str(spec["seed_dispatch"])):
         raise Refuse("spec.seed_dispatch must be a dispatch id such as d12081200-abc123")
     if "allow_duplicate" in spec:
@@ -502,7 +502,7 @@ def guard_hits(files: List[Dict[str, Any]], guard: List[Dict[str, Any]]) -> List
                 hits.append(g["entry"])
                 break
             a, b = g["lines"]
-            if any((a <= n <= b) if kind == "del" else (a < n <= b) for kind, n in touched_old_lines(f["lines"])):
+            if any((a <= n <= b) if kind == "del" else (a < n <= b + 1) for kind, n in touched_old_lines(f["lines"])):
                 hits.append(g["entry"])
                 break
     return hits
