@@ -593,6 +593,19 @@ def resolve_run_base(repo: str, base: str) -> str:
     return result.stdout.strip()
 
 
+def resolve_start_sha(repo: str, base: str, branch: str) -> Tuple[str, str]:
+    """The commit a run starts from and the requested base: an existing local branch starts at its head, which must descend from the base."""
+    requested = resolve_run_base(repo, base)
+    head = git(repo, "rev-parse", "--verify", "--quiet", "refs/heads/" + branch + "^{commit}")
+    if head.returncode:
+        return requested, requested
+    tip = head.stdout.strip()
+    if git(repo, "merge-base", "--is-ancestor", requested, tip).returncode:
+        die("--base %s is not an ancestor of branch %s (%s); next: pass a base the branch contains, or a new --branch"
+            % (base, branch, tip[:10]))
+    return tip, requested
+
+
 WAVE_TOOL = os.environ.get("WAVE_TOOL") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "wave.py")
 
 
@@ -603,9 +616,24 @@ def wave_module() -> Any:
     return mod
 
 
+def open_wave_of(mod: Any, repo_key: str, branch: str) -> str:
+    """The id of an open wave of this repo that already lists the branch, else an empty string; unreadable wave state counts as none."""
+    try:
+        return next((w["id"] for w in mod.all_waves() if w.get("state") == "open" and w.get("repo") == repo_key
+                     and any(m.get("branch") == branch for m in w["members"])), "")
+    except (OSError, ValueError):
+        return ""
+
+
 def wave_check(a: argparse.Namespace, cfg: Cfg) -> None:
-    """--wave: the wave is open and belongs to this repo key, the branch is new to it, and the run starts from the wave's base."""
+    """--wave: the wave is open and belongs to this repo key; a new branch starts from its base, a member branch is a fix round."""
+    a.fix_round = ""
     if not getattr(a, "wave", None):
+        if a.base and a.branch:
+            try:
+                a.fix_round = open_wave_of(wave_module(), a.repo, a.branch)
+            except Exception:  # noqa: BLE001 - no readable wave state: the run is not a fix round
+                pass
         return
     if not a.base or not a.branch:
         die("--wave needs --base and --branch; next: add them, or drop --wave")
@@ -619,7 +647,8 @@ def wave_check(a: argparse.Namespace, cfg: Cfg) -> None:
     if w.get("state") != "open":
         die("wave %s is %s; next: run without --wave, or open a new wave" % (a.wave, w.get("state")))
     if any(m.get("branch") == a.branch for m in w["members"]):
-        die("branch %s is already a member of wave %s; next: run without --wave for a fix round" % (a.branch, a.wave))
+        a.fix_round = a.wave
+        return
     sha = resolve_run_base(cfg["repo"], a.base)
     if sha != w["base"]:
         die("--base %s is %s, not the base %s of wave %s; next: --base %s" % (a.base, sha[:10], w["base"][:10], a.wave, w["base"]))
@@ -627,7 +656,22 @@ def wave_check(a: argparse.Namespace, cfg: Cfg) -> None:
 
 
 def wave_join(a: argparse.Namespace, tdir: str, meta: Dict[str, Any]) -> None:
-    """Record the started run as a wave member; a failure leaves the run going and names the manual step."""
+    """Record the started run as a wave member, or as a fix round of its wave; a failure leaves the run going and names the manual step."""
+    if getattr(a, "fix_round", ""):
+        meta["fix_round_of"] = a.fix_round
+        save_meta(tdir, meta)
+        try:  # the member's task follows the live run, so wave close waits for the fix round
+            wv = wave_module()
+            with wv.locked():
+                w = wv.load(a.fix_round)
+                for m in w["members"]:
+                    if m.get("branch") == a.branch:
+                        m["task"] = a.task
+                wv.save(w)
+        except Exception as e:  # noqa: BLE001 - the run already started; say how to record it
+            print("warn: wave %s member task not updated (%s); next: edit the member of %s to task %s"
+                  % (a.fix_round, e, a.branch, a.task))
+        return
     if not getattr(a, "wave", None):
         return
     try:
@@ -783,7 +827,7 @@ def cmd_run(a: argparse.Namespace) -> None:
     if FILL in text:
         die("%s still has %d %s…>> placeholders; next: records.py task-update %s --replace OLD NEW"
             % (rid, text.count(FILL), FILL, rid))
-    if "「" in text or "」" in text:
+    if not getattr(a, "quotes_checked", False) and ("「" in text or "」" in text):  # rdispatch checks only its own text: context slices may quote UI labels
         die("%s quotes text in 「」: rulings, copy and acceptance belong in the records store; "
             "cite their record ids instead (records.py add|update), then run again" % rid)
     try:
@@ -798,11 +842,15 @@ def cmd_run(a: argparse.Namespace) -> None:
     if os.path.expanduser("~/briefs") in text:
         warns.append("task file names ~/briefs (a symlink); Codex can write only under %s"
                      % os.path.realpath(os.path.expanduser("~/briefs")))
-    models = load_models()
-    if a.model not in models:
-        die("model %s not in %s; next: use one of %s" % (a.model, MODELS_CACHE, ", ".join(m for m in models if m)))
-    if models[a.model] and a.effort not in models[a.model]:
-        die("effort %s not supported by %s; next: use one of %s" % (a.effort, a.model, ", ".join(models[a.model])))
+    if getattr(a, "engine", "codex") == "pi":
+        if not a.host or not host_cfg(a.host).get("pi"):
+            die("--engine pi needs --host naming a node whose hosts entry has a pi field; next: add it in %s" % HOSTS_PATH)
+    else:
+        models = load_models()
+        if a.model not in models:
+            die("model %s not in %s; next: use one of %s" % (a.model, MODELS_CACHE, ", ".join(m for m in models if m)))
+        if models[a.model] and a.effort not in models[a.model]:
+            die("effort %s not supported by %s; next: use one of %s" % (a.effort, a.model, ", ".join(models[a.model])))
     mode = ""
     if a.web or a.android:
         mode = "web" if a.web else "android"
@@ -865,7 +913,7 @@ def cmd_run(a: argparse.Namespace) -> None:
             with open(snap, "w", encoding="utf-8") as f:
                 f.write("".join("%s %s\n" % (k, v) for k, v in sorted(hs.items())))
         meta = {"task": a.task, "repo": a.repo, "base": a.base or "", "branch": a.branch or "", "wt": wt, "model": a.model,
-                "effort": a.effort, "mode": mode, "stall_sec": a.stall_sec or 1800, "cmd": shown,
+                "engine": getattr(a, "engine", "codex"), "effort": a.effort, "mode": mode, "stall_sec": a.stall_sec or 1800, "cmd": shown,
                 "claude_session": os.environ.get("CLAUDE_CODE_SESSION_ID", ""),
                 "started": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
         if cfg.get("_generic"):
@@ -1901,6 +1949,7 @@ def status_runs(now: float, running: List[Dict[str, str]], active_only: bool,
             if session is not None and meta.get("claude_session") != session:
                 continue
             state, code = run_state(cfg, task, tdir, act, memo)
+            state = run_status_state(state, meta)
             sc = scan_events(ev) if mt is not None else _blank_scan()
             started = meta.get("started") or ""
             try:
@@ -2235,7 +2284,7 @@ HOST_STALE_S = 180
 HOST_STAMP_S = 15
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
 EXEC_CMD_RE = re.compile(r"^(?:\S*node\s+)?\S*codex\s+exec\s")
-HOST_KEYS = ("ssh", "codex", "stall_watch", "path_prefix", "env", "work_root", "writable_roots", "max_runs")
+HOST_KEYS = ("ssh", "codex", "stall_watch", "path_prefix", "env", "work_root", "writable_roots", "max_runs", "pi")
 
 
 def load_hosts() -> Dict[str, Cfg]:
@@ -2260,6 +2309,8 @@ def load_hosts() -> Dict[str, Cfg]:
             for k in ("ssh", "codex", "work_root"):
                 if not isinstance(h.get(k), str) or not h[k]:
                     raise ValueError("%s.%s must be a non-empty string" % (name, k))
+            if "pi" in h and (not isinstance(h["pi"], str) or not h["pi"]):
+                raise ValueError("%s.pi must be a non-empty string" % name)
             h = dict(h)
             h.setdefault("stall_watch", "~/codex-work/codex-stall-watch.py")
             for k in ("path_prefix", "writable_roots"):
@@ -2511,7 +2562,7 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     if webapp:
         roots += [remote_path(r, home) for r in WEB_NC_ROOTS]
     watch = remote_path(h["stall_watch"], home)
-    codex = remote_path(h["codex"], home)
+    codex = remote_path(h["pi"] if getattr(a, "engine", "codex") == "pi" else h["codex"], home)
     L = ["#!/bin/bash", "set -uo pipefail", "D=%s" % shlex.quote(rdir)]
     L += ["export %s=%s" % (k, dq(remote_path(v, home))) for k, v in h["env"].items()]
     prefix = ":".join(remote_path(p, home) for p in h["path_prefix"])
@@ -2608,7 +2659,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
     repo_dir = os.path.basename(cfg["repo"])
     if os.path.exists(os.path.join(tdir, "events.jsonl")) or load_meta(tdir).get("host"):
         die("%s already holds a run; next: use a new task name such as %s-fix1" % (tdir, a.task))
-    base_sha = resolve_run_base(cfg["repo"], a.base)
+    base_sha, requested_sha = resolve_start_sha(cfg["repo"], a.base, a.branch)
     sibs = [parse_sibling(s, repo_dir) for s in getattr(a, "sibling", None) or []]
     wt = os.path.abspath(a.wt) if a.wt else wt_for(cfg, a.branch)
     wait = True if getattr(a, "wait", None) is None else a.wait
@@ -2699,9 +2750,11 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
             die("shipping to %s failed (%s); next: ssh %s and check %s" % (a.host, ssh_err(r), h["ssh"], rdir))
         started = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         meta = {"task": a.task, "repo": a.repo, "base": a.base, "base_sha": base_sha, "branch": a.branch, "wt": wt, "model": a.model,
-                "effort": a.effort, "mode": "web" if getattr(a, "web", False) else "", "stall_sec": a.stall_sec or 1800, "host": a.host, "remote_dir": rdir,
+                "engine": getattr(a, "engine", "codex"), "effort": a.effort, "mode": "web" if getattr(a, "web", False) else "", "stall_sec": a.stall_sec or 1800, "host": a.host, "remote_dir": rdir,
                 "repo_dir": repo_dir, "pid": None, "siblings": ["%s@%s" % (n, s) for n, _, s in sibs],
                 "cmd": "run --host %s" % a.host, "claude_session": os.environ.get("CLAUDE_CODE_SESSION_ID", ""), "started": started}
+        if requested_sha != base_sha:
+            meta["requested_base_sha"] = requested_sha
         if gated:
             meta.update(gate_dir=gate_dir(h, home), run_sh_sha256=hashlib.sha256(script.encode("utf-8")).hexdigest(),
                         verify=bool(gated.get("verify.sh")), seeded=bool(gated.get("seed.patch")))
@@ -2869,20 +2922,25 @@ def apply_node_patch(h: Cfg, a: argparse.Namespace, cfg: Cfg, tdir: str, meta: D
         if r2.returncode:
             die("cannot create worktree %s: %s; next: create it at %s and rerun report --wt" % (wt, trunc(r2.stderr), base))
     head = git(wt, "rev-parse", "HEAD").stdout.strip()
-    if head != base:
-        die("worktree %s is at %s, not the run's base %s; the node patch was saved to %s; next: check out the base there "
-            "(or use a new worktree with --wt), then rerun report" % (wt, head[:12], base[:12], pfile))
+    if head != base and git(wt, "merge-base", "--is-ancestor", base, head).returncode:
+        die("worktree %s is at %s, which does not descend from the run's base %s; the node patch was saved to %s; next: check out "
+            "the base or a descendant there (or use a new worktree with --wt), then rerun report" % (wt, head[:12], base[:12], pfile))
     ents = status_entries(wt)
     dirty = split_artifacts(cfg, ents)[0] if ents else []
     if ents is None or dirty:
         die("worktree %s is not clean (%d changed paths, e.g. %s); the node patch was saved to %s and is not applied; next: "
             "commit or discard those changes, then rerun report" % (wt, len(dirty), trunc(", ".join(p for _, p, _ in dirty[:3]), 80), pfile))
-    chk = git(wt, "apply", "--check", "--binary", pfile)
+    way = ["--binary"] if head == base else ["--binary", "--3way"]
+    chk = git(wt, "apply", "--check", *way, pfile)
     if chk.returncode:
-        die("the node patch does not apply to %s: %s; patch kept at %s" % (wt, trunc(chk.stderr), pfile))
-    ap = git(wt, "apply", "--binary", pfile)
+        die("the node patch does not apply to %s (HEAD %s): %s; the worktree is unchanged and the patch kept at %s"
+            % (wt, head[:12], trunc(chk.stderr), pfile))
+    ap = git(wt, "apply", *way, pfile)
     if ap.returncode:
-        die("git apply failed in %s: %s; patch kept at %s" % (wt, trunc(ap.stderr), pfile))
+        git(wt, "reset", "-q", "--hard", head)
+        die("git apply failed in %s: %s; the worktree was reset and the patch kept at %s" % (wt, trunc(ap.stderr), pfile))
+    if "--3way" in way:
+        git(wt, "reset", "-q")
     meta["patch_applied"] = digest
     save_meta(tdir, meta)
     print("applied node patch %s to %s" % (pfile, wt))
@@ -2902,7 +2960,7 @@ def report_run(kind: str, meta: Dict[str, Any], **fields: Any) -> None:
     """Hand a run's start or end to the inflight board's uploader; never fails or delays the dispatch."""
     try:
         at = datetime.datetime.now(datetime.timezone.utc)
-        run = {k: meta.get(k) for k in ("repo", "task", "branch", "wt", "model", "effort", "base", "host", "remote_dir", "pid", "started")}
+        run = {k: meta.get(k) for k in ("repo", "task", "branch", "wt", "model", "engine", "effort", "base", "host", "remote_dir", "pid", "started")}
         if kind == "end" and "elapsed_s" not in fields:
             with contextlib.suppress(ValueError):
                 fields["elapsed_s"] = int(at.timestamp()) - calendar.timegm(time.strptime(meta.get("started") or "", "%Y-%m-%dT%H:%M:%SZ"))
@@ -3082,6 +3140,17 @@ def host_summaries(now: float) -> List[Dict[str, Any]]:
     return out
 
 
+def run_status_state(state: str, meta: Cfg) -> str:
+    """Status word of a run: cancelled wins, and a done run whose result was taken reads collected."""
+    if meta.get("cancelled"):
+        return "cancelled"
+    if state == "done":
+        digest = meta.get("patch_applied")
+        taken = bool(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)) if meta.get("host") else meta.get("reported") is True
+        return "collected" if taken else state
+    return state
+
+
 def host_status_entry(repo: str, task: str, cfg: Cfg, tdir: str, meta: Dict[str, Any], now: float, active_only: bool,
                       session: Optional[str], summaries: Dict[str, Dict[str, Any]], cache: Dict[str, Any],
                       memo: Dict[str, Tuple[float, str]]) -> Optional[Dict[str, Any]]:
@@ -3121,6 +3190,7 @@ def host_status_entry(repo: str, task: str, cfg: Cfg, tdir: str, meta: Dict[str,
         state, code = "failed", 1
     else:
         state = "running"
+    state = run_status_state(state, meta)
     active = state == "running"
     if active_only and not active:
         return None
@@ -3152,13 +3222,46 @@ RUN_MARKERS = ("RETIRED", "STOPPED")
 
 
 def cmd_retire(a: argparse.Namespace) -> None:
-    _cfg, tdir, _ = task_paths(a.repo, a.task)
+    _cfg, tdir, tfile = task_paths(a.repo, a.task)
     if not os.path.isdir(tdir):
-        die("%s does not exist; next: check the task name" % tdir)
+        rec_mod, con = records_store()
+        written = os.path.isfile(tfile) or rec_mod.get_record(con, task_rid(a.repo, a.task)) is not None
+        con.close()
+        if not written:
+            die("%s does not exist; next: check the task name" % tdir)
+        os.makedirs(tdir)  # a written task that never ran: the marker in its own dir closes it for status and the watchers
     if runs_for(a.repo, a.task):
         die("task %s is still running; next: stop it first, then retire it" % a.task)
     write_retired(tdir, a.reason)
     print("retired %s: %s" % (a.task, a.reason))
+
+
+def cmd_cancel(a: argparse.Namespace) -> None:
+    cfg, tdir, _ = task_paths(a.repo, a.task)
+    meta = load_meta(tdir)
+    pid, host = meta.get("pid"), meta.get("host")
+    if not (type(pid) is int and pid > 0):
+        die("task %s has no started run to cancel; next: check the task name" % a.task)
+    if host:
+        h = host_cfg(host)
+        script = "\n".join(["set -u", "d=%s" % shlex.quote(meta.get("remote_dir") or ""),
+                            '[ "$(cat "$d/pid" 2>/dev/null)" = %d ] && ps -p %d -o command= 2>/dev/null | grep -qF "$d/run.sh" || { echo NOT_RUNNING; exit 0; }' % (pid, pid),
+                            "kill -TERM -- -%d" % pid,
+                            "for i in 1 2 3 4 5 6 7 8 9 10; do ps -p %d >/dev/null 2>&1 || break; sleep 0.5; done" % pid,
+                            "ps -p %d >/dev/null 2>&1 && kill -KILL -- -%d" % (pid, pid), "echo STOPPED", ""])
+        r = ssh_run(h, "bash -s", script.encode(), timeout=60)
+        if r.returncode:
+            die("cannot stop %s on %s: %s; next: check the host with ssh %s true" % (a.task, host, ssh_err(r), h["ssh"]))
+        if "STOPPED" not in ssh_text(r):
+            die("task %s is not running on %s; next: report it" % (a.task, host))
+    else:
+        if not runs_for(a.repo, a.task):
+            die("task %s is not running; next: report it" % a.task)
+        os.kill(pid, signal.SIGTERM)
+    meta["cancelled"] = True
+    save_meta(tdir, meta)
+    report_run("end", meta, state="cancelled")  # a killed run.sh writes no exit line, so no poll would report the end
+    print("cancelled %s" % a.task)
 
 
 def write_retired(tdir: str, reason: str) -> None:
@@ -3369,6 +3472,8 @@ def main() -> None:
     p.add_argument("--kind", choices=["fix", "triage"], help="task kind; defaults to the stored kind, or fix")
     p.add_argument("--model", default="gpt-6.2-sol", help="model slug from ~/.codex/models_cache.json")
     p.add_argument("--effort", default="high", help="reasoning effort supported by the model")
+    p.add_argument("--engine", choices=["codex", "pi"], default="codex",
+                   help="with --host: pi runs the node's pi wrapper (hosts field pi) with --model <provider>/<model>; no Codex model check")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--web", action="store_true", help="webapp: link webui/node_modules")
     g.add_argument("--android", action="store_true", help="mobile: JDK, Gradle and SDK env")
@@ -3385,8 +3490,13 @@ def main() -> None:
     p.add_argument("--verify-timeout", type=int, default=1200, help="seconds the verify script may run (default 1200)")
     p.add_argument("--verify-gate-sec", type=int, default=900, help="seconds run.sh waits for the go file before skipping verify (default 900)")
     p.add_argument("--seed-patch", help="with --host: patch applied to the checkout before Codex starts (repair rounds)")
+    p.add_argument("--quotes-checked", action="store_true",
+                   help="the dispatcher already checked the text it wrote for 「」; skip the whole-body check (repository context may quote UI text)")
     p.add_argument("--item", help="queue item id the run carries; recorded with --wave")
     p.set_defaults(fn=cmd_run)
+
+    p = add("cancel", "Stop a running run and mark it cancelled in run-meta.")
+    p.set_defaults(fn=cmd_cancel)
 
     p = add("report", "Print a compact (about 40 lines) summary of a run; reads only.")
     p.add_argument("--wt", help="worktree path when the run predates run-meta.json")

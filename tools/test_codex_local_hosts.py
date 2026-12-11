@@ -297,12 +297,11 @@ def test_report_refuses_dirty_worktree_and_wrong_base(env, capsys):
     assert "not clean" in err and "mine.txt" in err and "node.patch" in err
     assert (env.wt / "a.txt").read_text() == "one\n"
     (env.wt / "mine.txt").unlink()
-    (env.wt / "c.txt").write_text("c\n")
-    git(env.wt, "add", "c.txt")
-    git(env.wt, "commit", "-q", "-m", "moved")
+    git(env.wt, "checkout", "-q", "--orphan", "other")
+    git(env.wt, "commit", "-q", "-m", "unrelated")
     with pytest.raises(SystemExit):
         env.cl.cmd_report(report_args(env))
-    assert "not the run's base" in capsys.readouterr().err
+    assert "does not descend from the run's base" in capsys.readouterr().err
     assert (env.wt / "a.txt").read_text() == "one\n"
 
 

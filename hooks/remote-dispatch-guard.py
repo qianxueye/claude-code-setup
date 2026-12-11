@@ -1,9 +1,10 @@
 #!/usr/bin/python3
-"""Hooks around rdispatch.py: pre (dispatch fields, bare-ssh agents, destructive commands), post-failure, post-edit, batch,
+"""Hooks around rdispatch.py: pre (direct Codex launches, dispatch fields, bare-ssh agents, destructive commands), post-failure, post-edit, batch,
 session-end, and stop_reason() for dispatch-stop-guard.py. Every mode fails open; each has a kill switch file.
 
 Kill switches: REMOTE_DISPATCH_HOOKS_OFF=1, or <state>/hooks-off/all, or <state>/hooks-off/<mode>.
 Log-only checks (missing dispatch fields, bare-ssh coding agents) block only while <state>/ENFORCE exists.
+A direct codex-local.py run or codex-queue.py submit|drain always blocks; its own switch is <state>/hooks-off/direct-launch.
 """
 import importlib.util
 import json
@@ -252,6 +253,37 @@ def dispatch_spec_gap(cmd):
     return ", ".join(gaps)
 
 
+DIRECT = {"codex-local.py": ("run",), "codex-queue.py": ("submit", "drain")}
+SHELLS = {"bash", "sh", "zsh"}
+
+
+def direct_launch(seg, depth=0):
+    """'<tool> <sub>' when the segment launches Codex without rdispatch, else ''; help, dry runs and read commands pass."""
+    i = 0
+    while i < len(seg) and (os.path.basename(seg[i]) in WRAPPERS or (i and seg[i].startswith("-"))
+                            or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", seg[i])):
+        i += 1
+    if i < len(seg) and os.path.basename(seg[i]) in SHELLS and "-c" in seg[i + 1:] and depth < 2:
+        j = seg.index("-c", i + 1) + 1
+        return next((h for s in segments(tokens(seg[j])) for h in [direct_launch(s, depth + 1)] if h), "") if j < len(seg) else ""
+    if i < len(seg) and re.fullmatch(r"python[0-9.]*", os.path.basename(seg[i])):
+        i += 1
+        while i < len(seg) and seg[i].startswith("-"):
+            i += 1
+    if i >= len(seg):
+        return ""
+    tool = os.path.basename(seg[i])
+    tool = tool if tool.endswith(".py") else tool + ".py"
+    rest = seg[i + 1:]
+    sub = next((a for a in rest if not a.startswith("-")), "")
+    if sub not in DIRECT.get(tool, ()) or any(a in ("-h", "--help", "--dry-run") for a in rest):
+        return ""
+    if sub == "run" and any(a == "--wave" or a.startswith("--wave=") for a in rest) and \
+            (config().get("hooks") or {}).get("direct_codex_wave_open", True):
+        return ""
+    return "%s %s" % (tool, sub)
+
+
 def pre(payload):
     if payload.get("tool_name") != "Bash":
         return 0
@@ -260,7 +292,15 @@ def pre(payload):
     toks = tokens(cmd)
     roots, parents = protected_roots()
     hosts = ssh_hosts()
+    direct = not off("direct-launch")
     for seg in segments(toks):
+        hit = direct_launch(seg) if direct else ""
+        if hit:
+            log("block direct %s" % hit)
+            print("remote-dispatch-guard: `%s` launches Codex without rdispatch; dispatch through `rdispatch.py run` with a JSON spec. "
+                  "Read and collect commands (status, report, retire, cancel, list) stay open; kill switch: %s/hooks-off/direct-launch"
+                  % (hit, STATE), file=sys.stderr)
+            return 2
         if force_push(seg):
             log("block force-push")
             print("remote-dispatch-guard: force-push is not allowed (no --force, -f, --force-with-lease or +refspec). "

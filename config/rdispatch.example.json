@@ -54,6 +54,18 @@
     "model": "gpt-6.2-sol",
     "effort": "high"
    }
+  ],
+  "refactor": [
+   {
+    "provider": "codex",
+    "model": "gpt-6.2-sol",
+    "effort": "xhigh"
+   },
+   {
+    "provider": "codex",
+    "model": "gpt-6.2-sol",
+    "effort": "high"
+   }
   ]
  },
  "escalate_to": "astra",
@@ -67,6 +79,10 @@
   },
   "deepseek": {
    "enabled": false,
+   "nodes": [
+    "node-1"
+   ],
+   "host_flag_by_repo": {},
    "peak_utc": {
     "weekdays": [
      0,
@@ -79,17 +95,75 @@
      "01:00-04:00",
      "06:00-10:00"
     ]
+   },
+   "limits": {
+    "max_turns": null,
+    "timeout_sec": 1800,
+    "repair_rounds": 1
+   }
+  },
+  "local-llm": {
+   "enabled": false,
+   "nodes": [
+    "node-1"
+   ],
+   "host_flag_by_repo": {},
+   "tunnel": {
+    "target": "llm-host:8080",
+    "port": 18080
+   },
+   "limits": {
+    "max_turns": null,
+    "timeout_sec": 1800,
+    "repair_rounds": 1
+   },
+   "rungs": [
+    {
+     "model": "local-model",
+     "effort": "none"
+    }
+   ],
+   "pi_models": {
+    "api": "openai-completions",
+    "apiKey": "none",
+    "compat": {
+     "thinkingFormat": "qwen-chat-template",
+     "supportsDeveloperRole": false,
+     "supportsReasoningEffort": false,
+     "supportsStore": false,
+     "maxTokensField": "max_tokens"
+    },
+    "models": [
+     {
+      "id": "local-model",
+      "reasoning": true,
+      "input": [
+       "text"
+      ],
+      "contextWindow": 131072,
+      "maxTokens": 32768,
+      "cost": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0
+      }
+     }
+    ]
    }
   }
  },
  "hooks": {
   "protected_paths": [
    "~/records-store"
-  ]
+  ],
+  "direct_codex_wave_open": true
  },
  "packages": {
   "refactor": {
-   "pool": "astra"
+   "pool": "refactor",
+   "escalate": false,
+   "require_steps": true
   },
   "slim": {
    "pool": "slim",
@@ -124,10 +198,15 @@
   "limits.line_chars": "plain configuration; edit limits.line_chars in this file",
   "limits.no_capacity_wait_sec": "plain configuration; edit limits.no_capacity_wait_sec in this file",
   "limits.stop_block_cap": "plain configuration; edit limits.stop_block_cap in this file",
+  "limits.check_repairs": "plain configuration; repair rounds for a red_test or report.json miss before the dispatch hands back; edit limits.check_repairs in this file",
+  "limits.goal_sentences": "plain configuration; edit limits.goal_sentences in this file",
+  "pytest": "plain configuration; the command the red_test check runs; edit pytest in this file",
+  "providers.<name>.limits": "plain configuration; timeout_sec, max_turns and repair_rounds there lower the dispatch's values for that provider's rungs, and max_turns null removes the tool-step cap (timeout_sec and repair_rounds still end the run); edit providers.<name>.limits in this file",
   "providers.deepseek.peak_utc": "plain configuration (the provider's peak-price hours); edit providers.deepseek.peak_utc in this file",
   "fingerprint repeat = 2": "plain configuration; rdispatch.py Dispatcher._ladder stops repairs when two consecutive attempts share an error fingerprint",
   "dead polls = 2": "plain configuration; rdispatch.py CodexProvider.poll ends a run after two polls with no live process and no exit-status file",
   "LAUNCH_GRACE_SEC = 360": "plain configuration; constant in rdispatch.py, kept above codex-local's 300 s ssh cap for the start step",
-  "packages": "plain configuration (an owner routing rule): refactor runs on pool astra; slim (test-cut) runs on pool slim, never escalates, and needs spec.steps; edit packages and pools.slim in this file"
+  "packages": "plain configuration (an owner routing rule): refactor runs on pool refactor and slim (test-cut) on pool slim; neither escalates, and both need explicit requirements in spec.steps; edit packages and pools in this file",
+  "hooks.direct_codex_wave_open": "plain configuration; while true the pre hook lets a direct codex-local.py run --wave through, for wave fix rounds rdispatch does not take yet; edit hooks.direct_codex_wave_open in this file"
  }
 }
