@@ -185,7 +185,10 @@ def test_the_cap_escalates_instead_of_going_silent(env):
     st = {}
     items = w.build_items(raw)
     w.stamp_seen(st, items, at("20:15"), healthy=True)
-    assert [(e["id"], e["owner"], e["refusals"]) for e in w.escalations(st, items) if e["id"] == "run:r14"] == [("run:r14", S1, 0)]
+    esc = [e for e in w.escalations(st, items) if e["id"] == "run:r14"]
+    assert [(e["id"], e["owner"], e["refusals"], e["listed_now"]) for e in esc] == [("run:r14", S1, 0, True)]
+    assert esc[0]["first_seen"] == "2026-12-03T20:15:00Z" and esc[0]["last_move"].endswith("(run ended)")
+    assert w.escalations(st, []) == [] and "run:r14" in [e["id"] for e in w.escalations(st, [], healthy=False)]
 
 
 def test_an_unmoved_item_is_refused_once_per_head_and_its_later_turns_escalate_it(env):

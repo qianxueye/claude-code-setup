@@ -729,10 +729,10 @@ def check_patch(patch: str, allowed: List[str], max_lines: int, guard: Optional[
         res.update(ok=False, reason="path_violation")
     elif res["guarded"]:
         res.update(ok=False, reason="must_not_change")
-    elif size > max_lines:
-        res.update(ok=False, reason="diff_cap")
     elif res["added_tests"]:
         res.update(ok=False, reason="added_test")
+    elif size > max_lines:
+        res.update(ok=False, reason="diff_cap")
     return res
 
 

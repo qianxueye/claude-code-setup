@@ -4,7 +4,7 @@
   "fallback_role": "coordinator",
   "routing": {
     "run": {"rules": [{"match": ["remote-node"], "role": "supervisor"}], "default": "supervisor"},
-    "pr": {"rules": [], "default": "supervisor"},
+    "pr": {"rules": [], "default": "coordinator"},
     "branch": {"rules": [], "default": "coordinator"},
     "leftover": {"rules": [], "default": "supervisor"},
     "dispatch": {"rules": [], "default": "supervisor"}

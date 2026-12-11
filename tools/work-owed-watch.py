@@ -82,7 +82,7 @@ def stamp_seen(st, items, now, healthy, forget=True):
 
 
 def escalations(st, items, healthy=True):
-    """Items whose refusals reached the cap and that have not moved: id, owner, first seen, refusals, last move.
+    """Escalated items (a refused head met again, or a cap that ended a stop) that have not moved: id, owner, first seen, refusals, last move.
 
     An escalated item missing from this pass is listed only when a collector failed; hidden or moved, it is not still unmoved."""
     g, by_id, out = guard(), {i["id"]: i for i in items}, []

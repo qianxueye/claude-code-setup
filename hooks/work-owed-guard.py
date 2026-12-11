@@ -113,12 +113,12 @@ def _session_of(label, roles):
 
 
 def live_sessions():
-    """Sessions that can own work: role holders (register with --role NAME) with an inbox socket, no recorded time, or a registration under role_expiry_min old."""
+    """Sessions that can own work: role holders (register with --role NAME), except an entry older than role_expiry_min whose recorded inbox sockets are all gone."""
     out, now = set(), time.time()
     for r in _roles().values():
         sid = r.get("session") if isinstance(r, dict) else None
         at = r.get("at") if isinstance(r, dict) else None
-        if sid and (_socket_of(sid) or not isinstance(at, (int, float)) or now - at < cfg()["role_expiry_min"] * 60):
+        if sid and (not _sockets_recorded(sid) or _socket_of(sid) or not isinstance(at, (int, float)) or now - at < cfg()["role_expiry_min"] * 60):
             out.add(sid)
     return out
 
@@ -193,11 +193,16 @@ def remember_socket(sid):
         pass
 
 
-def _socket_of(sid):
-    """Existing inbox socket of a session: the recorded one, else the one its role entry names; "" when none exists."""
+def _sockets_recorded(sid):
+    """Inbox socket paths recorded for a session: its sockets.json entry and the one its role entry names."""
     cands = [(_load(path("sockets.json"), {}) or {}).get(sid)]
     cands += [e.get("socket") for e in _roles().values() if isinstance(e, dict) and e.get("session") == sid]
-    return next((p for p in cands if isinstance(p, str) and p and os.path.exists(p)), "")
+    return [p for p in cands if isinstance(p, str) and p]
+
+
+def _socket_of(sid):
+    """Existing inbox socket of a session: the recorded one, else the one its role entry names; "" when none exists."""
+    return next((p for p in _sockets_recorded(sid) if os.path.exists(p)), "")
 
 
 def _run_dir(item):
@@ -395,7 +400,7 @@ def owned_items(sid, now):
     if not rep or not sid:
         return []
     end, out = time.time() + cfg()["stop_budget_s"], []
-    _prune_refused_heads({i.get("id") for i in rep.get("items") or []}, end)
+    _prune_refused_heads({i.get("id") for i in rep.get("items") or []} | {x.get("item") for x in rep.get("suppressed") or [] if isinstance(x, dict)}, end)
     try:
         source().deadline = end
     except AttributeError:
@@ -507,10 +512,11 @@ def enforce_reason(payload, now):
         _log("refusal-not-recorded session=%s items=%s; stop passes" % (sid, key))  # an unrecorded refusal would repeat every turn
         return None
     _log("block session=%s n=%d items=%s" % (sid, chain + 1, key))
-    return ("Work owed by this session: %s. Each item can be acted on now: push the branch, collect or retire the run, fix and "
-            "push the blocked PR. A message, a queue note or a ledger line is no action. A hand-off moves the item to the new owner. "
-            "This stop is refused once per item head (at most %d refusals in a chain); the next stop on the same head passes and "
-            "the item goes on the escalation list. A new head is refused again." % (_items_text(items), c["refusal_cap"]))
+    return ("Work owed by this session: %s. Act on each now; only the item's own state change releases it: a commit or push "
+            "on its branch, a merge, a close, ready for review, a new head, a deleted branch, a run started or retired. A message, "
+            "a queue note or a ledger line does not. A hand-off moves the block to the new owner. This stop is refused once per "
+            "item head (at most %d refusals in a chain); the next stop on the same head passes and the item goes on the escalation "
+            "list. A new head is refused again." % (_items_text(items), c["refusal_cap"]))
 
 
 def _error_refusal(payload, err):
