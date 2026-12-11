@@ -27,16 +27,16 @@ DEFAULTS = {
     "source": "",  # path of a work-source module; default: tools/work_sources/gh_queue.py next to this hook
     "fallback_role": "coordinator",
     "routing": {},  # kind -> {"rules": [{"match": [text], "role": r}], "default": r}
-    "refusal_cap": 3,  # refusals per turn (a stop_hook_active chain) before the stop ends and the items escalate
+    "refusal_cap": 3,  # ceiling on refusals per turn (a stop_hook_active chain); each item head is refused once
     "stop_budget_s": 20,  # total time one stop may spend verifying items; keep it under the hook timeout
     "report_stale_min": 40,  # an older report is not judged
     "branch_min_age_min": 60,  # a branch or leftover item younger than this (since first seen) is not owed yet
     "seen_keep_min": 45,  # an item absent this long, with every collector healthy, loses its first-seen time
-    "wake_repeat_min": 20,  # the same owner is woken for the same item set at most this often
+    "role_expiry_min": 60,  # a role entry with no inbox socket stops owning work this long after its registration
     "message_prefix": "[work-owed] ",  # starts every message the waker posts
     "week_stop_pct": 99,  # weekly usage at or above this sends the fallback-role session a notice
     "rate_limits_file": "",  # JSON with seven_day.used_percentage (optionally under rate_limits); empty disables the notice
-    "error_refusal": True,  # a gate exception refuses once per turn for an armed registered session instead of releasing
+    "error_refusal": False,  # true: a gate exception refuses once per turn for an armed registered session instead of releasing
     "dispatch_guard": "",  # dispatch Stop guard whose owed() the waker reads; default: dispatch-stop-guard.py next to this hook
     "dispatch_wake_idle_min": 20,  # minutes without any dispatch, with free slots and ready items, before the dispatch owner is woken
 }
@@ -113,8 +113,14 @@ def _session_of(label, roles):
 
 
 def live_sessions():
-    """Sessions that can own work: those registered to a role (register with --role NAME)."""
-    return {r.get("session") for r in _roles().values() if isinstance(r, dict) and r.get("session")}
+    """Sessions that can own work: role holders (register with --role NAME) with an inbox socket, no recorded time, or a registration under role_expiry_min old."""
+    out, now = set(), time.time()
+    for r in _roles().values():
+        sid = r.get("session") if isinstance(r, dict) else None
+        at = r.get("at") if isinstance(r, dict) else None
+        if sid and (_socket_of(sid) or not isinstance(at, (int, float)) or now - at < cfg()["role_expiry_min"] * 60):
+            out.add(sid)
+    return out
 
 
 ROLE_LOCK_WAIT_S = 3  # plain configuration: longest wait for roles.lock
@@ -382,11 +388,14 @@ def moved(item, at):
 
 
 def owned_items(sid, now):
-    """Overdue items of a fresh report whose owner resolves to this session and that have not moved since."""
+    """Overdue items of a fresh report whose owner resolves to this session, have not moved since and whose head was not refused yet.
+
+    An item not checked within stop_budget_s is skipped and logged; an item on an already refused head only feeds the escalation list."""
     rep, at = _fresh_report(now)
     if not rep or not sid:
         return []
     end, out = time.time() + cfg()["stop_budget_s"], []
+    _prune_refused_heads({i.get("id") for i in rep.get("items") or []}, end)
     try:
         source().deadline = end
     except AttributeError:
@@ -394,33 +403,69 @@ def owned_items(sid, now):
     for i in rep.get("items") or []:
         if not _owed_item(i) or owner_session(i) != sid:
             continue
+        if time.time() >= end:
+            _log("verify-timeout item=%s; stop passes" % i.get("id"))
+            continue
         try:
-            if time.time() < end and moved(i, at):
+            if moved(i, at):
                 continue
-            unverified = time.time() >= end
+            unverified = False
         except Exception as e:
             record_error("moved", e)
             unverified = True
+        if _head_key(i) in (_load(item_state_path(i["id"]), {}) or {}).get("refused_heads", []):
+            _count_refusal([i], sid, now, escalate=True)
+            continue
         out.append(dict(i, unverified=True) if unverified else i)
     return out
+
+
+def _prune_refused_heads(listed, deadline):
+    """Empty refused_heads of every item-state file whose item is no longer in the fresh report; refusals stay."""
+    d = path("item-state")
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return
+    for n in names:
+        if time.time() >= deadline:
+            return
+        p = os.path.join(d, n)
+        ent = _load(p, {}) or {}
+        if ent.get("refused_heads") and ent.get("id") not in listed:
+            ent["refused_heads"] = []
+            try:
+                _save(p, ent)
+            except OSError as e:
+                record_error("item-state prune", e)
 
 
 def item_state_path(item_id):
     return path(os.path.join("item-state", hashlib.sha1(item_id.encode()).hexdigest()[:16] + ".json"))
 
 
+def _head_key(item):
+    """The commit an item's single refusal is tied to: a PR head, or a branch or leftover sha; the item id when it has none."""
+    return (item.get("head") if item.get("kind") == "pr" else item.get("sha") if item.get("kind") in ("branch", "leftover") else None) or item.get("id")
+
+
 def _count_refusal(items, sid, now, escalate):
-    """Add one refusal to each item's state file; mark the items escalated when a cap ended the stop."""
+    """Add one refusal and its head to each item's state file, or mark the item escalated; False when a state file could not be written."""
+    ok = True
     for i in items:
         p = item_state_path(i["id"])
         ent = _load(p, {}) or {}
         ent.update(id=i["id"], owner_sid=sid, refusals=int(ent.get("refusals") or 0) + (0 if escalate else 1))
+        if not escalate:
+            ent["refused_heads"] = (ent.get("refused_heads") or [])[-4:] + [_head_key(i)]
         if escalate and not ent.get("escalated_at"):
             ent.update(escalated_at=now, escalated_sid=sid)
         try:
             _save(p, ent)
-        except OSError:
-            pass
+        except OSError as e:
+            record_error("item-state write", e)
+            ok = False
+    return ok
 
 
 def _items_text(items):
@@ -429,9 +474,9 @@ def _items_text(items):
 
 
 def enforce_reason(payload, now):
-    """Refusal while this session owns overdue items, at most refusal_cap times within one turn.
+    """Refuse a stop once per head of each overdue item this session owns, at most refusal_cap times in a chain.
 
-    Past the cap the stop ends and the items escalate; every later turn is refused again until they move."""
+    A repeat stop on a refused head passes and the item feeds the escalation list."""
     sid, c = payload.get("session_id") or "", cfg()
     if not sid or sid not in live_sessions() or os.path.exists(path("HOLD")):
         return None
@@ -458,13 +503,14 @@ def enforce_reason(payload, now):
         _save(path("state.json"), st)
     except OSError as e:
         record_error("state write", e)
-    _count_refusal(items, sid, now, escalate=False)
+    if not _count_refusal(items, sid, now, escalate=False):
+        _log("refusal-not-recorded session=%s items=%s; stop passes" % (sid, key))  # an unrecorded refusal would repeat every turn
+        return None
     _log("block session=%s n=%d items=%s" % (sid, chain + 1, key))
-    return ("Work owed by this session: %s. Act on each now; only the item's own state change releases it: a commit or push "
-            "on its branch, a merge, a close, ready for review, a new head, a deleted branch, a run started or retired. A message, "
-            "a queue note or a ledger line does not. A hand-off moves the block to the new owner. After %d refusals in a turn "
-            "the stop ends and the items go on the escalation list; every later turn is refused again until they move."
-            % (_items_text(items), c["refusal_cap"]))
+    return ("Work owed by this session: %s. Each item can be acted on now: push the branch, collect or retire the run, fix and "
+            "push the blocked PR. A message, a queue note or a ledger line is no action. A hand-off moves the item to the new owner. "
+            "This stop is refused once per item head (at most %d refusals in a chain); the next stop on the same head passes and "
+            "the item goes on the escalation list. A new head is refused again." % (_items_text(items), c["refusal_cap"]))
 
 
 def _error_refusal(payload, err):
@@ -573,10 +619,12 @@ def _wake(now, ws):
     if by_sid.pop("", None):
         _log("wake unresolved owners: no session registered for the owner role (register with --role)")
     woken = ws.setdefault("woken", {})
+    if rep and not os.path.exists(path("HOLD")):
+        for sid in [x for x in woken if x not in by_sid]:
+            del woken[sid]  # an emptied set is woken again when it returns
     for sid, items in sorted(by_sid.items()):
-        key = ",".join(sorted(i["id"] for i in items))
-        last = woken.get(sid) or {}
-        if last.get("key") == key and now - last.get("at", 0) < c["wake_repeat_min"] * 60:
+        key = ",".join(sorted(i["id"] if _head_key(i) == i["id"] else "%s@%s" % (i["id"], _head_key(i)) for i in items))
+        if (woken.get(sid) or {}).get("key") == key:
             continue
         if send(sid, key, "Work owed by this session: %s. Act on each now." % _items_text(items), ""):
             woken[sid] = {"key": key, "at": now}

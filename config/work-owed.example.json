@@ -4,20 +4,20 @@
   "fallback_role": "coordinator",
   "routing": {
     "run": {"rules": [{"match": ["remote-node"], "role": "supervisor"}], "default": "supervisor"},
-    "pr": {"rules": [], "default": "coordinator"},
+    "pr": {"rules": [], "default": "supervisor"},
     "branch": {"rules": [], "default": "coordinator"},
     "leftover": {"rules": [], "default": "supervisor"},
-    "dispatch": {"rules": [], "default": "coordinator"}
+    "dispatch": {"rules": [], "default": "supervisor"}
   },
   "refusal_cap": 3,
   "stop_budget_s": 20,
   "report_stale_min": 40,
   "branch_min_age_min": 60,
-  "wake_repeat_min": 20,
+  "role_expiry_min": 60,
   "message_prefix": "[work-owed] ",
   "week_stop_pct": 99,
   "rate_limits_file": "",
-  "error_refusal": true,
+  "error_refusal": false,
   "dispatch_guard": "",
   "dispatch_wake_idle_min": 20,
   "gh_queue": {
