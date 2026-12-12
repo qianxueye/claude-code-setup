@@ -40,7 +40,8 @@ def register(name):
 def checklist(name):
     """The role's standard start brief from lanes.json, or "" when the role has none."""
     try:
-        p = subprocess.run([sys.executable, LANE_START, name], capture_output=True, text=True, timeout=10)
+        args = ["package", "--registered"] if name == "package" else [name]
+        p = subprocess.run([sys.executable, LANE_START] + args, capture_output=True, text=True, timeout=10)
         return p.stdout.strip() if p.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
         return ""
