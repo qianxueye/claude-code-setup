@@ -262,19 +262,41 @@ def _started_since(path, at):
     return t >= at
 
 
-CLAIM_TIME = re.compile(r"\s+[0-9]{2}:[0-9]{2}Z$")  # a trailing HH:MMZ stamp is not part of a role name
+CLAIM_TIME = re.compile(r"\s+[0-9]{2}:[0-9]{2}Z$")  # the stamp hand-written CLAIMED lines carry
 
 
-def _claim(item):
-    """Owner named by CLAIMED: its whole first line without a trailing HH:MMZ stamp; never a prefix of that line."""
+def _handoff_wrote(d, line):
+    """True when line is the `to` of the last HANDOFFS.jsonl record, or that file exists but its last record cannot be read."""
+    try:
+        with open(os.path.join(d, "HANDOFFS.jsonl"), encoding="utf-8") as fh:
+            last = ([l for l in fh.read().splitlines() if l.strip()] or [""])[-1]
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+    try:
+        rec = json.loads(last)
+        return not (isinstance(rec, dict) and isinstance(rec.get("to"), str)) or rec["to"].strip() == line
+    except ValueError:
+        return True
+
+
+def _claim(item, roles):
+    """Owner named by CLAIMED's first line; never a prefix of it. Rules: README "欠账 Stop 守卫", 交接.
+
+    A line handoff wrote is exact; a hand-written one is looked up whole, then without a trailing HH:MMZ stamp."""
     d = _run_dir(item)
     if not d:
         return ""
     try:
         with open(os.path.join(d, "CLAIMED")) as fh:
-            return CLAIM_TIME.sub("", fh.readline().strip())
+            line = fh.readline().strip()
     except (OSError, ValueError):
         return ""
+    if not line or _session_of(line, roles) or _handoff_wrote(d, line):
+        return line
+    bare = CLAIM_TIME.sub("", line)
+    return bare if bare != line and _session_of(bare, roles) else line
 
 
 def _run_meta(item):
@@ -309,7 +331,7 @@ def owner_of(item):
     recorded = raw if isinstance(entry, dict) and entry.get("session") else raw.strip()
     routine = _session_of(c["routine_role"], roles) if c["routine_role"] else ""
     # A claim is the recorded hand-off and stands alone (a gone recipient takes the fallback); without one the run-meta owner is next.
-    for label in (_claim(item) or recorded, item.get("owner_hint"), item.get("owner_fallback"), _route(item.get("kind"), key)):
+    for label in (_claim(item, roles) or recorded, item.get("owner_hint"), item.get("owner_fallback"), _route(item.get("kind"), key)):
         sid = _session_of(label, roles)
         if label and sid and sid in live and (sid != routine or _reach(sid)):
             return label
@@ -612,16 +634,16 @@ def _flights(now, deadline):
             break
         tid = n[:-5] if n.endswith(".json") else ""  # skips _save's leftover .tmp.<pid> files
         x = _load(os.path.join(d, n), None) if tid and ENDED_ID.fullmatch(tid) else None
-        try:
+        try:  # a malformed record is skipped alone; _prune_markers removes it by age
             if not (isinstance(x, dict) and x.get("tid") == tid and isinstance(x.get("refs"), list)
                     and now - float(x["at"]) < cfg()["in_flight_max_min"] * 60):
-                continue  # a malformed record is skipped; _prune_markers removes it by age
-        except (KeyError, TypeError, ValueError):
+                continue
+            aid = _agent_launches(str(x.get("transcript") or ""), deadline, cache).get(tid)
+            if not aid or _ended(ended, [i for i in (tid, aid) if ENDED_ID.fullmatch(i)], deadline):
+                continue
+            refs = [r for r in x["refs"] if isinstance(r, list) and len(r) == 2 and isinstance(r[0], str) and isinstance(r[1], int)]
+        except (KeyError, TypeError, ValueError, OverflowError):
             continue
-        aid = _agent_launches(str(x.get("transcript") or ""), deadline, cache).get(tid)
-        if not aid or _ended(ended, [i for i in (tid, aid) if ENDED_ID.fullmatch(i)], deadline):
-            continue
-        refs = [r for r in x["refs"] if isinstance(r, list) and len(r) == 2 and isinstance(r[0], str) and isinstance(r[1], int)]
         for repo in {r[0] for r in refs}:
             out.append((repo, {r[1] for r in refs if r[0] == repo}, "", "agent %s" % tid))
     return out

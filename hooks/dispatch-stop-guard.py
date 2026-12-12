@@ -75,12 +75,7 @@ class StateUnreadable(OSError):
 def owed(now, idle_min):
     """(free slots, ready count, idle minutes) when dispatch is owed, else None.
 
-    Raises StateUnreadable rather than reading an unreadable STATE as "never dispatched"."""
-    if os.path.exists(HOLD):
-        return None
-    pct = (((_load(RATE, {}) or {}).get("rate_limits") or {}).get("seven_day") or {}).get("used_percentage")
-    if isinstance(pct, (int, float)) and pct >= WEEK_STOP_PCT:
-        return None
+    Raises StateUnreadable rather than reading an unreadable STATE as "never dispatched", also while dispatch is held."""
     try:
         with open(STATE) as fh:
             st = json.load(fh)
@@ -90,6 +85,11 @@ def owed(now, idle_min):
         raise StateUnreadable(STATE) from e
     if not isinstance(st, dict):
         raise StateUnreadable(STATE)
+    if os.path.exists(HOLD):
+        return None
+    pct = (((_load(RATE, {}) or {}).get("rate_limits") or {}).get("seven_day") or {}).get("used_percentage")
+    if isinstance(pct, (int, float)) and pct >= WEEK_STOP_PCT:
+        return None
     last = st.get("last") or 0
     if now - last < idle_min * 60:
         return None
@@ -188,7 +188,11 @@ def _dispatch_reason(payload, now=None):
         return ("Collection owed: finished worker runs with no commit since they ended: %s. Before ending this turn, "
                 "collect them (review the diff, commit, start the land) or hand each one to its owner by name."
                 % "; ".join("%s %d min" % tm for tm in late))
-    o = owed(now, IDLE_MIN)
+    try:
+        o = owed(now, IDLE_MIN)
+    except StateUnreadable:  # an unknown state cannot prove idleness; the waker keeps chasing it
+        _log("dispatch state unreadable; dispatch check passed for session=%s" % sid)
+        return None
     if not o:
         return None
     free, nxt, idle, stale = o
