@@ -28,6 +28,7 @@ Who runs it: the supervisor runs this loop from its board tick, except step 2, w
    - A "written but never started" task is either started now or marked `UNDISPATCHED until <PR or event>` in its title line.
 4. **Fill slots:**
    - Fewer active runs than capacity means dispatch now, from the ready (`[next]`) items in queue order. Check first that the item's stored spec exists and reads; an item without one goes to the coordinator and keeps its `[next]` mark. Then mark it `[run]` before launching, so two dispatchers never take the same one.
+   - A background Agent brief for PR work starts with `Work-PR: owner/name#N`.
    - Read-only surveys and designs are always allowed.
    - Do a function-level overlap check before any implementation. List the functions each in-flight branch changes with `git diff origin/main...origin/<branch>` and its hunk headers.
 5. **Merge train idle with no batch open:**

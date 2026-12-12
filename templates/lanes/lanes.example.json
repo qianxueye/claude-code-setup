@@ -26,6 +26,7 @@
         "design and judgment: design-seat results, redesign and gate-only records, rulings, user questions and answers, cross-package conflicts, run specs",
         "hand a launch or a collection to the supervisor by one message carrying the record id and the spec path; for a run this session owns, record the hand-off first (`local-agents-run.py handoff <task> --to supervisor`)",
         "answer the supervisor's [ask] and design waits",
+        "a background Agent brief for PR work starts with `Work-PR: owner/name#N`",
         "start and replace lanes only from lane-start.py"
       ],
       "escalates": [
@@ -44,7 +45,8 @@
         "launch runs only from specs the coordinator stored; a ready item without a readable spec goes back to the coordinator unmarked",
         "own queue lines whose next step is collect, push, land or wait (owner=supervisor); write notes only on operational waits",
         "triage a batch gate failure: culprit with evidence, mark it draft, lift the pause",
-        "route free executor slots"
+        "route free executor slots",
+        "a background Agent brief for PR work starts with `Work-PR: owner/name#N`"
       ],
       "escalates": [
         "redesigns",
