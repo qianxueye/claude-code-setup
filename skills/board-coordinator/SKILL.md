@@ -13,19 +13,21 @@ While the board has ready items, every free worker slot is filled. Backlog (fini
 
 ## Each tick (schedule, waker message, Stop-guard block, or "dispatch now" event)
 
+Who runs it: the supervisor runs this loop from its board tick, except step 2, which is the coordinator's. The coordinator is woken for design-seat results, redesign and gate-only records, user questions and answers, and cross-package conflicts. With no reachable supervisor, the coordinator runs the whole loop and holds the tick; the work-owed guard routes the supervisor's items to it.
+
 1. **Read live state:**
    - the stale-work watch report (JSON written by a scheduled watch);
    - the launcher's run status (`local-agents-run.py status`);
    - the merge-train log.
    A report older than about 40 minutes is itself a defect: regenerate it and find out why the scheduled run stopped.
-2. **Answer first.** Every queue item waiting on a coordinator answer gets a dated `(coordinator)` note in its queue line this tick. Use a real `HH:MMZ` time; parsers skip malformed times.
+2. **Answer first (coordinator).** Every queue item waiting on a coordinator answer gets a dated `(coordinator)` note in its queue line this tick. Use a real `HH:MMZ` time; parsers skip malformed times. The supervisor never writes these notes: it sends `[ask]` and design waits to the coordinator by one message carrying the record id, and writes notes only on operational waits (collect, push, land, a PR it waits on).
 3. **Drain, in parallel with step 4:**
    - Collect finished runs.
    - Push branches whose land check is READY.
    - Hand pushes to the close-out owner.
    - A "written but never started" task is either started now or marked `UNDISPATCHED until <PR or event>` in its title line.
 4. **Fill slots:**
-   - Fewer active runs than capacity means dispatch now, from the ready (`[next]`) items in queue order. Mark each item `[run]` first, so two dispatchers never take the same one.
+   - Fewer active runs than capacity means dispatch now, from the ready (`[next]`) items in queue order. Check first that the item's stored spec exists and reads; an item without one goes to the coordinator and keeps its `[next]` mark. Then mark it `[run]` before launching, so two dispatchers never take the same one.
    - Read-only surveys and designs are always allowed.
    - Do a function-level overlap check before any implementation. List the functions each in-flight branch changes with `git diff origin/main...origin/<branch>` and its hunk headers.
 5. **Merge train idle with no batch open:**
@@ -68,7 +70,7 @@ While the board has ready items, every free worker slot is filled. Backlog (fini
 | pre-dispatch reconcile hook (PreToolUse on Agent/SendMessage/Workflow) | live PR blocks, dispatch-hygiene lines, dispatcher registration |
 | `hooks/dispatch-stop-guard.py` (Stop hook, via `chinese-reply-guard.py`) | refuses an idle stop; its `owed()` feeds the work-owed waker |
 | `local-agents-run.py` (`tools/` in this repo) | runs Codex; `run` refreshes the last-dispatch time |
-| `hooks/work-owed-guard.py` waker (run by `tools/work-owed-watch.py`) | wakes the dispatch owner (`routing.dispatch`, else `fallback_role`) |
+| `hooks/work-owed-guard.py` waker (run by `tools/work-owed-watch.py`) | wakes the dispatch owner (`routing.dispatch`, else `routine_role` while reachable, else `fallback_role`) |
 
 The watch and reconcile hooks are project-specific and are not shipped here; write equivalents that fit your queue format.
 

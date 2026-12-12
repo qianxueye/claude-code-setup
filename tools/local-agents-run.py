@@ -1409,15 +1409,32 @@ def effective_owner(tdir: str, meta: Cfg) -> str:
     return claim or meta.get("owner") or ""
 
 
-def check_owner(task: str, repo: str, tdir: str, meta: Cfg, action: str, coordinator: bool = False) -> str:
-    """Refuse (with ENFORCE-ON, else warn) a caller that is not the run's owner; returns the effective owner.
+def _routed_session(task: str, tdir: str, meta: Cfg) -> str:
+    """Session the work-owed guard's owner_of resolves for this run, the one it wakes or refuses; "" when unreadable.
 
-    With coordinator, the session of the work-owed fallback_role (default coordinator) is also allowed.
+    "" also when the guard's runs_dir names another directory for the task, since it would then route a different run."""
+    p = os.environ.get("WORK_OWED_GUARD") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hooks", "work-owed-guard.py")
+    try:
+        spec = importlib.util.spec_from_file_location("work_owed_guard_owner", p)
+        g = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(g)  # type: ignore[union-attr]
+        item = {"id": "run:" + task, "kind": "run", "task": task, "branch": meta.get("branch") or ""}
+        same = os.path.realpath(g._run_dir(item) or "/nonexistent") == os.path.realpath(tdir)
+        return g.owner_session(item) if same else ""
+    except Exception:  # noqa: BLE001 - no routed session only narrows who may act
+        return ""
+
+
+def check_owner(task: str, repo: str, tdir: str, meta: Cfg, action: str) -> str:
+    """Refuse (with ENFORCE-ON, else warn) a caller other than the run's owner, the coordinator or the guard-routed session.
+
+    The coordinator is the work-owed fallback_role; the routed session is the one the work-owed guard wakes or refuses for this run.
     """
     owner, me = effective_owner(tdir, meta), os.environ.get("CLAUDE_CODE_SESSION_ID", "")
     allowed = {owner_session(owner)} if owner else set()
-    if coordinator:
-        allowed.add(owner_session(_work_owed_config().get("fallback_role") or "coordinator"))
+    allowed |= {owner_session(_work_owed_config().get("fallback_role") or "coordinator")}
+    if owner and me and me not in allowed:
+        allowed.add(_routed_session(task, tdir, meta))
     if not owner or (me and me in allowed):
         return owner
     if not os.path.exists(enforce_path()):
@@ -1433,7 +1450,7 @@ def cmd_handoff(a: argparse.Namespace) -> None:
     meta = load_meta(tdir)
     if not meta:
         die("%s has no run-meta.json; next: check the task name" % tdir)
-    prev = check_owner(a.task, a.repo, tdir, meta, "handoff", coordinator=True) or meta.get("claude_session") or ""
+    prev = check_owner(a.task, a.repo, tdir, meta, "handoff") or meta.get("claude_session") or ""
     at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     meta["owner"] = a.to
     save_meta(tdir, meta)

@@ -9,7 +9,8 @@
 
 ## 模型
 
-- 协调者（`coordinator`）：唯一的调度者。填满空闲 worker，处理积压，维护队列，做需要判断的事。它也是 `fallback_role`：没有登记会话的角色，其工作项落到它。
+- 协调者（`coordinator`）：唯一的调度者，做需要判断的事：设计、裁定、用户问题、运行的 spec。它也是 `fallback_role`：没有登记会话的角色，其工作项在 supervisor 不可达时落到它。
+- supervisor（`routine_role`，默认 `supervisor`）：接例行工作，填满空闲 worker、收取运行、处理积压。见「例行唤醒交给 supervisor」。
 - lane：只做一类工作，持有一个角色名。同一角色默认只开一个会话；积压由该 lane 自己的 subagent 分担，不加编号会话（见「lane 的 subagent」）。
 - 登记表 `roles.json`：`{"roles": {"<role>": {"session": "<id>", "at": <epoch>}}}`，位于欠账守卫的 `state_dir`。
 - 路由 `routing`（在 `config.json` 里）：把工作项按类型和匹配文字分给角色。路由里出现、但 `roles.json` 里没有的角色，就是未登记的角色。
@@ -126,3 +127,17 @@
 
 - 本机的 hooks、工具、`lanes.json`、`roles.json` 和记录库不随账号变化，不需要处理。`roles.json` 里的会话 id 只是运行时状态：新会话带着角色标记启动时会覆盖旧 id，所以不需要手工清理。
 - 随账号变化的项目，以及每项需要做的一步，写在 `lanes.json` 的 `common.after_account_switch` 里，`lane-start.py` 会把它们打印出来：重新打开 Remote Control、重新启用目录里的插件和 skill、重新发布仍然要用的 artifact。
+
+## 例行唤醒交给 supervisor
+
+- supervisor 接例行唤醒：board tick、rdispatch 的派发和收取、下一步是收取、推送、落地或等待的队列项，以及路由里没有在线角色接手的项。协调者只在这几种情况下被唤醒：设计席位的结果、重新设计和只修门禁的记录、用户的问题和答复、跨包冲突。
+- 可达的意思是：角色已登记，并且能在 `socket_probe_s`（默认 0.5 秒）内连上它的收件 socket。supervisor 不可达时，上述项和通知归 `fallback_role`（协调者）；发给 supervisor 失败的消息，在同一轮改发给协调者。没有 supervisor 时，工作回到协调者，不会丢。
+- 全局通知按 `notice_recipients` 分发：`HOLD` 和周用量停止发给协调者，supervisor 可达时也发给它；其余通知（合并队列暂停、磁盘不足、主分支变红）只发给 supervisor，它不可达时发给协调者。用户答复类的来源通知只配给协调者。规则见 README「欠账 Stop 守卫」。
+- 守卫为某个运行唤醒或拒绝的会话，也可以收取这个运行、记录它的交接（`local-agents-run.py report`、`handoff`）。协调者把自己名下的运行交给 supervisor 收取时，先记录交接，再发消息。
+
+### board tick 的交接顺序
+
+1. 迁移：已安装的 `lanes.json` 不会随示例更新。先把示例里 supervisor 的 `crons` 和 merge-queue 监控合并进本地 `LANES_JSON`，确认 `lane-start.py supervisor` 打印出 board tick，然后才退役旧的 tick。
+2. supervisor 按启动说明设好 tick，把 cron id 发给协调者。
+3. 协调者收到 cron id 后删除自己的 tick。定时任务只属于创建它的会话，别的会话无法确认它是否存在，所以 tick 不自行删除，交接按上面的顺序完成。
+4. 收尾时协调者先建 `HOLD-DISPATCH`。tick 在它存在时不派新活，只收取和汇报。

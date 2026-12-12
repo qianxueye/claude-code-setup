@@ -20,13 +20,17 @@ GUARD = os.environ.get("WORK_OWED_GUARD") or os.path.join(HERE, "..", "hooks", "
 TITLE = re.compile(r"(?<![A-Za-z0-9_])lane:\s*([A-Za-z0-9][A-Za-z0-9_.-]*)", re.I)
 
 
-def guard_cfg():
-    """The stop guard's own config (paths, routing, fallback_role with its defaults), read through the guard module."""
+def guard():
     sys.dont_write_bytecode = True
     spec = importlib.util.spec_from_file_location("work_owed_guard", GUARD)
     g = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(g)
-    return g.cfg()
+    return g
+
+
+def guard_cfg():
+    """The stop guard's own config (paths, routing, fallback_role with its defaults), read through the guard module."""
+    return guard().cfg()
 
 
 def state_dir():
@@ -104,9 +108,9 @@ def register(roles_path, role, session, now=None):
         os.replace(tmp, roles_path)
 
 
-def referenced_roles(config):
-    """Every role the work-owed config can route to: rule roles, kind defaults and fallback_role."""
-    out = set()
+def referenced_roles(config, extra=()):
+    """Every role the work-owed config can route to: rule roles, kind defaults, fallback_role and extra."""
+    out = {r for r in extra if r}
     if config.get("fallback_role"):
         out.add(config["fallback_role"])
     for spec in (config.get("routing") or {}).values():
@@ -118,11 +122,11 @@ def referenced_roles(config):
     return out
 
 
-def unregistered(config, roles_doc):
-    """Sorted roles that routing or fallback_role names but roles.json has no session for."""
+def unregistered(config, roles_doc, extra=()):
+    """Sorted roles that routing, fallback_role or extra names but roles.json has no session for."""
     roles = (roles_doc or {}).get("roles") or {}
     have = {k for k, v in roles.items() if isinstance(v, dict) and v.get("session")}
-    return sorted(referenced_roles(config) - have)
+    return sorted(referenced_roles(config, extra) - have)
 
 
 def load_json(path):
@@ -140,12 +144,14 @@ def main(argv=None, env=None, stdin=None):
     p.add_argument("--session")
     p.add_argument("--title", help="session title such as 'lane: closeout (pushes and PRs)'")
     p.add_argument("--state-dir")
-    p.add_argument("--check", action="store_true", help="list roles referenced by routing but not registered; exit 1 if any")
+    p.add_argument("--check", action="store_true", help="list roles referenced by routing, fallback_role or an explicit routine_role but not registered; exit 1 if any")
     a = p.parse_args(argv)
     if a.check:
         sd = os.path.expanduser(a.state_dir) if a.state_dir else state_dir()
         roles_path = os.path.join(sd, "roles.json")
-        missing = unregistered(guard_cfg(), load_json(roles_path))
+        g = guard()
+        raw = load_json(g.config_path())  # routine_role counts only when set explicitly; the default may stay unregistered
+        missing = unregistered(g.cfg(), load_json(roles_path), [raw.get("routine_role")] if isinstance(raw, dict) else [])
         for r in missing:
             print("unregistered role: %s" % r)
         if not missing:
