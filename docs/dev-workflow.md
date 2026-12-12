@@ -62,6 +62,7 @@ Every brief states:
 - A wave member works unpushed: targeted existing tests on a build node, no PR and no base merge until the wave closes. [wave.py]
 - Never compute or edit hash pins (fingerprints, prompt hashes, identity pins, generated manifests) during the work; list them as `pins to re-record`. [local-agents-run.py fix template]
 - Add no test by default: what real work can verify is let through, and existing tests stay the gate. A change that needs a new test asks the Owner first, with the reason. [manual]
+- An Owner approval or answer decides every later case of the same type, whose handling follows the same logic, without asking again, in any session: the acting session reads the stored ruling that holds the Owner's verbatim quote, cites its id, and never acts on a relayed claim alone. A case whose conditions differ (scope, irreversibility, money, a new kind of action) still goes to the Owner. A session never edits its own permission settings. [manual]
 - Run only the existing tests of changed files and of files that import changed code, on a build node. [node-check.py]
 - Never run whole directories or the full suite before the merge queue; the batch gate runs the full suite. [manual]
 - Each kind of verification runs once per final head; reuse a pass for unchanged behaviour. [manual]
