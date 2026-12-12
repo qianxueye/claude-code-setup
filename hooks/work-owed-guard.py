@@ -262,14 +262,17 @@ def _started_since(path, at):
     return t >= at
 
 
+CLAIM_TIME = re.compile(r"\s+[0-9]{2}:[0-9]{2}Z$")  # a trailing HH:MMZ stamp is not part of a role name
+
+
 def _claim(item):
-    """Owner named by CLAIMED: its whole first line, as handoff writes it and effective_owner reads it."""
+    """Owner named by CLAIMED: its whole first line without a trailing HH:MMZ stamp; never a prefix of that line."""
     d = _run_dir(item)
     if not d:
         return ""
     try:
         with open(os.path.join(d, "CLAIMED")) as fh:
-            return fh.readline().strip()
+            return CLAIM_TIME.sub("", fh.readline().strip())
     except (OSError, ValueError):
         return ""
 
@@ -353,21 +356,10 @@ def _wave_exempt(branch, now=None):
 _DISPATCH = {}
 
 
-def _unreadable(p):
-    """True when p exists but cannot be read as a JSON object."""
-    try:
-        with open(p) as fh:
-            return not isinstance(json.load(fh), dict)
-    except FileNotFoundError:
-        return False
-    except (OSError, ValueError):
-        return True
-
-
 def _dispatch_item(now):
     """(item, unknown): a "dispatch" item when owed() reports free slots and ready items past dispatch_wake_idle_min, else None.
 
-    unknown is True when the dispatch guard failed or its STATE file exists but cannot be read; no item is None when the guard
+    unknown is True when the dispatch guard failed, including owed() raising StateUnreadable; no item is None when the guard
     is missing or no dispatch was ever recorded."""
     c = cfg()
     p = c["dispatch_guard"] or os.path.join(HERE, "dispatch-stop-guard.py")
@@ -379,13 +371,9 @@ def _dispatch_item(now):
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             _DISPATCH[p] = mod
-        st = getattr(_DISPATCH[p], "STATE", None)
-        if isinstance(st, str) and _unreadable(st):  # owed() would read it as "never dispatched"
-            _log("dispatch state %s unreadable; dispatch key kept, no dispatch wake this pass" % st)
-            return None, True
         o = _DISPATCH[p].owed(now, c["dispatch_wake_idle_min"])
     except Exception as e:  # noqa: BLE001 - a broken dispatch guard must not stop the work-owed wake
-        _log("dispatch guard failed (%r); no dispatch wake this pass" % e)
+        _log("dispatch guard failed (%r); dispatch key kept, no dispatch wake this pass" % e)
         return None, True
     if not o or o[2] is None:  # no dispatch ever recorded: no dispatching session to wake
         return None, False
@@ -448,7 +436,8 @@ def moved(item, at):
 
 ENDED_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 QUALIFIED = re.compile(r"([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9_.-]{1,100})#([0-9]{1,9})")
-PR_PATH = re.compile(r"/([^/]+)/([^/]+)/pull/([0-9]{1,9})(?:/[A-Za-z0-9_-]+)*/?")  # trailing segments exclude "." and ".."
+# /owner/name/pull/N, then at most one listed subpath: files, checks, commits or commits/<sha>.
+PR_PATH = re.compile(r"/([^/]+)/([^/]+)/pull/([0-9]{1,9})(?:/(?:files|checks|commits(?:/[0-9a-f]{7,40})?))?/?")
 
 
 def declared_prs(prompt):

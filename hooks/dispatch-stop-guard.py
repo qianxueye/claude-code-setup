@@ -68,14 +68,29 @@ def note_dispatch(session_id="", via="", now=None, refresh=True):
         pass
 
 
+class StateUnreadable(OSError):
+    """STATE exists but cannot be read as a JSON object."""
+
+
 def owed(now, idle_min):
-    """(free slots, ready count, idle minutes) when dispatch is owed, else None."""
+    """(free slots, ready count, idle minutes) when dispatch is owed, else None.
+
+    Raises StateUnreadable rather than reading an unreadable STATE as "never dispatched"."""
     if os.path.exists(HOLD):
         return None
     pct = (((_load(RATE, {}) or {}).get("rate_limits") or {}).get("seven_day") or {}).get("used_percentage")
     if isinstance(pct, (int, float)) and pct >= WEEK_STOP_PCT:
         return None
-    last = (_load(STATE, {}) or {}).get("last") or 0
+    try:
+        with open(STATE) as fh:
+            st = json.load(fh)
+    except FileNotFoundError:
+        st = {}
+    except (OSError, ValueError) as e:
+        raise StateUnreadable(STATE) from e
+    if not isinstance(st, dict):
+        raise StateUnreadable(STATE)
+    last = st.get("last") or 0
     if now - last < idle_min * 60:
         return None
     idle = int((now - last) / 60) if last else None
