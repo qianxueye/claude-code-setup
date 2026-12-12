@@ -852,7 +852,7 @@ def _wake(now, ws):
         for sid in {_session_of(r, roles) for r in recipients(k)} - set(gw.get(k) or {}) - {""}:
             pending.setdefault(sid, []).append(k)
     for sid in sorted(set(pending) - {fb}) + [fb]:  # fallback_role last, so keys a failed routine send moved to it join its message
-        new = [k for k in pending.get(sid) or [] if sid not in (gw.get(k) or {})]
+        new = list(dict.fromkeys(k for k in pending.get(sid) or [] if sid not in (gw.get(k) or {})))
         if new and send(sid, ",".join(new), "; ".join(notices[k] for k in new), "-global"):
             for k in new:
                 gw.setdefault(k, {})[sid] = now
