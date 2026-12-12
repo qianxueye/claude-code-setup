@@ -60,6 +60,24 @@ While the board has ready items, every free worker slot is filled. Backlog (fini
 - **CI is measured, not guessed.** Use job start offsets and per-shard planned-versus-actual times before changing the gate. Structure checks once queued behind the test shards because of an unused `needs:` dependency.
 - **Edit running scripts atomically:** write a temp file, then `os.replace`. A long-running shell script edited in place broke a live batch.
 
+## Coordinator state
+
+- Every status statement to the Owner (PR state, scope, counts, estimates) comes from a command run in the same turn.
+- Before a PR brief, run the queue reconcile tool's per-PR block command and put the block, every unresolved review thread (any head, any priority) and every ruling naming the PR into the brief.
+- Packages in flight: as many as the build nodes carry without saturation, parallel wherever they do not conflict; read-only surveys do not count.
+- After compaction or at session start, reconcile the release queue task record with live PR state before acting.
+- Owner questions go into the owner-decisions task record in the same turn through an ask tool (`~/.claude/tools/owner-ask.py`, project-specific and not shipped here): fixed wording, options 1/2/3, A/B/C or a/b/c (never ordinal ideographs; an earlier choice is referred to by its new label), a default and a link. The tool writes the ledger line and runs the answer bridge at once; also ask in chat and quote the docket id. When answered, mark the line `answered` with the ruling id. The stale-work watch blocks on malformed open lines.
+- Run the answer bridge before putting any question to the Owner and at every board tick, then read the answers record; a hold whose Owner-approved conditions are met comes off without a question, after checking the train's own gates.
+- A question never blocks work: park the item as `[owner]` and move to the next at once; finish and dispatch everything ready before raising a question; a pending ruling blocks only the item that needs it, which proceeds on the stated default recorded as "default applied". Irreversible, money, security-boundary, deploy and live items wait for an explicit answer. No blocking question dialog during dispatch.
+- The queue reconcile tool runs at session start and before every Agent, SendMessage and Workflow call, with a kill-switch file in its state directory. Queue lines follow `<id>. [mark] {pr=#N base=… hold=… head=…} text`; fix any report line marked `not parsed` at once.
+
+## Budget pacing
+
+- Read `~/.claude/rate-limits.json` at a long-work checkpoint, on an actual service limit or when the Owner asks, not before every dispatch. Use its seven-day window; a `captured_at` older than about 15 minutes is stale, and `session_id` shows which session wrote it last.
+- There is no five-hour limit. The weekly quota is not a throttle: when `seven_day.used_percentage` reaches about 99%, bring in-hand work to a coherent stop and halt.
+- Machine load still limits concurrency; reduce new dispatches when the host is saturated or before a deployment.
+- Codex quota is not queried. A missing or stale file means continue without pacing. A newer explicit Owner stop boundary wins.
+
 ## Tools this loop relies on
 
 | Tool | Role |
