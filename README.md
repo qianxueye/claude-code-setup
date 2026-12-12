@@ -198,7 +198,7 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 
 ### 配置（都是普通配置，有默认值）
 
-`state_dir`、`report`、`runs_dir`、`source`、`fallback_role`、`routing`（按工作项类型分发：`rules` 里 `match` 文字出现在路由键中则用该 `role`，否则用 `default`）、`refusal_cap`（3，一轮内最多拒绝的次数）、`stop_budget_s`（20，一次停止用于核实的总时间，超出的项按「无法核实」拒绝而不是放行）、`report_stale_min`（40）、`branch_min_age_min`（60，分支和遗留项从首次看到起算）、`seen_keep_min`（45）、`wake_repeat_min`（20，同一负责人、同一批项最多这么久唤醒一次）、`message_prefix`（`[work-owed] `，唤醒消息的开头）、`week_stop_pct`（99）、`rate_limits_file`（空表示不检查；JSON，含 `seven_day.used_percentage`，也可在 `rate_limits` 下）、`error_refusal`（true）、`dispatch_guard`（空表示同目录的 `dispatch-stop-guard.py`）、`dispatch_wake_idle_min`（20）、`in_flight_max_min`（90，后台 Agent 派工作为在途证据的最长分钟数）、`agent_skip_marker`（`no-attach`，含此文字的提示词行里的 PR 编号不算）、`rdispatch_runs`（`~/.claude/tools/remote-dispatch/runs`，空表示不读 rdispatch）。示例来源的 `gh_queue` 段：`repo`、`clone`、`queue_file`、`rulings_file`、`stale_pr_min`、`unpushed_min`、`uncollected_min`、`run_start_grace_min`、`gh_budget_s`（8）、`git_budget_s`（5）、`wait_stale_min`（1440，等一个仍在动的基础 PR 时最多搁置这么久，超过后按欠账列出并写明「waits on moving #N for H h」）、`contained_budget_s`（60，一次采集比较补丁的时间上限，没来得及检查的分支仍算欠账）、`base_ref`（`origin/main`）。
+`state_dir`、`report`、`runs_dir`、`source`、`fallback_role`、`routine_role`（默认 `supervisor`；有在线会话时，没有负责人的普通项和全局通知发给它，否则发给 `fallback_role`；`wait` 项始终发给 `fallback_role`）、`routing`（按工作项类型分发：`rules` 里 `match` 文字出现在路由键中则用该 `role`，否则用 `default`）、`refusal_cap`（3，一轮内最多拒绝的次数）、`stop_budget_s`（20，一次停止用于核实的总时间，超出的项按「无法核实」拒绝而不是放行）、`report_stale_min`（40）、`branch_min_age_min`（60，分支和遗留项从首次看到起算）、`seen_keep_min`（45）、`wake_repeat_min`（20，同一负责人、同一批项最多这么久唤醒一次）、`message_prefix`（`[work-owed] `，唤醒消息的开头）、`week_stop_pct`（99）、`rate_limits_file`（空表示不检查；JSON，含 `seven_day.used_percentage`，也可在 `rate_limits` 下）、`error_refusal`（true）、`dispatch_guard`（空表示同目录的 `dispatch-stop-guard.py`）、`dispatch_wake_idle_min`（20）、`in_flight_max_min`（90，后台 Agent 派工作为在途证据的最长分钟数）、`agent_skip_marker`（`no-attach`，含此文字的提示词行里的 PR 编号不算）、`rdispatch_runs`（`~/.claude/tools/remote-dispatch/runs`，空表示不读 rdispatch）。示例来源的 `gh_queue` 段：`repo`、`clone`、`queue_file`、`rulings_file`、`stale_pr_min`、`unpushed_min`、`uncollected_min`、`run_start_grace_min`、`gh_budget_s`（8）、`git_budget_s`（5）、`wait_stale_min`（1440，等一个仍在动的基础 PR 时最多搁置这么久，超过后按欠账列出并写明「waits on moving #N for H h」）、`contained_budget_s`（60，一次采集比较补丁的时间上限，没来得及检查的分支仍算欠账）、`base_ref`（`origin/main`）。
 
 守卫在停止时会调用来源的 `pr_state`、`branch_tip`、`branch_activity`。这些调用的超时之和要明显小于 hook 超时（示例为 30 秒），否则 hook 被杀掉就无法拒绝。
 
@@ -208,7 +208,7 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 
 唤醒器还读取派工守卫（`dispatch_guard`）的 `owed()`：记录过派工、有空闲槽位和待办项、并且 `dispatch_wake_idle_min` 分钟没有派工（或派工监控报告已过期）时，加一项 `dispatch`，按 `routing.dispatch` 分派，没有规则时发给 `fallback_role`。派工守卫文件不存在或出错时跳过这一项，不影响其他唤醒；它自己的 `HOLD-DISPATCH` 和周用量上限同样让这一项不出现。
 
-全局通知只发给 `fallback_role` 的会话，条件成立期间每个 key 只发一次，条件确认消失后再出现会再发（输入读不到时不算消失：`rate_limits_file` 没有可读的数值，或没有新鲜报告时的来源通知）：`HOLD` 文件存在；`rate_limits_file` 里的周用量达到 `week_stop_pct`；来源 `collect()` 返回的 `notices`。
+全局通知只发给 `routine_role` 的会话（它没有在线会话时发给 `fallback_role`），条件成立期间每个 key 只发一次，条件确认消失后再出现会再发（输入读不到时不算消失：`rate_limits_file` 没有可读的数值，或没有新鲜报告时的来源通知）：`HOLD` 文件存在；`rate_limits_file` 里的周用量达到 `week_stop_pct`；来源 `collect()` 返回的 `notices`。
 
 `state_dir` 下的开关文件：`ENFORCE-ON` 存在时才真正拒绝（缺失时只写日志 `would-refuse`）；`HOLD` 存在时暂停全部拒绝。
 

@@ -26,6 +26,7 @@ DEFAULTS = {
     "runs_dir": "",  # one directory per run: run-meta.json, CLAIMED, RETIRED, STOPPED
     "source": "",  # path of a work-source module; default: tools/work_sources/gh_queue.py next to this hook
     "fallback_role": "coordinator",
+    "routine_role": "supervisor",  # routine items and global notices go here while it has a live session, else to fallback_role
     "routing": {},  # kind -> {"rules": [{"match": [text], "role": r}], "default": r}
     "refusal_cap": 3,  # refusals per turn (a stop_hook_active chain) before the stop ends and the items escalate
     "stop_budget_s": 20,  # total time one stop may spend verifying items; keep it under the hook timeout
@@ -246,6 +247,13 @@ def _route(kind, key):
     return spec.get("default", "")
 
 
+def _routine_fallback(roles=None, live=None):
+    """routine_role while it has a live session, else fallback_role."""
+    roles = _roles() if roles is None else roles
+    sid = _session_of(cfg()["routine_role"], roles)
+    return cfg()["routine_role"] if sid and sid in (live_sessions() if live is None else live) else cfg()["fallback_role"]
+
+
 def owner_of(item):
     """The single owner (a role or a session id) of one item; an owner with no live session falls to fallback_role.
 
@@ -264,7 +272,7 @@ def owner_of(item):
         sid = _session_of(label, roles)
         if label and sid and sid in live:
             return label
-    return fallback
+    return _routine_fallback(roles, live)
 
 
 def owner_session(item):
@@ -679,7 +687,7 @@ def _wake(now, ws):
 
     rep, _at = _fresh_report(now)
     (notices, unknown), gseen = global_notices(rep), ws.setdefault("global_woken", {})
-    fb = _session_of(c["fallback_role"], _roles())
+    fb = _session_of(_routine_fallback(), _roles())
     if fb:
         # A notice that clears is sent again when it returns; an unreadable input (or no fresh report) keeps its key.
         done = [k for k in gseen.get(fb) or [] if k in notices or k in unknown or (rep is None and k.startswith("src:"))]
