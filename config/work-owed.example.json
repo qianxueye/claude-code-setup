@@ -7,7 +7,7 @@
     "pr": {"rules": [], "default": "closeout"},
     "branch": {"rules": [], "default": "closeout"},
     "leftover": {"rules": [], "default": "closeout"},
-    "dispatch": {"rules": [], "default": "coordinator"}
+    "dispatch": {"rules": [], "default": "supervisor"}
   },
   "refusal_cap": 3,
   "stop_budget_s": 20,
@@ -20,6 +20,15 @@
   "error_refusal": true,
   "dispatch_guard": "",
   "dispatch_wake_idle_min": 20,
+  "notice_recipients": {"hold": ["coordinator", "supervisor"], "week": ["coordinator", "supervisor"], "*": ["supervisor"]},
+  "socket_probe_s": 0.5,
+  "rdispatch_runs": "~/.claude/tools/remote-dispatch/runs",
+  "rdispatch_repos": {"your-repo": "your-account/your-repo"},
+  "repo_markers": {"your-account/your-repo": ["~/src/your-repo"]},
+  "agent_skip_marker": "no-attach",
+  "pr_ref_digits": [2, 6],
+  "in_flight_max_min": 90,
+  "journal_lock_s": 2,
   "gh_queue": {
     "repo": "your-account/your-repo",
     "clone": "~/src/your-repo",

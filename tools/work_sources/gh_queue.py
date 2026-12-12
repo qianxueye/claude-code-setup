@@ -336,7 +336,8 @@ class Source:
             field = self._marked_owner(lines, n)
             note = next((o.group(1) for x in named if (o := NOTE_OWNER.search(x))), "")
             out.append({"id": "pr:%d" % n, "kind": "pr", "pr": n, "head": (p.get("headRefOid") or "")[:7], "draft": bool(p.get("isDraft")),
-                        "branch": p["headRefName"], "minutes": last[n][0], "last": last[n][1], "owner_hint": field or note,
+                        "branch": p["headRefName"], "repo": self.c["repo"], "cross": p.get("isCrossRepository"),
+                        "minutes": last[n][0], "last": last[n][1], "owner_hint": field or note,
                         "owner_fallback": note if field and note != field else "",
                         "next": ("%s: " % waits if waits else "") + "PR #%d has no progress (%s): start its round, push, land it or mark it ready; "
                                 "a queue note or a ledger line is no progress" % (n, last[n][1])})

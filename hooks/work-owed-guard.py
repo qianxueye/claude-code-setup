@@ -15,6 +15,7 @@ import json
 import os
 import re
 import socket
+import subprocess
 import sys
 import time
 
@@ -26,6 +27,7 @@ DEFAULTS = {
     "runs_dir": "",  # one directory per run: run-meta.json, CLAIMED, RETIRED, STOPPED
     "source": "",  # path of a work-source module; default: tools/work_sources/gh_queue.py next to this hook
     "fallback_role": "coordinator",
+    "routine_role": "supervisor",  # takes items no routed role holds while reachable(); else fallback_role does
     "routing": {},  # kind -> {"rules": [{"match": [text], "role": r}], "default": r}
     "refusal_cap": 3,  # refusals per turn (a stop_hook_active chain) before the stop ends and the items escalate
     "stop_budget_s": 20,  # total time one stop may spend verifying items; keep it under the hook timeout
@@ -39,17 +41,29 @@ DEFAULTS = {
     "error_refusal": True,  # a gate exception refuses once per turn for an armed registered session instead of releasing
     "dispatch_guard": "",  # dispatch Stop guard whose owed() the waker reads; default: dispatch-stop-guard.py next to this hook
     "dispatch_wake_idle_min": 20,  # minutes without any dispatch, with free slots and ready items, before the dispatch owner is woken
+    "notice_recipients": {"hold": ["coordinator", "supervisor"], "week": ["coordinator", "supervisor"], "*": ["supervisor"]},  # notice key ("hold", "week", "src:<key>", "*" for the rest) -> roles; see recipients()
+    "socket_probe_s": 0.5,  # connect timeout of the reachable() inbox probe
+    "rdispatch_runs": "",  # rdispatch runs directory read for in-flight evidence; empty disables
+    "rdispatch_repos": {},  # rdispatch spec.repo key -> "owner/name"; an unmapped run is no evidence
+    "repo_markers": {},  # "owner/name" -> texts (clone or worktree paths) that tie an Agent prompt line to that repository
+    "agent_skip_marker": "no-attach",  # an Agent prompt line containing this names no PR and no repository
+    "pr_ref_digits": [2, 6],  # digit count range of a #N reference in an Agent prompt
+    "in_flight_max_min": 90,  # minutes a launched background Agent counts as its PRs' work in flight
+    "journal_lock_s": 2,  # longest wait for the agent journal lock
 }
 SESSION_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _SOURCE = []
 
 
+def config_path():
+    return os.environ.get("WORK_OWED_CONFIG") or os.path.join(DEFAULTS["state_dir"], "config.json")
+
+
 def cfg():
     """Config: DEFAULTS overlaid by the JSON file named in WORK_OWED_CONFIG (default <state_dir>/config.json)."""
-    path = os.environ.get("WORK_OWED_CONFIG") or os.path.join(DEFAULTS["state_dir"], "config.json")
-    doc = _load(path, {})
+    doc = _load(config_path(), {})
     out = dict(DEFAULTS, **(doc if isinstance(doc, dict) else {}))
-    for k in ("state_dir", "report", "runs_dir", "source", "dispatch_guard"):
+    for k in ("state_dir", "report", "runs_dir", "source", "dispatch_guard", "rdispatch_runs"):
         out[k] = os.path.expanduser(out[k])
     out["report"] = out["report"] or os.path.join(out["state_dir"], "report.json")
     return out
@@ -120,12 +134,12 @@ def live_sessions():
 ROLE_LOCK_WAIT_S = 3  # plain configuration: longest wait for roles.lock
 
 
-def _lock_within(fh, seconds):
-    """Take an exclusive flock, polling without blocking; False when seconds pass first."""
+def _lock_within(fh, seconds, mode=fcntl.LOCK_EX):
+    """Take a flock (exclusive by default), polling without blocking; False when seconds pass first."""
     end = time.monotonic() + seconds
     while True:
         try:
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fh, mode | fcntl.LOCK_NB)
             return True
         except OSError:
             if time.monotonic() >= end:
@@ -194,6 +208,32 @@ def _socket_of(sid):
     return next((p for p in cands if isinstance(p, str) and p and os.path.exists(p)), "")
 
 
+_REACH = {}  # role -> reachable() answer, cleared at the start of each stop or wake pass
+
+
+def reachable(role):
+    """True when the role is registered and a connect to its inbox socket succeeds within socket_probe_s; cached per pass."""
+    if role not in _REACH:
+        sid, ok = _session_of(role, _roles()), False
+        sock = _socket_of(sid) if sid and sid in live_sessions() else ""
+        if sock:
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+                    c.settimeout(float(cfg()["socket_probe_s"]))
+                    c.connect(sock)
+                ok = True
+            except (OSError, ValueError):
+                ok = False
+        _REACH[role] = ok
+    return _REACH[role]
+
+
+def _routine_fallback():
+    """routine_role while reachable(), else fallback_role: the owner of work no routed role holds."""
+    c = cfg()
+    return c["routine_role"] if c["routine_role"] and reachable(c["routine_role"]) else c["fallback_role"]
+
+
 def _run_dir(item):
     """Run directory of a run item, or of the Codex run a branch item carries in task."""
     base = cfg()["runs_dir"]
@@ -244,7 +284,7 @@ def _route(kind, key):
 
 
 def owner_of(item):
-    """The single owner (a role or a session id) of one item; an owner with no live session falls to fallback_role.
+    """The single owner (a role or a session id) of one item; an owner with no live session falls to _routine_fallback().
 
     Resolved at stop time: a hand-off (a new CLAIMED file) moves the block to the new owner; a run with no claim belongs to the
     owner its run-meta.json records, as `local-agents-run.py report` reads it, not to the lane its host routes to."""
@@ -259,9 +299,9 @@ def owner_of(item):
     # A claim is the recorded hand-off and stands alone (a gone recipient takes the fallback); without one the run-meta owner is next.
     for label in (_claim(item) or recorded, item.get("owner_hint"), item.get("owner_fallback"), _route(item.get("kind"), key)):
         sid = _session_of(label, roles)
-        if label and sid and sid in live:
+        if label and sid and sid in live and (label != cfg()["routine_role"] or reachable(label)):
             return label
-    return fallback
+    return _routine_fallback()
 
 
 def owner_session(item):
@@ -381,6 +421,244 @@ def moved(item, at):
     return kind == "pr" and _run_started_on(item, at)
 
 
+def pr_refs(text):
+    """PR numbers written as #N with ASCII boundaries, so #N next to non-ASCII text counts and a&#N or x/#N does not."""
+    lo, hi = cfg()["pr_ref_digits"]
+    return sorted({int(n) for n in re.findall(r"(?<![A-Za-z0-9_&/])#(\d{%d,%d})(?![A-Za-z0-9_])" % (lo, hi), text)})
+
+
+def _line_repos(line):
+    """Repositories one prompt line names: a whole owner/name (in a URL only right after github.com/) or a repo_markers path
+    followed by a path separator or a non-path character, so /srv/app does not match /srv/app-tools."""
+    hits, text = set(), line.casefold()
+    for slug, marks in (cfg()["repo_markers"] or {}).items():
+        pats = [r"(?:(?<![\w./-])|(?<=github\.com/))%s(?![\w.-])" % re.escape(slug.casefold())]
+        for m in {m.casefold().rstrip("/") for x in (marks or []) if x for m in (x, os.path.expanduser(x))} - {""}:
+            pats.append(("" if m[0] in "/~" else r"(?<![\w.-])") + re.escape(m) + r"(?![\w.-])")
+        if any(re.search(p, text) for p in pats):
+            hits.add(slug.lower())
+    return hits
+
+
+def agent_target(lines):
+    """(repo, PRs) of an Agent prompt: the one repository its lines name and the #N refs on the lines that name it; ("", []) otherwise."""
+    named = [(l, _line_repos(l)) for l in lines]
+    repos = set().union(*(h for _, h in named))
+    if len(repos) != 1:
+        return "", []
+    return repos.pop(), pr_refs("\n".join(l for l, h in named if h))
+
+
+ENDED_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def _journal():
+    return path("agent-prs.jsonl")
+
+
+def _journal_entry(line, now):
+    """One journal line as a dict while it is younger than in_flight_max_min; None otherwise."""
+    try:
+        e = json.loads(line)
+        return e if isinstance(e, dict) and now - float(e["at"]) < cfg()["in_flight_max_min"] * 60 else None
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def _journal_prune(now):
+    """Drop expired journal lines and end markers under the exclusive lock; a failed read leaves the journal untouched."""
+    os.makedirs(cfg()["state_dir"], exist_ok=True)
+    with open(_journal() + ".lock", "a") as lk:
+        if not _lock_within(lk, cfg()["journal_lock_s"]):
+            return
+        try:
+            with open(_journal(), "rb") as fh:
+                raw = fh.read()
+            raw.decode("utf-8")
+            lines = raw.splitlines(keepends=True)  # bytes split on \n and \r only, both escaped in JSON; str would split on U+2028 too
+        except FileNotFoundError:
+            lines = []
+        except (OSError, UnicodeDecodeError) as e:
+            record_error("agent journal read", e)
+            return
+        keep = [l for l in lines if _journal_entry(l, now)]
+        if len(keep) < len(lines):
+            tmp = "%s.tmp.%d" % (_journal(), os.getpid())
+            with open(tmp, "wb") as fh:
+                fh.writelines(keep)
+            os.replace(tmp, _journal())
+        d = path("agent-ended")
+        for n in os.listdir(d) if os.path.isdir(d) else []:
+            with contextlib.suppress(OSError):
+                if now - os.stat(os.path.join(d, n)).st_mtime > cfg()["in_flight_max_min"] * 60:
+                    os.unlink(os.path.join(d, n))
+
+
+def note_agent(payload, now=None):
+    """PreToolUse Agent hook: append a background dispatch with a tool use id, its PRs and its repository to the journal."""
+    ti, now = payload.get("tool_input") or {}, now or time.time()
+    if ti.get("run_in_background") not in (True, "true"):
+        return
+    tid = payload.get("tool_use_id") or ""
+    if not tid:
+        _log("agent dispatch without tool_use_id (%s): no in-flight evidence" % str(ti.get("description") or "")[:80])
+        return
+    marker = cfg()["agent_skip_marker"]
+    lines = [l for l in str(ti.get("prompt") or "").splitlines() if not (marker and marker in l)]
+    repo, prs = agent_target(lines)
+    if not prs or not repo:
+        return
+    _journal_prune(now)
+    line = (json.dumps({"at": now, "tid": tid, "repo": repo, "prs": prs, "desc": str(ti.get("description") or "")[:200],
+                        "transcript": payload.get("transcript_path") or ""}) + "\n").encode()
+    with open(_journal() + ".lock", "a") as lk:
+        if not _lock_within(lk, cfg()["journal_lock_s"], fcntl.LOCK_SH):
+            _log("agent journal lock busy; appending without it")
+        fd = os.open(_journal(), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+
+
+def note_agent_stop(payload):
+    """SubagentStop hook: write end markers for the payload's agent id and, when its meta file is readable, its tool use id."""
+    ids = [payload.get("agent_id")]
+    t = payload.get("agent_transcript_path") or ""
+    meta = _load(os.path.splitext(t)[0] + ".meta.json", {}) if t else {}
+    ids.append(meta.get("toolUseId") if isinstance(meta, dict) else None)
+    os.makedirs(path("agent-ended"), exist_ok=True)
+    for i in ids:
+        if isinstance(i, str) and ENDED_ID.match(i):
+            with open(os.path.join(path("agent-ended"), i), "a"):
+                pass
+
+
+def _lstart(pid, budget):
+    """Start time (epoch) of a live process from ps, or None when ps cannot say within budget seconds."""
+    if budget <= 0:
+        return None
+    try:
+        r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=budget,
+                           env=dict(os.environ, LC_ALL="C"))
+        return time.mktime(time.strptime(r.stdout.strip(), "%a %b %d %H:%M:%S %Y")) if r.returncode == 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _rdispatch_flight(st, deadline):
+    """(repo, PRs, branch, evidence) for a running rdispatch state whose dispatcher is the same live process; None otherwise.
+
+    Same process: kill(pid, 0) succeeds and ps lstart is no later than state started + 1 s (lstart has 1 s resolution)."""
+    sp = st.get("spec") if isinstance(st.get("spec"), dict) else {}
+    repo = (cfg()["rdispatch_repos"] or {}).get(str(sp.get("repo") or ""))
+    if st.get("status") != "running" or not isinstance(repo, str) or not repo:
+        return None
+    try:
+        pid = int(st["pid"])
+        os.kill(pid, 0)
+        started = datetime.datetime.strptime(st["started"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+    born = _lstart(pid, min(2.0, deadline - time.time()))
+    if born is None or born > started + 1:
+        return None
+    lo, hi = cfg()["pr_ref_digits"]
+    task, branch = str(st.get("task") or ""), str(sp.get("branch") or "")
+    prs = {int(m.group(1)) for m in (re.fullmatch(r"#(\d+)", str(sp.get("dest") or "")),
+                                     re.match(r"(?:pr)?(\d{%d,%d})-" % (lo, hi), task),
+                                     re.match(r"land/(\d{%d,%d})-" % (lo, hi), branch)) if m}
+    return repo.lower(), prs, branch, "rdispatch %s (%s)" % (st.get("id") or "?", task)
+
+
+def _agent_launches(transcript, deadline, cache):
+    """{tool use id: agent id} from the subagent meta files beside a session transcript; a non-object meta file is skipped."""
+    d = os.path.join(os.path.splitext(transcript)[0], "subagents")
+    if d not in cache:
+        cache[d] = {}
+        with contextlib.suppress(OSError):
+            for n in os.listdir(d):
+                if time.time() >= deadline:
+                    break
+                meta = _load(os.path.join(d, n), None) if n.startswith("agent-") and n.endswith(".meta.json") else None
+                if isinstance(meta, dict) and isinstance(meta.get("toolUseId"), str):
+                    cache[d][meta["toolUseId"]] = n[len("agent-"):-len(".meta.json")]
+    return cache[d]
+
+
+def _mtime(entry):
+    try:
+        return entry.stat().st_mtime
+    except OSError:
+        return 0
+
+
+def _ended(d, ids):
+    """True when an end marker for one of ids exists or cannot be ruled out: only FileNotFoundError means no marker."""
+    for i in ids:
+        try:
+            os.stat(os.path.join(d, i))
+            return True
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+    return False
+
+
+def _flights(now, deadline):
+    """Running work as (repo, PRs, branch, evidence): rdispatch runs newest first, then launched, unended Agent dispatches.
+
+    Reading stops at deadline; work not read by then is no evidence."""
+    out, runs = [], cfg()["rdispatch_runs"]
+    try:
+        names = sorted(os.scandir(runs), key=_mtime, reverse=True) if runs else []
+    except OSError:
+        names = []
+    for e in names:
+        if time.time() >= deadline:
+            return out
+        st = _load(os.path.join(e.path, "state.json"), None)
+        f = _rdispatch_flight(st, deadline) if isinstance(st, dict) else None
+        if f:
+            out.append(f)
+    try:
+        with open(_journal()) as fh:
+            entries = [x for x in (_journal_entry(l, now) for l in fh) if x]
+    except (OSError, UnicodeDecodeError):
+        entries = []
+    ended, cache = path("agent-ended"), {}
+    for x in reversed(entries):
+        if time.time() >= deadline:
+            break
+        tid, prs = x.get("tid"), x.get("prs")
+        if not (isinstance(tid, str) and ENDED_ID.match(tid) and isinstance(x.get("repo"), str) and x["repo"] and isinstance(prs, list)):
+            continue
+        aid = _agent_launches(str(x.get("transcript") or ""), deadline, cache).get(tid)
+        if aid and not _ended(ended, [i for i in (tid, aid) if ENDED_ID.match(i)]):
+            out.append((x["repo"].lower(), {p for p in prs if isinstance(p, int)}, "", "agent %s" % tid))
+    return out
+
+
+def in_flight(item, scan):
+    """Evidence text when a pr item's work is verifiably running, else ""; scan = {"now", "deadline"} and caches the read.
+
+    Needs a verified identity, the item's repository, an exact PR match (a branch match only for a non-fork PR) and no end
+    marker; any read error, malformed record or spent deadline is no evidence. Rules: README "欠账 Stop 守卫"."""
+    if item.get("kind") != "pr" or not isinstance(item.get("repo"), str) or not item["repo"]:
+        return ""
+    try:
+        n, repo, head = int(item["pr"]), item["repo"].lower(), item.get("branch") or ""
+        if "flights" not in scan:
+            scan["flights"] = _flights(scan["now"], scan["deadline"])
+        for frepo, prs, branch, ev in scan["flights"]:
+            if frepo == repo and (n in prs or (branch and branch == head and item.get("cross") is False)):
+                return ev
+    except Exception as e:  # noqa: BLE001 - a failed read is no evidence
+        record_error("in-flight", e)
+    return ""
+
+
 def owned_items(sid, now):
     """Overdue items of a fresh report whose owner resolves to this session and that have not moved since."""
     rep, at = _fresh_report(now)
@@ -402,7 +680,14 @@ def owned_items(sid, now):
             record_error("moved", e)
             unverified = True
         out.append(dict(i, unverified=True) if unverified else i)
-    return out
+    scan, kept = {"now": now, "deadline": end}, []
+    for i in out:
+        ev = in_flight(i, scan)
+        if ev:
+            _log("in-flight item=%s (%s); not refused" % (i["id"], ev))
+        else:
+            kept.append(i)
+    return kept
 
 
 def item_state_path(item_id):
@@ -482,6 +767,7 @@ def _error_refusal(payload, err):
 def stop_reason(payload, now=None):
     """Reason to refuse this stop, or None; an exception is recorded and refuses once per turn when armed (error_refusal)."""
     try:
+        _REACH.clear()
         remember_socket(payload.get("session_id") or "")
         return enforce_reason(payload, now or time.time())
     except Exception as e:
@@ -507,7 +793,7 @@ def _post(sock, text):
 
 
 def global_notices(rep=None):
-    """({key: text}, unknown keys) for conditions that concern every session: HOLD, weekly usage, the source's notices.
+    """({key: text}, unknown keys) for conditions that concern the lanes: HOLD, weekly usage, the source's notices.
 
     "week" is unknown when rate_limits_file is set but holds no numeric reading."""
     c, out, unknown = cfg(), {}, set()
@@ -527,8 +813,28 @@ def global_notices(rep=None):
     return out, unknown
 
 
+def recipients(key):
+    """Roles that get one global notice: the reachable() roles notice_recipients lists for its key (else "*"); fallback_role when none."""
+    c = cfg()
+    table = c["notice_recipients"] or {}
+    roles = table.get(key) or table.get("*") or []
+    return [r for r in roles if isinstance(r, str) and reachable(r)] or [c["fallback_role"]]
+
+
+def _wake_key(item):
+    """Wake-ledger key of an item: its id at its PR head or branch sha, so a new head is woken again."""
+    head = item.get("head") if item.get("kind") == "pr" else item.get("sha") if item.get("kind") in ("branch", "leftover") else ""
+    return "%s@%s" % (item["id"], head) if head else item["id"]
+
+
+def due(woken, sid, keys, now):
+    """True when some key was never sent to sid or was sent more than wake_repeat_min ago."""
+    led, gap = woken.get(sid) or {}, cfg()["wake_repeat_min"] * 60
+    return any(k not in led or now - led[k] >= gap for k in keys)
+
+
 def wake(now=None):
-    """Post a wake message to each owner of overdue items and the fallback-role session once per global notice; returns log lines.
+    """Post a wake message to each owner of overdue items and to each recipient of a global notice once; returns log lines.
 
     One pass at a time: the wake-state read, the sends and the save run under wake.lock; a busy lock skips the pass."""
     with _locked("wake") as got:
@@ -536,11 +842,13 @@ def wake(now=None):
         if ws is None:
             _log("wake skipped: wake.lock busy or wake-state.json unreadable")
             return ["wake skipped: another wake pass holds the lock or the wake state is unreadable"]
+        _REACH.clear()
         return _wake(now or time.time(), ws)
 
 
 def _wake(now, ws):
-    c, out, on = cfg(), [], os.path.exists(path("ENFORCE-ON"))
+    c, out, on, roles = cfg(), [], os.path.exists(path("ENFORCE-ON")), _roles()
+    fb, routine = _session_of(c["fallback_role"], roles), _session_of(c["routine_role"], roles)
 
     def send(sid, key, text, kind):
         if not on:
@@ -552,34 +860,61 @@ def _wake(now, ws):
         out.append("woke %s (%s)" % (sid, key) if ok else "could not wake %s: no live inbox socket recorded (%s)" % (sid, key))
         return ok
 
+    def deliver(sid, key, text, kind):
+        """The session that received the message; a failed send to routine_role goes to fallback_role in the same pass."""
+        if send(sid, key, text, kind):
+            return sid
+        if on and fb and sid == routine and sid != fb and send(fb, key, "%s unreachable; %s" % (c["routine_role"], text), kind + "-fallback"):
+            return fb
+        return ""
+
     rep, _at = _fresh_report(now)
-    (notices, unknown), gseen = global_notices(rep), ws.setdefault("global_woken", {})
-    fb = _session_of(c["fallback_role"], _roles())
-    if fb:
-        # A notice that clears is sent again when it returns; an unreadable input (or no fresh report) keeps its key.
-        done = [k for k in gseen.get(fb) or [] if k in notices or k in unknown or (rep is None and k.startswith("src:"))]
-        new = [k for k in sorted(notices) if k not in done]
-        if new and send(fb, ",".join(new), "; ".join(notices[k] for k in new), "-global"):
-            done += new
-        gseen[fb] = done
-    by_sid = {}
-    if not os.path.exists(path("HOLD")):
+    notices, unknown = global_notices(rep)
+    # A key confirmed absent is cleared for every recipient; an unreadable input (or no fresh report) keeps it.
+    old = ws.get("global_woken") if isinstance(ws.get("global_woken"), dict) else {}
+    gw = ws["global_woken"] = {k: v for k, v in old.items() if isinstance(v, dict) and (
+        k in notices or k in unknown or (rep is None and k.startswith("src:")))}
+    pending, unsent = {}, []
+    for k in sorted(notices):
+        sids = {_session_of(r, roles) for r in recipients(k)}
+        if "" in sids:
+            unsent.append(k)
+        for sid in sids - set(gw.get(k) or {}) - {""}:
+            pending.setdefault(sid, []).append(k)
+    if unsent:
+        _log("global notice not sent: no session registered for %s (keys %s)" % (c["fallback_role"], ",".join(unsent)))
+    for sid in sorted(set(pending) - {fb}) + [fb]:  # fallback_role last, so keys a failed routine send moved to it join its message
+        new = list(dict.fromkeys(k for k in pending.get(sid) or [] if sid not in (gw.get(k) or {})))
+        if new and send(sid, ",".join(new), "; ".join(notices[k] for k in new), "-global"):
+            for k in new:
+                gw.setdefault(k, {})[sid] = now
+        elif new and on and fb and sid == routine and sid != fb:
+            pending.setdefault(fb, []).extend(new)
+    by_sid, owed, paused = {}, set(), os.path.exists(path("HOLD"))
+    if not paused:
+        scan = {"now": now, "deadline": time.time() + c["stop_budget_s"]}
         for i in (rep or {}).get("items") or []:
             if _owed_item(i):
-                by_sid.setdefault(owner_session(i), []).append(i)
+                owed.add(_wake_key(i))  # an item in flight stays owed for pruning, so its return is not a new wake
+                if not in_flight(i, scan):
+                    by_sid.setdefault(owner_session(i), []).append(i)
         d = _dispatch_item(now)
         if d:
+            owed.add(_wake_key(d))
             by_sid.setdefault(owner_session(d), []).append(d)
     if by_sid.pop("", None):
         _log("wake unresolved owners: no session registered for the owner role (register with --role)")
-    woken = ws.setdefault("woken", {})
+    old = ws.get("woken") if isinstance(ws.get("woken"), dict) else {}
+    woken = {sid: {k: t for k, t in led.items() if isinstance(t, (int, float)) and (k in owed or not rep or paused)}
+             for sid, led in old.items() if isinstance(led, dict)}
+    woken = ws["woken"] = {sid: led for sid, led in woken.items() if led}
     for sid, items in sorted(by_sid.items()):
-        key = ",".join(sorted(i["id"] for i in items))
-        last = woken.get(sid) or {}
-        if last.get("key") == key and now - last.get("at", 0) < c["wake_repeat_min"] * 60:
+        keys = [_wake_key(i) for i in items]
+        if not due(woken, sid, keys, now):
             continue
-        if send(sid, key, "Work owed by this session: %s. Act on each now." % _items_text(items), ""):
-            woken[sid] = {"key": key, "at": now}
+        got = deliver(sid, ",".join(keys), "Work owed by this session: %s. Act on each now." % _items_text(items), "")
+        for x in {got, sid} if got else ():  # the owner's ledger too, so a fallback delivery is not repeated every pass
+            woken.setdefault(x, {}).update(dict.fromkeys(keys, now))
     try:
         _save(path("wake-state.json"), ws)
     except OSError:
@@ -590,6 +925,12 @@ def _wake(now, ws):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--role"] and len(sys.argv) == 3:
         print(register_role(sys.argv[2]))
+        sys.exit(0)
+    if sys.argv[1:2] in (["--agent-dispatch"], ["--agent-stop"]):
+        try:
+            (note_agent if sys.argv[1] == "--agent-dispatch" else note_agent_stop)(json.load(sys.stdin))
+        except Exception as e:  # noqa: BLE001 - a recording failure only means no in-flight evidence
+            record_error(sys.argv[1], e)
         sys.exit(0)
     reason = stop_reason(json.load(sys.stdin))
     if reason:

@@ -14,7 +14,8 @@
       "start every lane from `lane-start.py <role>`; the marker line re-registers the role, overwriting the old session id in roles.json",
       "turn Remote Control back on for the sessions you follow from another device",
       "re-enable claude.ai catalog plugins and skills the lanes use; local ~/.claude hooks, tools and state need nothing",
-      "artifacts published under the old account stay there; republish any a lane still needs"
+      "artifacts published under the old account stay there; republish any a lane still needs",
+      "board tick cut-over: the supervisor arms the tick printed by `lane-start.py supervisor` and sends the coordinator its cron id; only then does the coordinator delete its own tick; with no reachable supervisor the coordinator keeps the tick"
     ]
   },
   "roles": {
@@ -22,22 +23,26 @@
       "model": "opus",
       "effort": "high",
       "duties": [
-        "dispatch to lanes and report to the user",
-        "records, rulings and user questions",
+        "design and judgment: design-seat results, redesign and gate-only records, rulings, user questions and answers, cross-package conflicts, run specs",
+        "hand a launch or a collection to the supervisor by one message carrying the record id and the spec path; for a run this session owns, record the hand-off first (`local-agents-run.py handoff <task> --to supervisor`)",
+        "answer the supervisor's [ask] and design waits",
         "start and replace lanes only from lane-start.py"
       ],
       "escalates": [
         "user decisions"
       ],
       "monitors": [],
-      "note": "arms no monitors; the supervisor owns them"
+      "note": "arms no monitors; holds the board tick only while no supervisor is reachable; receives the hold, weekly-stop and user-answer notices and every routine wake the supervisor cannot take"
     },
     "supervisor": {
       "model": "sonnet",
       "effort": "medium",
       "duties": [
+        "arm the board tick (crons below) and send the coordinator its cron id",
         "own the merge-queue and work-owed-watch monitors",
-        "collect, retire and route ended runs",
+        "collect, retire and route ended runs, including runs the work-owed guard routes to this session",
+        "launch runs only from specs the coordinator stored; a ready item without a readable spec goes back to the coordinator unmarked",
+        "own queue lines whose next step is collect, push, land or wait (owner=supervisor); write notes only on operational waits",
         "triage a batch gate failure: culprit with evidence, mark it draft, lift the pause",
         "route free executor slots"
       ],
@@ -46,7 +51,9 @@
         "user questions",
         "design choices",
         "cross-lane conflicts",
-        "holds"
+        "holds",
+        "a train pause or red main it cannot clear",
+        "[ask] and design waits"
       ],
       "monitors": [
         {
@@ -54,6 +61,19 @@
           "timeout_min": 30,
           "rearm": "at expiry",
           "command": "tail -n 0 -F ~/.claude/tools/work-owed-watch.log | grep -E --line-buffered 'dispatch now|dispatch owed|could not wake|uncollected|ended|stale|Traceback|Error' | awk '{print substr($0,1,220); fflush()}'"
+        },
+        {
+          "name": "merge queue (set the project's merge-queue log path)",
+          "timeout_min": 30,
+          "rearm": "at expiry",
+          "command": "tail -n 0 -F ~/.claude/tools/merge-queue.log | grep -E --line-buffered 'batch|merged|FAIL|fail|paused|red|Traceback|Error' | awk '{print substr($0,1,220); fflush()}'"
+        }
+      ],
+      "crons": [
+        {
+          "name": "board tick",
+          "every_min": 20,
+          "prompt": "If HOLD-DISPATCH exists in the dispatch guard's state directory, launch nothing: collect and report only. Board tick (role marker: supervisor; every 20 min, plain configuration). Load skill board-coordinator and run its loop as the supervisor: read the stale-work report, collect every ended run through a typed subagent, fill free executor slots from ready items whose spec is stored, send [ask] and design waits to the coordinator, re-arm expired monitors. Report only changes."
         }
       ]
     },

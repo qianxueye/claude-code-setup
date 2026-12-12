@@ -186,6 +186,11 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 - 读取失败不丢项：来源某个采集器失败时，报告保留它上一轮的项并标 `unverified`，在 `suppressed` 里列出。
 - 可见性：报告里的 `suppressed` 列出所有被隐藏的项和原因，`escalations` 列出所有升级项。
 - 年龄：从首次看到起算（`age_min`），`minutes` 是来源报告的距上次动作的时间。
+- 例行角色：路由里的角色都没有在线会话时，项归 `routine_role`（默认 `supervisor`），它不可达时归 `fallback_role`。可达指角色已登记，并且在 `socket_probe_s` 秒内能连上它的收件 socket；每轮停止或唤醒只探测一次。`wait` 项始终归 `fallback_role`。
+- 工作在途：一个 `pr` 项若有结构化证据表明它的工作正在进行，守卫不拒绝停止（`guard.log` 记一行 `in-flight`），唤醒器也不为它发消息。证据必须同时满足四条：身份已核实、仓库与该项的 `repo` 相同、PR 编号精确匹配、没有结束标记。读取失败、记录格式不对或时间用完，都算没有证据。证据有两种：
+  - rdispatch 运行：`rdispatch_runs` 下 `status` 为 `running` 的 `state.json`。`spec.repo` 经 `rdispatch_repos` 映射成 `owner/name`，映射不到就不算。PR 取自 `spec.dest` 的 `#N`、以 `N-` 或 `prN-` 开头的任务名，或以 `land/N-` 开头的 `spec.branch`；`spec.branch` 等于 PR 的 head 分支只在该项 `cross` 为 false（不是 fork 的 PR）时才算。身份：`kill(pid, 0)` 成功，并且 `ps -o lstart` 给出的进程启动时间不晚于 `started` 加 1 秒（`lstart` 精度为 1 秒），所以复用的 pid 不算；读不到 `ps` 也不算。运行没有时限：挂住但仍活着的派发进程会一直让它的 PR 免于拒绝，直到它被中止。
+  - 后台 Agent 派工：只记 `run_in_background` 且带非空 `tool_use_id` 的派工。提示词里不含 `agent_skip_marker` 的行上写的 `#N`（ASCII 边界：`处理#123的评审` 算，`a&#123`、`x/#123` 不算；位数为 `pr_ref_digits`）是它的 PR。仓库在派工时由提示词决定：某行写了 `repo_markers` 里某个仓库的路径文字或 `owner/name`，并且只对应一个仓库；当前目录不用。子代理已经启动（会话目录下 `subagents/agent-*.meta.json` 是对象且 `toolUseId` 对得上），没有结束标记，并且派工不到 `in_flight_max_min` 分钟。
+  - 检查用的是这次停止剩下的 `stop_budget_s`：先读最新的运行，时间用完时没读到的都算没有证据。
 - 未知不放行：`gh` 或 `git` 读取失败时来源返回 `None` 或 `0`，该项保持阻拦。守卫自身异常时记入 `guard-errors.log`，报告列在 `suppressed`；对已登记、已启用（`ENFORCE-ON`）的会话，`error_refusal` 为真时这一轮拒绝一次并写明「could not check owed work」，续停（`stop_hook_active`）放行，不因故障而放走欠账。
 
 ### 文件
@@ -197,17 +202,17 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 
 ### 配置（都是普通配置，有默认值）
 
-`state_dir`、`report`、`runs_dir`、`source`、`fallback_role`、`routing`（按工作项类型分发：`rules` 里 `match` 文字出现在路由键中则用该 `role`，否则用 `default`）、`refusal_cap`（3，一轮内最多拒绝的次数）、`stop_budget_s`（20，一次停止用于核实的总时间，超出的项按「无法核实」拒绝而不是放行）、`report_stale_min`（40）、`branch_min_age_min`（60，分支和遗留项从首次看到起算）、`seen_keep_min`（45）、`wake_repeat_min`（20，同一负责人、同一批项最多这么久唤醒一次）、`message_prefix`（`[work-owed] `，唤醒消息的开头）、`week_stop_pct`（99）、`rate_limits_file`（空表示不检查；JSON，含 `seven_day.used_percentage`，也可在 `rate_limits` 下）、`error_refusal`（true）、`dispatch_guard`（空表示同目录的 `dispatch-stop-guard.py`）、`dispatch_wake_idle_min`（20）。示例来源的 `gh_queue` 段：`repo`、`clone`、`queue_file`、`rulings_file`、`stale_pr_min`、`unpushed_min`、`uncollected_min`、`run_start_grace_min`、`gh_budget_s`（8）、`git_budget_s`（5）、`wait_stale_min`（1440，等一个仍在动的基础 PR 时最多搁置这么久，超过后按欠账列出并写明「waits on moving #N for H h」）、`contained_budget_s`（60，一次采集比较补丁的时间上限，没来得及检查的分支仍算欠账）、`base_ref`（`origin/main`）。
+`state_dir`、`report`、`runs_dir`、`source`、`fallback_role`、`routine_role`（`supervisor`，见「例行角色」；在配置里显式写出时 `lane-register.py --check` 也检查它是否登记）、`routing`（按工作项类型分发：`rules` 里 `match` 文字出现在路由键中则用该 `role`，否则用 `default`）、`refusal_cap`（3，一轮内最多拒绝的次数）、`stop_budget_s`（20，一次停止用于核实的总时间，超出的项按「无法核实」拒绝而不是放行）、`report_stale_min`（40）、`branch_min_age_min`（60，分支和遗留项从首次看到起算）、`seen_keep_min`（45）、`wake_repeat_min`（20，同一负责人的同一项在同一 head 上最多这么久唤醒一次）、`message_prefix`（`[work-owed] `，唤醒消息的开头）、`week_stop_pct`（99）、`rate_limits_file`（空表示不检查；JSON，含 `seven_day.used_percentage`，也可在 `rate_limits` 下）、`error_refusal`（true）、`dispatch_guard`（空表示同目录的 `dispatch-stop-guard.py`）、`dispatch_wake_idle_min`（20）、`notice_recipients`（见「唤醒与全局通知」）、`socket_probe_s`（0.5）、`rdispatch_runs`（空表示不读 rdispatch）、`rdispatch_repos`（rdispatch 仓库键到 `owner/name`）、`repo_markers`（`owner/name` 到路径文字列表）、`agent_skip_marker`（`no-attach`）、`pr_ref_digits`（`[2, 6]`）、`in_flight_max_min`（90）、`journal_lock_s`（2，派工日志清理锁的最长等待）。示例来源的 `gh_queue` 段：`repo`、`clone`、`queue_file`、`rulings_file`、`stale_pr_min`、`unpushed_min`、`uncollected_min`、`run_start_grace_min`、`gh_budget_s`（8）、`git_budget_s`（5）、`wait_stale_min`（1440，等一个仍在动的基础 PR 时最多搁置这么久，超过后按欠账列出并写明「waits on moving #N for H h」）、`contained_budget_s`（60，一次采集比较补丁的时间上限，没来得及检查的分支仍算欠账）、`base_ref`（`origin/main`）。
 
 守卫在停止时会调用来源的 `pr_state`、`branch_tip`、`branch_activity`。这些调用的超时之和要明显小于 hook 超时（示例为 30 秒），否则 hook 被杀掉就无法拒绝。
 
 ### 唤醒与全局通知
 
-报告写出后，`work-owed-watch.py` 调用守卫的 `wake`：向每个逾期项负责人会话的收件 socket 发一条 JSON 用户消息（socket 路径取自环境变量 `CLAUDE_CODE_MESSAGING_SOCKET`，在 `--role` 登记时和每次 Stop 时记入 `sockets.json`；socket 文件必须存在）。同一负责人、同一批项每 `wake_repeat_min` 分钟最多发一次，只有发送成功才计入；没有 `ENFORCE-ON` 时只在 `guard.log` 写 `would-wake`。多个报告生成器同时运行时，唤醒状态的读取、发送和写回在 `wake.lock` 下进行，锁被占用时本次跳过唤醒；`sockets.json` 的更新同样加锁（`sockets.lock`）。
+报告写出后，`work-owed-watch.py` 调用守卫的 `wake`：向每个逾期项负责人会话的收件 socket 发一条 JSON 用户消息（socket 路径取自环境变量 `CLAUDE_CODE_MESSAGING_SOCKET`，在 `--role` 登记时和每次 Stop 时记入 `sockets.json`；socket 文件必须存在）。每个会话按项记账：键是项的 id 加它的 PR head 或分支 sha，只要有一项从没发给这个会话、或上次发送已超过 `wake_repeat_min` 分钟，就把这批项一起发一次，发送成功后整批的键都记上时间。项进入在途后仍算欠账，账不清除，所以它回来时不会重发；只有新鲜报告里已不欠、且守卫没有暂停（`HOLD`）时，键才删除。发给 `routine_role` 失败的消息，在同一轮改发 `fallback_role`；没有 `ENFORCE-ON` 时只在 `guard.log` 写 `would-wake`。多个报告生成器同时运行时，唤醒状态的读取、发送和写回在 `wake.lock` 下进行，锁被占用时本次跳过唤醒；`sockets.json` 的更新同样加锁（`sockets.lock`）。
 
-唤醒器还读取派工守卫（`dispatch_guard`）的 `owed()`：记录过派工、有空闲槽位和待办项、并且 `dispatch_wake_idle_min` 分钟没有派工（或派工监控报告已过期）时，加一项 `dispatch`，按 `routing.dispatch` 分派，没有规则时发给 `fallback_role`。派工守卫文件不存在或出错时跳过这一项，不影响其他唤醒；它自己的 `HOLD-DISPATCH` 和周用量上限同样让这一项不出现。
+唤醒器还读取派工守卫（`dispatch_guard`）的 `owed()`：记录过派工、有空闲槽位和待办项、并且 `dispatch_wake_idle_min` 分钟没有派工（或派工监控报告已过期）时，加一项 `dispatch`，按 `routing.dispatch` 分派（示例配置为 `supervisor`），没有在线角色时按「例行角色」处理。派工守卫文件不存在或出错时跳过这一项，不影响其他唤醒；它自己的 `HOLD-DISPATCH` 和周用量上限同样让这一项不出现。
 
-全局通知只发给 `fallback_role` 的会话，条件成立期间每个 key 只发一次，条件确认消失后再出现会再发（输入读不到时不算消失：`rate_limits_file` 没有可读的数值，或没有新鲜报告时的来源通知）：`HOLD` 文件存在；`rate_limits_file` 里的周用量达到 `week_stop_pct`；来源 `collect()` 返回的 `notices`。
+全局通知有三类 key：`hold`（`HOLD` 文件存在）；`week`（`rate_limits_file` 里的周用量达到 `week_stop_pct`）；`src:<key>`（来源 `collect()` 返回的 `notices`）。收件人由 `notice_recipients` 决定：按 key 查角色列表，查不到用 `*` 的列表，只取其中可达的角色；一个都不可达或没有配置时发给 `fallback_role`。示例配置：`hold` 和 `week` 发给协调者和 supervisor（两者都要停派工）；其余（合并队列暂停、磁盘不足、主分支变红等来源通知）只发给 supervisor，它不可达时发给协调者。带用户答复的来源通知应单独配成只发协调者，例如 `"src:answers": ["coordinator"]`。账按每次出现、每个收件会话记：同一次出现每个会话只收一次，后来加入的收件人收一次仍然有效的通知；条件确认消失时，这个 key 对所有收件人一起清除，再出现时重新发送；输入读不到时不算消失（`rate_limits_file` 没有可读的数值，或没有新鲜报告时的来源通知）。
 
 `state_dir` 下的开关文件：`ENFORCE-ON` 存在时才真正拒绝（缺失时只写日志 `would-refuse`）；`HOLD` 存在时暂停全部拒绝。
 
@@ -215,7 +220,7 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 
 `source` 指向一个 Python 文件，里面的 `Source(cfg)` 提供：
 
-- `collect(now)`：返回 `{"items": [...], "suppressed": [(规则, 项)], "failed": [采集器名]}`。项含 `id`、`kind`（`run`、`pr`、`branch`、`leftover`、`wait`）、`minutes`、`branch`、`sha`、`pr`、`head`、`draft`、`busy`、`owner_hint`、`owner_fallback`（`owner_hint` 没有在线会话时再试的角色）、`route_key`、`next`。返回值可另含 `notices`：`[{"key": ..., "text": ...}]`，写入报告，由唤醒器发给 `fallback_role` 的会话。
+- `collect(now)`：返回 `{"items": [...], "suppressed": [(规则, 项)], "failed": [采集器名]}`。项含 `id`、`kind`（`run`、`pr`、`branch`、`leftover`、`wait`）、`minutes`、`branch`、`sha`、`pr`、`head`、`draft`、`busy`、`owner_hint`、`owner_fallback`（`owner_hint` 没有在线会话时再试的角色）、`route_key`、`next`；`pr` 项另含 `repo`（`owner/name`）和 `cross`（是否来自 fork），工作在途的判断要用。返回值可另含 `notices`：`[{"key": ..., "text": ...}]`，写入报告，由唤醒器按 `notice_recipients` 发出。
 - `pr_state(number)`：`{"state": "OPEN"|"CLOSED", "isDraft", "headRefOid"}`，未知返回 `None`。
 - `branch_tip(branch)`：sha；分支已不存在返回 `""`；未知返回 `None`。
 - `branch_activity(branch)`：最新提交或推送的 epoch 秒，未知返回 `0`。
@@ -231,7 +236,7 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 - 已登录的 `gh`（`gh auth status` 通过），以及 `gh_queue.repo` 对应仓库的本地克隆 `gh_queue.clone`。
 - 配置文件 `~/.claude/work-owed/config.json`（或 `WORK_OWED_CONFIG`）：`repo`、`clone`、`queue_file`、`runs_dir` 要改成自己的值；`rulings_file` 可选，不存在即没有有效裁定。
 - 队列文件 `queue_file` 和运行目录 `runs_dir`（安装命令已建好 `runs`，队列文件由你维护）。
-- 每个会话的环境变量 `CLAUDE_CODE_SESSION_ID`，并已用 `--role` 登记角色；没有登记会话的角色，其项落到 `fallback_role`。
+- 每个会话的环境变量 `CLAUDE_CODE_SESSION_ID`，并已用 `--role` 登记角色；没有登记会话的角色，其项落到 `routine_role`，它不可达时落到 `fallback_role`。
 - 报告生成器已运行过一次（守卫只读报告），并在 `state_dir` 建了 `ENFORCE-ON`（不建则只写日志）。
 
 ### 注册
@@ -241,10 +246,18 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
   "hooks": {
     "Stop": [
       {"hooks": [{"type": "command", "command": "/usr/bin/python3 $HOME/.claude/hooks/work-owed-guard.py", "timeout": 30}]}
+    ],
+    "PreToolUse": [
+      {"matcher": "Agent", "hooks": [{"type": "command", "command": "/usr/bin/python3 $HOME/.claude/hooks/work-owed-guard.py --agent-dispatch", "timeout": 10}]}
+    ],
+    "SubagentStop": [
+      {"hooks": [{"type": "command", "command": "/usr/bin/python3 $HOME/.claude/hooks/work-owed-guard.py --agent-stop", "timeout": 10}]}
     ]
   }
 }
 ```
+
+`--agent-dispatch` 把派工追加到 `state_dir/agent-prs.jsonl`，每行一次 `O_APPEND` 写入；清理过期行时先在锁下完整读出，读失败就不动文件。`--agent-stop` 在 `state_dir/agent-ended/` 下按 agent id 和 tool use id 写结束标记，读不到 meta 文件时也按 payload 里的 agent id 写。不注册这两个 hook 时，只有 rdispatch 证据。子代理在自己的后台任务完成前也会触发 SubagentStop，这时证据提前结束，守卫照常拒绝。
 
 每个会话在开始时登记一次角色：推荐用 `tools/lane-register.py`（SessionStart hook，见「并行会话」）；也可手工运行 `python3 ~/.claude/hooks/work-owed-guard.py --role <角色名>`，同一项目只选其一。报告生成器用 cron 或 launchd 定时运行 `python3 ~/.claude/tools/work-owed-watch.py`。测试：`python3 -m pytest hooks/tests/test_work_owed.py`。
 
