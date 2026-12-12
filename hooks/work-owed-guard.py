@@ -18,6 +18,7 @@ import socket
 import subprocess
 import sys
 import time
+from urllib.parse import urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = os.path.expanduser("~")
@@ -34,22 +35,21 @@ DEFAULTS = {
     "report_stale_min": 40,  # an older report is not judged
     "branch_min_age_min": 60,  # a branch or leftover item younger than this (since first seen) is not owed yet
     "seen_keep_min": 45,  # an item absent this long, with every collector healthy, loses its first-seen time
-    "wake_repeat_min": 20,  # the same owner is woken for the same item set at most this often
+    "wake_repeat_min": 20,  # the same owner is woken for the same item key at most this often
     "message_prefix": "[work-owed] ",  # starts every message the waker posts
     "week_stop_pct": 99,  # weekly usage at or above this sends the fallback-role session a notice
     "rate_limits_file": "",  # JSON with seven_day.used_percentage (optionally under rate_limits); empty disables the notice
     "error_refusal": True,  # a gate exception refuses once per turn for an armed registered session instead of releasing
     "dispatch_guard": "",  # dispatch Stop guard whose owed() the waker reads; default: dispatch-stop-guard.py next to this hook
     "dispatch_wake_idle_min": 20,  # minutes without any dispatch, with free slots and ready items, before the dispatch owner is woken
-    "notice_recipients": {"hold": ["coordinator", "supervisor"], "week": ["coordinator", "supervisor"], "*": ["supervisor"]},  # notice key ("hold", "week", "src:<key>", "*" for the rest) -> roles; see recipients()
+    "notice_recipients": {},  # notice key ("hold", "week", "src:<key>", "*") -> roles; empty: built in cfg() from the two roles
     "socket_probe_s": 0.5,  # connect timeout of the reachable() inbox probe
     "rdispatch_runs": "",  # rdispatch runs directory read for in-flight evidence; empty disables
     "rdispatch_repos": {},  # rdispatch spec.repo key -> "owner/name"; an unmapped run is no evidence
-    "repo_markers": {},  # "owner/name" -> texts (clone or worktree paths) that tie an Agent prompt line to that repository
-    "agent_skip_marker": "no-attach",  # an Agent prompt line containing this names no PR and no repository
-    "pr_ref_digits": [2, 6],  # digit count range of a #N reference in an Agent prompt
+    "agent_pr_key": "Work-PR",  # leading prompt lines "Work-PR: owner/name#N, <pull URL>" declare a background Agent's PRs
+    "pr_url_hosts": ["github.com"],  # hosts whose https://<host>/owner/name/pull/N URLs count on a Work-PR line
+    "pr_ref_digits": [2, 6],  # digit count range of a PR number in an rdispatch task or land/ branch name
     "in_flight_max_min": 90,  # minutes a launched background Agent counts as its PRs' work in flight
-    "journal_lock_s": 2,  # longest wait for the agent journal lock
 }
 SESSION_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _SOURCE = []
@@ -66,6 +66,9 @@ def cfg():
     for k in ("state_dir", "report", "runs_dir", "source", "dispatch_guard", "rdispatch_runs"):
         out[k] = os.path.expanduser(out[k])
     out["report"] = out["report"] or os.path.join(out["state_dir"], "report.json")
+    fb, rt, t = out["fallback_role"], out["routine_role"], out["notice_recipients"]
+    # A configured non-empty table replaces the default whole.
+    out["notice_recipients"] = t if isinstance(t, dict) and t else {"hold": [fb, rt], "week": [fb, rt], "*": [rt]}
     return out
 
 
@@ -134,12 +137,12 @@ def live_sessions():
 ROLE_LOCK_WAIT_S = 3  # plain configuration: longest wait for roles.lock
 
 
-def _lock_within(fh, seconds, mode=fcntl.LOCK_EX):
-    """Take a flock (exclusive by default), polling without blocking; False when seconds pass first."""
+def _lock_within(fh, seconds):
+    """Take an exclusive flock, polling without blocking; False when seconds pass first."""
     end = time.monotonic() + seconds
     while True:
         try:
-            fcntl.flock(fh, mode | fcntl.LOCK_NB)
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return True
         except OSError:
             if time.monotonic() >= end:
@@ -208,14 +211,13 @@ def _socket_of(sid):
     return next((p for p in cands if isinstance(p, str) and p and os.path.exists(p)), "")
 
 
-_REACH = {}  # role -> reachable() answer, cleared at the start of each stop or wake pass
+_REACH = {}  # session id -> _reach() answer, cleared at the start of each stop or wake pass
 
 
-def reachable(role):
-    """True when the role is registered and a connect to its inbox socket succeeds within socket_probe_s; cached per pass."""
-    if role not in _REACH:
-        sid, ok = _session_of(role, _roles()), False
-        sock = _socket_of(sid) if sid and sid in live_sessions() else ""
+def _reach(sid):
+    """True when sid is a registered session and a connect to its inbox socket succeeds within socket_probe_s; cached per pass."""
+    if sid not in _REACH:
+        ok, sock = False, (_socket_of(sid) if sid and sid in live_sessions() else "")
         if sock:
             try:
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
@@ -224,8 +226,13 @@ def reachable(role):
                 ok = True
             except (OSError, ValueError):
                 ok = False
-        _REACH[role] = ok
-    return _REACH[role]
+        _REACH[sid] = ok
+    return _REACH[sid]
+
+
+def reachable(label):
+    """True when the session a role or session id resolves to answers the _reach() probe."""
+    return bool(label) and _reach(_session_of(label, _roles()))
 
 
 def _routine_fallback():
@@ -255,16 +262,17 @@ def _started_since(path, at):
     return t >= at
 
 
-def _claim(item):
-    """Owner named by the run's CLAIMED file: the recorded hand-off."""
+def _claim(item, roles):
+    """Owner named by CLAIMED: its whole first line when that is a registered role or a session id, else the first word."""
     d = _run_dir(item)
     if not d:
         return ""
     try:
         with open(os.path.join(d, "CLAIMED")) as fh:
-            return (fh.read().split() or [""])[0]
-    except OSError:
+            line = fh.readline().strip()
+    except (OSError, ValueError):
         return ""
+    return line if _session_of(line, roles) else (line.split() or [""])[0]
 
 
 def _run_meta(item):
@@ -288,7 +296,8 @@ def owner_of(item):
 
     Resolved at stop time: a hand-off (a new CLAIMED file) moves the block to the new owner; a run with no claim belongs to the
     owner its run-meta.json records, as `local-agents-run.py report` reads it, not to the lane its host routes to."""
-    fallback, roles, live = cfg()["fallback_role"], _roles(), live_sessions()
+    c, roles, live = cfg(), _roles(), live_sessions()
+    fallback = c["fallback_role"]
     if item.get("kind") == "wait":
         return fallback
     meta = _run_meta(item)
@@ -296,10 +305,11 @@ def owner_of(item):
     raw = meta.get("owner") if isinstance(meta.get("owner"), str) else ""
     entry = roles.get(raw)   # one registry snapshot: a registered role keeps its exact spelling (names may hold spaces), anything else is trimmed
     recorded = raw if isinstance(entry, dict) and entry.get("session") else raw.strip()
+    routine = _session_of(c["routine_role"], roles) if c["routine_role"] else ""
     # A claim is the recorded hand-off and stands alone (a gone recipient takes the fallback); without one the run-meta owner is next.
-    for label in (_claim(item) or recorded, item.get("owner_hint"), item.get("owner_fallback"), _route(item.get("kind"), key)):
+    for label in (_claim(item, roles) or recorded, item.get("owner_hint"), item.get("owner_fallback"), _route(item.get("kind"), key)):
         sid = _session_of(label, roles)
-        if label and sid and sid in live and (label != cfg()["routine_role"] or reachable(label)):
+        if label and sid and sid in live and (sid != routine or _reach(sid)):
             return label
     return _routine_fallback()
 
@@ -345,13 +355,13 @@ _DISPATCH = {}
 
 
 def _dispatch_item(now):
-    """A "dispatch" item when the dispatch guard's owed() reports free slots and ready items past dispatch_wake_idle_min; else None.
+    """(item, unknown): a "dispatch" item when owed() reports free slots and ready items past dispatch_wake_idle_min, else None.
 
-    None also when no dispatch was ever recorded, or the dispatch guard is missing or fails (the work-owed wake still runs)."""
+    unknown is True when the dispatch guard failed; no item is None when the guard is missing or no dispatch was ever recorded."""
     c = cfg()
     p = c["dispatch_guard"] or os.path.join(HERE, "dispatch-stop-guard.py")
     if not os.path.isfile(p):
-        return None
+        return None, False
     try:
         if p not in _DISPATCH:
             spec = importlib.util.spec_from_file_location("dispatch_stop_guard", p)
@@ -361,13 +371,13 @@ def _dispatch_item(now):
         o = _DISPATCH[p].owed(now, c["dispatch_wake_idle_min"])
     except Exception as e:  # noqa: BLE001 - a broken dispatch guard must not stop the work-owed wake
         _log("dispatch guard failed (%r); no dispatch wake this pass" % e)
-        return None
+        return None, True
     if not o or o[2] is None:  # no dispatch ever recorded: no dispatching session to wake
-        return None
+        return None, False
     free, nxt, idle, stale = o
     text = ("dispatch owed: free worker slots %s, %d ready items, no dispatch for %s min" % (free, nxt, idle) if free else
             "dispatch watch report %s and no dispatch for %s min" % ("%s min old" % stale if stale is not None else "missing", idle))
-    return {"id": "dispatch", "kind": "dispatch", "minutes": idle, "next": text}
+    return {"id": "dispatch", "kind": "dispatch", "minutes": idle, "next": text}, False
 
 
 def _owed_item(item):
@@ -421,104 +431,60 @@ def moved(item, at):
     return kind == "pr" and _run_started_on(item, at)
 
 
-def pr_refs(text):
-    """PR numbers written as #N with ASCII boundaries, so #N next to non-ASCII text counts and a&#N or x/#N does not."""
-    lo, hi = cfg()["pr_ref_digits"]
-    return sorted({int(n) for n in re.findall(r"(?<![A-Za-z0-9_&/])#(\d{%d,%d})(?![A-Za-z0-9_])" % (lo, hi), text)})
-
-
-def _line_repos(line):
-    """Repositories one prompt line names: a whole owner/name (in a URL only right after github.com/) or a repo_markers path
-    followed by a path separator or a non-path character, so /srv/app does not match /srv/app-tools."""
-    hits, text = set(), line.casefold()
-    for slug, marks in (cfg()["repo_markers"] or {}).items():
-        pats = [r"(?:(?<![\w./-])|(?<=github\.com/))%s(?![\w.-])" % re.escape(slug.casefold())]
-        for m in {m.casefold().rstrip("/") for x in (marks or []) if x for m in (x, os.path.expanduser(x))} - {""}:
-            pats.append(("" if m[0] in "/~" else r"(?<![\w.-])") + re.escape(m) + r"(?![\w.-])")
-        if any(re.search(p, text) for p in pats):
-            hits.add(slug.lower())
-    return hits
-
-
-def agent_target(lines):
-    """(repo, PRs) of an Agent prompt: the one repository its lines name and the #N refs on the lines that name it; ("", []) otherwise."""
-    named = [(l, _line_repos(l)) for l in lines]
-    repos = set().union(*(h for _, h in named))
-    if len(repos) != 1:
-        return "", []
-    return repos.pop(), pr_refs("\n".join(l for l, h in named if h))
-
-
 ENDED_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+QUALIFIED = re.compile(r"([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9_.-]{1,100})#([0-9]{1,9})")
 
 
-def _journal():
-    return path("agent-prs.jsonl")
+def declared_prs(prompt):
+    """{(owner/name, N)} from the prompt's leading agent_pr_key lines; nothing else in a prompt is evidence."""
+    c, out = cfg(), set()
+    hosts = {h.lower() for h in c["pr_url_hosts"] if isinstance(h, str)} if isinstance(c["pr_url_hosts"], list) else set()
+    key = str(c["agent_pr_key"]).lower() + ":"
+    for line in str(prompt or "").strip().split("\n"):
+        line = line.strip()
+        if not line.lower().startswith(key):
+            break
+        for tok in re.split(r"[\s,]+", line[len(key):].strip()):
+            tok, m = tok.strip("`<>"), None
+            if tok.lower().startswith(("http://", "https://")):
+                try:
+                    u = urlsplit(tok)
+                    p = u.path.split("/")
+                    if u.hostname in hosts and len(p) >= 5 and p[3] == "pull":
+                        m = QUALIFIED.fullmatch("%s/%s#%s" % (p[1], p[2], p[4]))
+                except ValueError:
+                    m = None
+            else:
+                m = QUALIFIED.fullmatch(tok)
+            if m:
+                out.add((("%s/%s" % (m.group(1), m.group(2))).lower(), int(m.group(3))))
+    return out
 
 
-def _journal_entry(line, now):
-    """One journal line as a dict while it is younger than in_flight_max_min; None otherwise."""
-    try:
-        e = json.loads(line)
-        return e if isinstance(e, dict) and now - float(e["at"]) < cfg()["in_flight_max_min"] * 60 else None
-    except (ValueError, KeyError, TypeError):
-        return None
-
-
-def _journal_prune(now):
-    """Drop expired journal lines and end markers under the exclusive lock; a failed read leaves the journal untouched."""
-    os.makedirs(cfg()["state_dir"], exist_ok=True)
-    with open(_journal() + ".lock", "a") as lk:
-        if not _lock_within(lk, cfg()["journal_lock_s"]):
-            return
-        try:
-            with open(_journal(), "rb") as fh:
-                raw = fh.read()
-            raw.decode("utf-8")
-            lines = raw.splitlines(keepends=True)  # bytes split on \n and \r only, both escaped in JSON; str would split on U+2028 too
-        except FileNotFoundError:
-            lines = []
-        except (OSError, UnicodeDecodeError) as e:
-            record_error("agent journal read", e)
-            return
-        keep = [l for l in lines if _journal_entry(l, now)]
-        if len(keep) < len(lines):
-            tmp = "%s.tmp.%d" % (_journal(), os.getpid())
-            with open(tmp, "wb") as fh:
-                fh.writelines(keep)
-            os.replace(tmp, _journal())
-        d = path("agent-ended")
-        for n in os.listdir(d) if os.path.isdir(d) else []:
-            with contextlib.suppress(OSError):
-                if now - os.stat(os.path.join(d, n)).st_mtime > cfg()["in_flight_max_min"] * 60:
-                    os.unlink(os.path.join(d, n))
+def _prune_markers(now):
+    """Unlink start records and end markers older than in_flight_max_min; age is the only criterion."""
+    for d in (path("agent-started"), path("agent-ended")):
+        with contextlib.suppress(OSError):
+            for n in os.listdir(d):
+                with contextlib.suppress(OSError):
+                    if now - os.stat(os.path.join(d, n)).st_mtime > cfg()["in_flight_max_min"] * 60:
+                        os.unlink(os.path.join(d, n))
 
 
 def note_agent(payload, now=None):
-    """PreToolUse Agent hook: append a background dispatch with a tool use id, its PRs and its repository to the journal."""
+    """PreToolUse Agent hook: write one start record per background dispatch that declares its PRs on Work-PR lines."""
     ti, now = payload.get("tool_input") or {}, now or time.time()
     if ti.get("run_in_background") not in (True, "true"):
         return
-    tid = payload.get("tool_use_id") or ""
-    if not tid:
-        _log("agent dispatch without tool_use_id (%s): no in-flight evidence" % str(ti.get("description") or "")[:80])
+    tid = payload.get("tool_use_id")
+    if not (isinstance(tid, str) and ENDED_ID.fullmatch(tid)):  # the id becomes a file name
+        _log("agent dispatch without a usable tool_use_id (%s): no in-flight evidence" % str(ti.get("description") or "")[:80])
         return
-    marker = cfg()["agent_skip_marker"]
-    lines = [l for l in str(ti.get("prompt") or "").splitlines() if not (marker and marker in l)]
-    repo, prs = agent_target(lines)
-    if not prs or not repo:
-        return
-    _journal_prune(now)
-    line = (json.dumps({"at": now, "tid": tid, "repo": repo, "prs": prs, "desc": str(ti.get("description") or "")[:200],
-                        "transcript": payload.get("transcript_path") or ""}) + "\n").encode()
-    with open(_journal() + ".lock", "a") as lk:
-        if not _lock_within(lk, cfg()["journal_lock_s"], fcntl.LOCK_SH):
-            _log("agent journal lock busy; appending without it")
-        fd = os.open(_journal(), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
-        try:
-            os.write(fd, line)
-        finally:
-            os.close(fd)
+    _prune_markers(now)
+    refs = declared_prs(ti.get("prompt"))
+    if refs:
+        _save(path(os.path.join("agent-started", tid + ".json")),
+              {"at": now, "tid": tid, "refs": sorted([r, n] for r, n in refs), "transcript": payload.get("transcript_path") or ""})
 
 
 def note_agent_stop(payload):
@@ -529,19 +495,20 @@ def note_agent_stop(payload):
     ids.append(meta.get("toolUseId") if isinstance(meta, dict) else None)
     os.makedirs(path("agent-ended"), exist_ok=True)
     for i in ids:
-        if isinstance(i, str) and ENDED_ID.match(i):
+        if isinstance(i, str) and ENDED_ID.fullmatch(i):
             with open(os.path.join(path("agent-ended"), i), "a"):
                 pass
 
 
-def _lstart(pid, budget):
-    """Start time (epoch) of a live process from ps, or None when ps cannot say within budget seconds."""
+def _proc(pid, budget):
+    """(ps state, start epoch) of a process, or None when ps cannot say within budget seconds."""
     if budget <= 0:
         return None
     try:
-        r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=budget,
+        r = subprocess.run(["ps", "-o", "stat=,lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=budget,
                            env=dict(os.environ, LC_ALL="C"))
-        return time.mktime(time.strptime(r.stdout.strip(), "%a %b %d %H:%M:%S %Y")) if r.returncode == 0 else None
+        stat, _, when = r.stdout.strip().partition(" ")
+        return (stat, time.mktime(time.strptime(when.strip(), "%a %b %d %H:%M:%S %Y"))) if r.returncode == 0 and stat else None
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
 
@@ -549,7 +516,7 @@ def _lstart(pid, budget):
 def _rdispatch_flight(st, deadline):
     """(repo, PRs, branch, evidence) for a running rdispatch state whose dispatcher is the same live process; None otherwise.
 
-    Same process: kill(pid, 0) succeeds and ps lstart is no later than state started + 1 s (lstart has 1 s resolution)."""
+    Same process: kill(pid, 0) succeeds, ps state is not Z, and lstart is no later than started + 1 s (1 s resolution)."""
     sp = st.get("spec") if isinstance(st.get("spec"), dict) else {}
     repo = (cfg()["rdispatch_repos"] or {}).get(str(sp.get("repo") or ""))
     if st.get("status") != "running" or not isinstance(repo, str) or not repo:
@@ -560,8 +527,8 @@ def _rdispatch_flight(st, deadline):
         started = datetime.datetime.strptime(st["started"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()
     except (OSError, KeyError, TypeError, ValueError):
         return None
-    born = _lstart(pid, min(2.0, deadline - time.time()))
-    if born is None or born > started + 1:
+    p = _proc(pid, min(2.0, deadline - time.time()))
+    if p is None or p[0].startswith("Z") or p[1] > started + 1:
         return None
     lo, hi = cfg()["pr_ref_digits"]
     task, branch = str(st.get("task") or ""), str(sp.get("branch") or "")
@@ -609,34 +576,45 @@ def _ended(d, ids):
 def _flights(now, deadline):
     """Running work as (repo, PRs, branch, evidence): rdispatch runs newest first, then launched, unended Agent dispatches.
 
-    Reading stops at deadline; work not read by then is no evidence."""
-    out, runs = [], cfg()["rdispatch_runs"]
-    try:
-        names = sorted(os.scandir(runs), key=_mtime, reverse=True) if runs else []
-    except OSError:
-        names = []
-    for e in names:
+    No read starts after deadline; work not read by then is no evidence."""
+    out, runs, named = [], cfg()["rdispatch_runs"], []
+    if runs and time.time() < deadline:
+        try:
+            with os.scandir(runs) as it:
+                for e in it:
+                    if time.time() >= deadline:
+                        return out
+                    named.append((_mtime(e), e.path))
+        except OSError:
+            named = []
+    for _m, p in sorted(named, reverse=True):
         if time.time() >= deadline:
             return out
-        st = _load(os.path.join(e.path, "state.json"), None)
+        st = _load(os.path.join(p, "state.json"), None)
         f = _rdispatch_flight(st, deadline) if isinstance(st, dict) else None
         if f:
             out.append(f)
+    d, ended, cache = path("agent-started"), path("agent-ended"), {}
     try:
-        with open(_journal()) as fh:
-            entries = [x for x in (_journal_entry(l, now) for l in fh) if x]
-    except (OSError, UnicodeDecodeError):
-        entries = []
-    ended, cache = path("agent-ended"), {}
-    for x in reversed(entries):
+        names = os.listdir(d) if time.time() < deadline else []
+    except OSError:
+        names = []
+    for n in names:
         if time.time() >= deadline:
             break
-        tid, prs = x.get("tid"), x.get("prs")
-        if not (isinstance(tid, str) and ENDED_ID.match(tid) and isinstance(x.get("repo"), str) and x["repo"] and isinstance(prs, list)):
+        tid = n[:-5] if n.endswith(".json") else ""  # skips _save's leftover .tmp.<pid> files
+        x = _load(os.path.join(d, n), None) if tid and ENDED_ID.fullmatch(tid) else None
+        try:
+            if not (isinstance(x, dict) and x.get("tid") == tid and now - float(x["at"]) < cfg()["in_flight_max_min"] * 60):
+                continue
+        except (KeyError, TypeError, ValueError):
             continue
         aid = _agent_launches(str(x.get("transcript") or ""), deadline, cache).get(tid)
-        if aid and not _ended(ended, [i for i in (tid, aid) if ENDED_ID.match(i)]):
-            out.append((x["repo"].lower(), {p for p in prs if isinstance(p, int)}, "", "agent %s" % tid))
+        if not aid or _ended(ended, [i for i in (tid, aid) if ENDED_ID.fullmatch(i)]):
+            continue
+        refs = [r for r in x.get("refs") or [] if isinstance(r, list) and len(r) == 2 and isinstance(r[0], str) and isinstance(r[1], int)]
+        for repo in {r[0] for r in refs}:
+            out.append((repo, {r[1] for r in refs if r[0] == repo}, "", "agent %s" % tid))
     return out
 
 
@@ -710,7 +688,7 @@ def _count_refusal(items, sid, now, escalate):
 
 def _items_text(items):
     return "; ".join("%s (%s min)%s: %s" % (i["id"], i.get("age_min", i.get("minutes")) if i.get("age_min", i.get("minutes")) is not None else "?",
-                                             " [could not verify]" if i.get("unverified") else "", i.get("next", "")) for i in items[:12])
+                                             " [could not verify]" if i.get("unverified") else "", i.get("next", "")) for i in items[:SHOWN])
 
 
 def enforce_reason(payload, now):
@@ -816,9 +794,8 @@ def global_notices(rep=None):
 def recipients(key):
     """Roles that get one global notice: the reachable() roles notice_recipients lists for its key (else "*"); fallback_role when none."""
     c = cfg()
-    table = c["notice_recipients"] or {}
-    roles = table.get(key) or table.get("*") or []
-    return [r for r in roles if isinstance(r, str) and reachable(r)] or [c["fallback_role"]]
+    names = c["notice_recipients"].get(key) or c["notice_recipients"].get("*") or []
+    return [r for r in names if isinstance(r, str) and r and reachable(r)] or [c["fallback_role"]]
 
 
 def _wake_key(item):
@@ -827,10 +804,12 @@ def _wake_key(item):
     return "%s@%s" % (item["id"], head) if head else item["id"]
 
 
-def due(woken, sid, keys, now):
-    """True when some key was never sent to sid or was sent more than wake_repeat_min ago."""
-    led, gap = woken.get(sid) or {}, cfg()["wake_repeat_min"] * 60
-    return any(k not in led or now - led[k] >= gap for k in keys)
+SHOWN = 12  # plain configuration: items named in one refusal or wake message
+
+
+def due(led, key, now):
+    """True when key is not in a session's wake ledger or was sent more than wake_repeat_min ago."""
+    return key not in led or now - led[key] >= cfg()["wake_repeat_min"] * 60
 
 
 def wake(now=None):
@@ -898,7 +877,9 @@ def _wake(now, ws):
                 owed.add(_wake_key(i))  # an item in flight stays owed for pruning, so its return is not a new wake
                 if not in_flight(i, scan):
                     by_sid.setdefault(owner_session(i), []).append(i)
-        d = _dispatch_item(now)
+        d, unknown = _dispatch_item(now)
+        if unknown:
+            owed.add("dispatch")  # an unreadable dispatch state keeps its key and sends nothing for it this pass
         if d:
             owed.add(_wake_key(d))
             by_sid.setdefault(owner_session(d), []).append(d)
@@ -909,10 +890,13 @@ def _wake(now, ws):
              for sid, led in old.items() if isinstance(led, dict)}
     woken = ws["woken"] = {sid: led for sid, led in woken.items() if led}
     for sid, items in sorted(by_sid.items()):
-        keys = [_wake_key(i) for i in items]
-        if not due(woken, sid, keys, now):
+        led = woken.get(sid) or {}
+        first = [i for i in items if due(led, _wake_key(i), now)]
+        if not first:
             continue
-        got = deliver(sid, ",".join(keys), "Work owed by this session: %s. Act on each now." % _items_text(items), "")
+        shown = (first + [i for i in items if not due(led, _wake_key(i), now)])[:SHOWN]
+        keys = [_wake_key(i) for i in shown]  # only the keys the message names are stamped
+        got = deliver(sid, ",".join(keys), "Work owed by this session: %s. Act on each now." % _items_text(shown), "")
         for x in {got, sid} if got else ():  # the owner's ledger too, so a fallback delivery is not repeated every pass
             woken.setdefault(x, {}).update(dict.fromkeys(keys, now))
     try:

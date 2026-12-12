@@ -131,13 +131,15 @@
 ## 例行唤醒交给 supervisor
 
 - supervisor 接例行唤醒：board tick、rdispatch 的派发和收取、下一步是收取、推送、落地或等待的队列项，以及路由里没有在线角色接手的项。协调者只在这几种情况下被唤醒：设计席位的结果、重新设计和只修门禁的记录、用户的问题和答复、跨包冲突。
-- 可达的意思是：角色已登记，并且能在 `socket_probe_s`（默认 0.5 秒）内连上它的收件 socket。supervisor 不可达时，上述项和通知归 `fallback_role`（协调者）；发给 supervisor 失败的消息，在同一轮改发给协调者。没有 supervisor 时，工作回到协调者，不会丢。
-- 全局通知按 `notice_recipients` 分发：`HOLD` 和周用量停止发给协调者，supervisor 可达时也发给它；其余通知（合并队列暂停、磁盘不足、主分支变红）只发给 supervisor，它不可达时发给协调者。用户答复类的来源通知只配给协调者。规则见 README「欠账 Stop 守卫」。
+- 可达的意思是：角色解析到的会话已登记，并且能在 `socket_probe_s`（默认 0.5 秒）内连上它的收件 socket。守卫按会话 id 探测和比较，负责人记成角色名或会话 id 结果相同。supervisor 不可达时，上述项和通知归 `fallback_role`（协调者）；发给 supervisor 失败的消息，在同一轮改发给协调者。没有 supervisor 时，工作回到协调者，不会丢。
+- 全局通知按 `notice_recipients` 分发。不配置时表由 `fallback_role` 和 `routine_role` 生成：`HOLD` 和周用量停止发给协调者，supervisor 可达时也发给它；其余通知（合并队列暂停、磁盘不足、主分支变红）只发给 supervisor，它不可达时发给协调者。配置了非空表时它整个替换默认表。用户答复类的来源通知只配给协调者。规则见 README「欠账 Stop 守卫」。
 - 守卫为某个运行唤醒或拒绝的会话，也可以收取这个运行、记录它的交接（`local-agents-run.py report`、`handoff`）。协调者把自己名下的运行交给 supervisor 收取时，先记录交接，再发消息。
+- supervisor 不可达时，守卫把例行运行路由给协调者；这时 supervisor 不是这个运行的 owner，就不能收取它。协调者用 `local-agents-run.py handoff <任务> --to supervisor` 记录交接后，supervisor 才能收取。
+- 为 PR 工作派出的后台 Agent，提示词第一行写 `Work-PR: owner/name#N`；守卫只认这种开头的声明行作为工作在途的证据。
 
 ### board tick 的交接顺序
 
-1. 迁移：已安装的 `lanes.json` 和 `work-owed/config.json` 都不会随示例更新（安装命令用 `cp -n`）。先把示例里 supervisor 的 `crons` 和 merge-queue 监控合并进本地 `LANES_JSON`，确认 `lane-start.py supervisor` 打印出 board tick；再在本地 `config.json` 里把 `routing.dispatch.default` 改成 `supervisor`（旧配置写的是 `coordinator`，代码默认值盖不过它），并核对 `notice_recipients`（缺这一项时用代码默认值，与示例相同）。两步都完成后才退役旧的 tick。
+1. 迁移：已安装的 `lanes.json` 和 `work-owed/config.json` 都不会随示例更新（安装命令用 `cp -n`）。先把示例里 supervisor 的 `crons` 和 merge-queue 监控合并进本地 `LANES_JSON`，确认 `lane-start.py supervisor` 打印出 board tick；再在本地 `config.json` 里删除 `routing.dispatch`，或把它的 `default` 改成 `supervisor`（旧配置写的是 `coordinator`，代码默认值盖不过它），并且不设 `notice_recipients`（不设或为空表时用两个角色生成的默认表）。两步都完成后才退役旧的 tick。
 2. supervisor 按启动说明设好 tick，把 cron id 发给协调者。
 3. 协调者收到 cron id 后删除自己的 tick。定时任务只属于创建它的会话，别的会话无法确认它是否存在，所以 tick 不自行删除，交接按上面的顺序完成。
 4. 收尾时协调者先建 `HOLD-DISPATCH`。tick 在它存在时不派新活，只收取和汇报。
