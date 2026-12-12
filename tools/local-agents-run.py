@@ -1418,9 +1418,15 @@ def _routed_session(task: str, tdir: str, meta: Cfg) -> str:
         spec = importlib.util.spec_from_file_location("work_owed_guard_owner", p)
         g = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(g)  # type: ignore[union-attr]
-        rep, _ = g._fresh_report(time.time())
-        item = next((i for i in (rep or {}).get("items") or [] if isinstance(i, dict) and i.get("id") == "run:" + task),
-                    {"id": "run:" + task, "kind": "run", "task": task, "branch": meta.get("branch") or ""})
+        rep, at = g._fresh_report(time.time())
+        item = {"id": "run:" + task, "kind": "run", "task": task, "branch": meta.get("branch") or ""}
+        listed = next((i for i in (rep or {}).get("items") or [] if isinstance(i, dict) and i.get("id") == item["id"]), None)
+        try:  # the listed item is this run instance only if the run started before the report and its task and branch match
+            born = calendar.timegm(time.strptime(meta["started"], "%Y-%m-%dT%H:%M:%SZ"))
+        except (KeyError, TypeError, ValueError):
+            born = None
+        if listed and born is not None and born < at and listed.get("task") == task and (listed.get("branch") or "") == item["branch"]:
+            item = listed
         same = os.path.realpath(g._run_dir(item) or "/nonexistent") == os.path.realpath(tdir)
         return g.owner_session(item) if same else ""
     except Exception:  # noqa: BLE001 - no routed session only narrows who may act

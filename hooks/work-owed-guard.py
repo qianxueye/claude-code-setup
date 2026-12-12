@@ -262,17 +262,16 @@ def _started_since(path, at):
     return t >= at
 
 
-def _claim(item, roles):
-    """Owner named by CLAIMED: its whole first line when that is a registered role or a session id, else the first word."""
+def _claim(item):
+    """Owner named by CLAIMED: its whole first line, as handoff writes it and effective_owner reads it."""
     d = _run_dir(item)
     if not d:
         return ""
     try:
         with open(os.path.join(d, "CLAIMED")) as fh:
-            line = fh.readline().strip()
+            return fh.readline().strip()
     except (OSError, ValueError):
         return ""
-    return line if _session_of(line, roles) else (line.split() or [""])[0]
 
 
 def _run_meta(item):
@@ -307,7 +306,7 @@ def owner_of(item):
     recorded = raw if isinstance(entry, dict) and entry.get("session") else raw.strip()
     routine = _session_of(c["routine_role"], roles) if c["routine_role"] else ""
     # A claim is the recorded hand-off and stands alone (a gone recipient takes the fallback); without one the run-meta owner is next.
-    for label in (_claim(item, roles) or recorded, item.get("owner_hint"), item.get("owner_fallback"), _route(item.get("kind"), key)):
+    for label in (_claim(item) or recorded, item.get("owner_hint"), item.get("owner_fallback"), _route(item.get("kind"), key)):
         sid = _session_of(label, roles)
         if label and sid and sid in live and (sid != routine or _reach(sid)):
             return label
@@ -354,10 +353,22 @@ def _wave_exempt(branch, now=None):
 _DISPATCH = {}
 
 
+def _unreadable(p):
+    """True when p exists but cannot be read as a JSON object."""
+    try:
+        with open(p) as fh:
+            return not isinstance(json.load(fh), dict)
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+
+
 def _dispatch_item(now):
     """(item, unknown): a "dispatch" item when owed() reports free slots and ready items past dispatch_wake_idle_min, else None.
 
-    unknown is True when the dispatch guard failed; no item is None when the guard is missing or no dispatch was ever recorded."""
+    unknown is True when the dispatch guard failed or its STATE file exists but cannot be read; no item is None when the guard
+    is missing or no dispatch was ever recorded."""
     c = cfg()
     p = c["dispatch_guard"] or os.path.join(HERE, "dispatch-stop-guard.py")
     if not os.path.isfile(p):
@@ -368,6 +379,10 @@ def _dispatch_item(now):
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             _DISPATCH[p] = mod
+        st = getattr(_DISPATCH[p], "STATE", None)
+        if isinstance(st, str) and _unreadable(st):  # owed() would read it as "never dispatched"
+            _log("dispatch state %s unreadable; dispatch key kept, no dispatch wake this pass" % st)
+            return None, True
         o = _DISPATCH[p].owed(now, c["dispatch_wake_idle_min"])
     except Exception as e:  # noqa: BLE001 - a broken dispatch guard must not stop the work-owed wake
         _log("dispatch guard failed (%r); no dispatch wake this pass" % e)
@@ -433,6 +448,7 @@ def moved(item, at):
 
 ENDED_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 QUALIFIED = re.compile(r"([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9_.-]{1,100})#([0-9]{1,9})")
+PR_PATH = re.compile(r"/([^/]+)/([^/]+)/pull/([0-9]{1,9})(?:/[A-Za-z0-9_-]+)*/?")  # trailing segments exclude "." and ".."
 
 
 def declared_prs(prompt):
@@ -449,9 +465,8 @@ def declared_prs(prompt):
             if tok.lower().startswith(("http://", "https://")):
                 try:
                     u = urlsplit(tok)
-                    p = u.path.split("/")
-                    if u.hostname in hosts and len(p) >= 5 and p[3] == "pull":
-                        m = QUALIFIED.fullmatch("%s/%s#%s" % (p[1], p[2], p[4]))
+                    pm = PR_PATH.fullmatch(u.path) if u.hostname in hosts else None
+                    m = QUALIFIED.fullmatch("%s/%s#%s" % pm.groups()) if pm else None
                 except ValueError:
                     m = None
             else:
@@ -543,6 +558,8 @@ def _agent_launches(transcript, deadline, cache):
     d = os.path.join(os.path.splitext(transcript)[0], "subagents")
     if d not in cache:
         cache[d] = {}
+        if time.time() >= deadline:
+            return cache[d]
         with contextlib.suppress(OSError):
             for n in os.listdir(d):
                 if time.time() >= deadline:
@@ -560,9 +577,11 @@ def _mtime(entry):
         return 0
 
 
-def _ended(d, ids):
+def _ended(d, ids, deadline):
     """True when an end marker for one of ids exists or cannot be ruled out: only FileNotFoundError means no marker."""
     for i in ids:
+        if time.time() >= deadline:
+            return True
         try:
             os.stat(os.path.join(d, i))
             return True
@@ -605,14 +624,15 @@ def _flights(now, deadline):
         tid = n[:-5] if n.endswith(".json") else ""  # skips _save's leftover .tmp.<pid> files
         x = _load(os.path.join(d, n), None) if tid and ENDED_ID.fullmatch(tid) else None
         try:
-            if not (isinstance(x, dict) and x.get("tid") == tid and now - float(x["at"]) < cfg()["in_flight_max_min"] * 60):
-                continue
+            if not (isinstance(x, dict) and x.get("tid") == tid and isinstance(x.get("refs"), list)
+                    and now - float(x["at"]) < cfg()["in_flight_max_min"] * 60):
+                continue  # a malformed record is skipped; _prune_markers removes it by age
         except (KeyError, TypeError, ValueError):
             continue
         aid = _agent_launches(str(x.get("transcript") or ""), deadline, cache).get(tid)
-        if not aid or _ended(ended, [i for i in (tid, aid) if ENDED_ID.fullmatch(i)]):
+        if not aid or _ended(ended, [i for i in (tid, aid) if ENDED_ID.fullmatch(i)], deadline):
             continue
-        refs = [r for r in x.get("refs") or [] if isinstance(r, list) and len(r) == 2 and isinstance(r[0], str) and isinstance(r[1], int)]
+        refs = [r for r in x["refs"] if isinstance(r, list) and len(r) == 2 and isinstance(r[0], str) and isinstance(r[1], int)]
         for repo in {r[0] for r in refs}:
             out.append((repo, {r[1] for r in refs if r[0] == repo}, "", "agent %s" % tid))
     return out
@@ -891,10 +911,10 @@ def _wake(now, ws):
     woken = ws["woken"] = {sid: led for sid, led in woken.items() if led}
     for sid, items in sorted(by_sid.items()):
         led = woken.get(sid) or {}
-        first = [i for i in items if due(led, _wake_key(i), now)]
-        if not first:
+        if not any(due(led, _wake_key(i), now) for i in items):
             continue
-        shown = (first + [i for i in items if not due(led, _wake_key(i), now)])[:SHOWN]
+        # Never-sent items first, then the longest unsent, so a cut at SHOWN rotates instead of starving the tail.
+        shown = sorted(items, key=lambda i: led.get(_wake_key(i), float("-inf")))[:SHOWN]
         keys = [_wake_key(i) for i in shown]  # only the keys the message names are stamped
         got = deliver(sid, ",".join(keys), "Work owed by this session: %s. Act on each now." % _items_text(shown), "")
         for x in {got, sid} if got else ():  # the owner's ledger too, so a fallback delivery is not repeated every pass
