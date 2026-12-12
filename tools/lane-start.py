@@ -21,6 +21,9 @@ def brief(role, doc):
     mons = r.get("monitors") or []
     out.append("Monitors: " + ("none" + (" (%s)" % r["note"] if r.get("note") else "") if not mons else ""))
     out += ["- %s (Monitor, %d min, re-arm %s): %s" % (m["name"], m["timeout_min"], m["rearm"], m["command"]) for m in mons]
+    crons = r.get("crons") or []
+    out.append("Crons:" + (" none" if not crons else ""))
+    out += ["- %s (every %d min): %s" % (c["name"], c["every_min"], c["prompt"]) for c in crons]
     return "\n".join(out)
 
 
