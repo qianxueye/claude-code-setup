@@ -428,11 +428,11 @@ def pr_refs(text):
 
 
 def _agent_repo(lines):
-    """The one repository whose repo_markers (or owner/name) a prompt line names; "" when none or several."""
-    hits = set()
+    """The one repository whose repo_markers text or whole owner/name a prompt line names; "" when none or several."""
+    hits, text = set(), "\n".join(lines).casefold()
     for slug, marks in (cfg()["repo_markers"] or {}).items():
-        texts = [slug] + [m for x in (marks or []) for m in {x, os.path.expanduser(x)}]
-        if any(t.casefold() in l.casefold() for l in lines for t in texts if t):
+        paths = {m for x in (marks or []) if x for m in (x, os.path.expanduser(x))}
+        if re.search(r"(?<![\w.-])%s(?![\w.-])" % re.escape(slug.casefold()), text) or any(m.casefold() in text for m in paths):
             hits.add(slug.lower())
     return hits.pop() if len(hits) == 1 else ""
 
