@@ -41,7 +41,7 @@ DEFAULTS = {
     "error_refusal": True,  # a gate exception refuses once per turn for an armed registered session instead of releasing
     "dispatch_guard": "",  # dispatch Stop guard whose owed() the waker reads; default: dispatch-stop-guard.py next to this hook
     "dispatch_wake_idle_min": 20,  # minutes without any dispatch, with free slots and ready items, before the dispatch owner is woken
-    "notice_recipients": {},  # notice key ("hold", "week", "src:<key>", "*" for the rest) -> roles; see recipients()
+    "notice_recipients": {"hold": ["coordinator", "supervisor"], "week": ["coordinator", "supervisor"], "*": ["supervisor"]},  # notice key ("hold", "week", "src:<key>", "*" for the rest) -> roles; see recipients()
     "socket_probe_s": 0.5,  # connect timeout of the reachable() inbox probe
     "rdispatch_runs": "",  # rdispatch runs directory read for in-flight evidence; empty disables
     "rdispatch_repos": {},  # rdispatch spec.repo key -> "owner/name"; an unmapped run is no evidence
@@ -299,7 +299,7 @@ def owner_of(item):
     # A claim is the recorded hand-off and stands alone (a gone recipient takes the fallback); without one the run-meta owner is next.
     for label in (_claim(item) or recorded, item.get("owner_hint"), item.get("owner_fallback"), _route(item.get("kind"), key)):
         sid = _session_of(label, roles)
-        if label and sid and sid in live:
+        if label and sid and sid in live and (label != cfg()["routine_role"] or reachable(label)):
             return label
     return _routine_fallback()
 
@@ -427,14 +427,26 @@ def pr_refs(text):
     return sorted({int(n) for n in re.findall(r"(?<![A-Za-z0-9_&/])#(\d{%d,%d})(?![A-Za-z0-9_])" % (lo, hi), text)})
 
 
-def _agent_repo(lines):
-    """The one repository whose repo_markers text or whole owner/name a prompt line names; "" when none or several."""
-    hits, text = set(), "\n".join(lines).casefold()
+def _line_repos(line):
+    """Repositories one prompt line names: a whole owner/name (in a URL only right after github.com/) or a repo_markers path
+    followed by a path separator or a non-path character, so /srv/app does not match /srv/app-tools."""
+    hits, text = set(), line.casefold()
     for slug, marks in (cfg()["repo_markers"] or {}).items():
-        paths = {m for x in (marks or []) if x for m in (x, os.path.expanduser(x))}
-        if re.search(r"(?<![\w.-])%s(?![\w.-])" % re.escape(slug.casefold()), text) or any(m.casefold() in text for m in paths):
+        pats = [r"(?:(?<![\w./-])|(?<=github\.com/))%s(?![\w.-])" % re.escape(slug.casefold())]
+        for m in {m.casefold().rstrip("/") for x in (marks or []) if x for m in (x, os.path.expanduser(x))} - {""}:
+            pats.append(("" if m[0] in "/~" else r"(?<![\w.-])") + re.escape(m) + r"(?![\w.-])")
+        if any(re.search(p, text) for p in pats):
             hits.add(slug.lower())
-    return hits.pop() if len(hits) == 1 else ""
+    return hits
+
+
+def agent_target(lines):
+    """(repo, PRs) of an Agent prompt: the one repository its lines name and the #N refs on the lines that name it; ("", []) otherwise."""
+    named = [(l, _line_repos(l)) for l in lines]
+    repos = set().union(*(h for _, h in named))
+    if len(repos) != 1:
+        return "", []
+    return repos.pop(), pr_refs("\n".join(l for l, h in named if h))
 
 
 ENDED_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -461,7 +473,9 @@ def _journal_prune(now):
             return
         try:
             with open(_journal(), "rb") as fh:
-                lines = fh.read().decode("utf-8").splitlines(keepends=True)
+                raw = fh.read()
+            raw.decode("utf-8")
+            lines = raw.splitlines(keepends=True)  # bytes split on \n and \r only, both escaped in JSON; str would split on U+2028 too
         except FileNotFoundError:
             lines = []
         except (OSError, UnicodeDecodeError) as e:
@@ -470,7 +484,7 @@ def _journal_prune(now):
         keep = [l for l in lines if _journal_entry(l, now)]
         if len(keep) < len(lines):
             tmp = "%s.tmp.%d" % (_journal(), os.getpid())
-            with open(tmp, "w") as fh:
+            with open(tmp, "wb") as fh:
                 fh.writelines(keep)
             os.replace(tmp, _journal())
         d = path("agent-ended")
@@ -491,12 +505,12 @@ def note_agent(payload, now=None):
         return
     marker = cfg()["agent_skip_marker"]
     lines = [l for l in str(ti.get("prompt") or "").splitlines() if not (marker and marker in l)]
-    prs, repo = pr_refs("\n".join(lines)), _agent_repo(lines)
+    repo, prs = agent_target(lines)
     if not prs or not repo:
         return
     _journal_prune(now)
     line = (json.dumps({"at": now, "tid": tid, "repo": repo, "prs": prs, "desc": str(ti.get("description") or "")[:200],
-                        "transcript": payload.get("transcript_path") or ""}, ensure_ascii=False) + "\n").encode()
+                        "transcript": payload.get("transcript_path") or ""}) + "\n").encode()
     with open(_journal() + ".lock", "a") as lk:
         if not _lock_within(lk, cfg()["journal_lock_s"], fcntl.LOCK_SH):
             _log("agent journal lock busy; appending without it")
@@ -579,6 +593,19 @@ def _mtime(entry):
         return 0
 
 
+def _ended(d, ids):
+    """True when an end marker for one of ids exists or cannot be ruled out: only FileNotFoundError means no marker."""
+    for i in ids:
+        try:
+            os.stat(os.path.join(d, i))
+            return True
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+    return False
+
+
 def _flights(now, deadline):
     """Running work as (repo, PRs, branch, evidence): rdispatch runs newest first, then launched, unended Agent dispatches.
 
@@ -608,7 +635,7 @@ def _flights(now, deadline):
         if not (isinstance(tid, str) and ENDED_ID.match(tid) and isinstance(x.get("repo"), str) and x["repo"] and isinstance(prs, list)):
             continue
         aid = _agent_launches(str(x.get("transcript") or ""), deadline, cache).get(tid)
-        if aid and not any(os.path.exists(os.path.join(ended, i)) for i in (tid, aid) if ENDED_ID.match(i)):
+        if aid and not _ended(ended, [i for i in (tid, aid) if ENDED_ID.match(i)]):
             out.append((x["repo"].lower(), {p for p in prs if isinstance(p, int)}, "", "agent %s" % tid))
     return out
 
@@ -847,10 +874,15 @@ def _wake(now, ws):
     old = ws.get("global_woken") if isinstance(ws.get("global_woken"), dict) else {}
     gw = ws["global_woken"] = {k: v for k, v in old.items() if isinstance(v, dict) and (
         k in notices or k in unknown or (rep is None and k.startswith("src:")))}
-    pending = {}
+    pending, unsent = {}, []
     for k in sorted(notices):
-        for sid in {_session_of(r, roles) for r in recipients(k)} - set(gw.get(k) or {}) - {""}:
+        sids = {_session_of(r, roles) for r in recipients(k)}
+        if "" in sids:
+            unsent.append(k)
+        for sid in sids - set(gw.get(k) or {}) - {""}:
             pending.setdefault(sid, []).append(k)
+    if unsent:
+        _log("global notice not sent: no session registered for %s (keys %s)" % (c["fallback_role"], ",".join(unsent)))
     for sid in sorted(set(pending) - {fb}) + [fb]:  # fallback_role last, so keys a failed routine send moved to it join its message
         new = list(dict.fromkeys(k for k in pending.get(sid) or [] if sid not in (gw.get(k) or {})))
         if new and send(sid, ",".join(new), "; ".join(notices[k] for k in new), "-global"):

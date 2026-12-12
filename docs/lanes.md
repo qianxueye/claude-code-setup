@@ -137,7 +137,7 @@
 
 ### board tick 的交接顺序
 
-1. 迁移：已安装的 `lanes.json` 不会随示例更新。先把示例里 supervisor 的 `crons` 和 merge-queue 监控合并进本地 `LANES_JSON`，确认 `lane-start.py supervisor` 打印出 board tick，然后才退役旧的 tick。
+1. 迁移：已安装的 `lanes.json` 和 `work-owed/config.json` 都不会随示例更新（安装命令用 `cp -n`）。先把示例里 supervisor 的 `crons` 和 merge-queue 监控合并进本地 `LANES_JSON`，确认 `lane-start.py supervisor` 打印出 board tick；再在本地 `config.json` 里把 `routing.dispatch.default` 改成 `supervisor`（旧配置写的是 `coordinator`，代码默认值盖不过它），并核对 `notice_recipients`（缺这一项时用代码默认值，与示例相同）。两步都完成后才退役旧的 tick。
 2. supervisor 按启动说明设好 tick，把 cron id 发给协调者。
 3. 协调者收到 cron id 后删除自己的 tick。定时任务只属于创建它的会话，别的会话无法确认它是否存在，所以 tick 不自行删除，交接按上面的顺序完成。
 4. 收尾时协调者先建 `HOLD-DISPATCH`。tick 在它存在时不派新活，只收取和汇报。
