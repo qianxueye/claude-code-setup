@@ -13,6 +13,8 @@ While the board has ready items, every free worker slot is filled. Backlog (fini
 
 ## Each tick (schedule, waker message, Stop-guard block, or "dispatch now" event)
 
+The supervisor runs this loop: it arms the board tick (the cron in its `lane-start.py` brief), collects, launches runs from coordinator-stored specs and owns the queue lines whose next step is collect, push, land or wait. The coordinator keeps decisions and designs and is woken only by the user, its design seats and supervisor escalations.
+
 1. **Read live state:**
    - the stale-work watch report (JSON written by a scheduled watch);
    - the launcher's run status (`local-agents-run.py status`);

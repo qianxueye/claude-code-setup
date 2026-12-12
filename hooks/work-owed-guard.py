@@ -26,6 +26,7 @@ DEFAULTS = {
     "runs_dir": "",  # one directory per run: run-meta.json, CLAIMED, RETIRED, STOPPED
     "source": "",  # path of a work-source module; default: tools/work_sources/gh_queue.py next to this hook
     "fallback_role": "coordinator",
+    "routine_role": "supervisor",  # routine items and global notices go here while it has a live session, else to fallback_role
     "routing": {},  # kind -> {"rules": [{"match": [text], "role": r}], "default": r}
     "refusal_cap": 3,  # refusals per turn (a stop_hook_active chain) before the stop ends and the items escalate
     "stop_budget_s": 20,  # total time one stop may spend verifying items; keep it under the hook timeout
@@ -39,6 +40,9 @@ DEFAULTS = {
     "error_refusal": True,  # a gate exception refuses once per turn for an armed registered session instead of releasing
     "dispatch_guard": "",  # dispatch Stop guard whose owed() the waker reads; default: dispatch-stop-guard.py next to this hook
     "dispatch_wake_idle_min": 20,  # minutes without any dispatch, with free slots and ready items, before the dispatch owner is woken
+    "in_flight_max_min": 90,  # minutes a background Agent dispatch that named a PR counts as that PR's work in flight
+    "agent_skip_marker": "no-attach",  # an Agent prompt line containing this names no PR for the in-flight check
+    "rdispatch_runs": "~/.claude/tools/remote-dispatch/runs",  # rdispatch run states read for live runs; empty disables
 }
 SESSION_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _SOURCE = []
@@ -49,7 +53,7 @@ def cfg():
     path = os.environ.get("WORK_OWED_CONFIG") or os.path.join(DEFAULTS["state_dir"], "config.json")
     doc = _load(path, {})
     out = dict(DEFAULTS, **(doc if isinstance(doc, dict) else {}))
-    for k in ("state_dir", "report", "runs_dir", "source", "dispatch_guard"):
+    for k in ("state_dir", "report", "runs_dir", "source", "dispatch_guard", "rdispatch_runs"):
         out[k] = os.path.expanduser(out[k])
     out["report"] = out["report"] or os.path.join(out["state_dir"], "report.json")
     return out
@@ -243,6 +247,13 @@ def _route(kind, key):
     return spec.get("default", "")
 
 
+def _routine_fallback(roles=None, live=None):
+    """routine_role while it has a live session, else fallback_role."""
+    roles = _roles() if roles is None else roles
+    sid = _session_of(cfg()["routine_role"], roles)
+    return cfg()["routine_role"] if sid and sid in (live_sessions() if live is None else live) else cfg()["fallback_role"]
+
+
 def owner_of(item):
     """The single owner (a role or a session id) of one item; an owner with no live session falls to fallback_role.
 
@@ -261,7 +272,7 @@ def owner_of(item):
         sid = _session_of(label, roles)
         if label and sid and sid in live:
             return label
-    return fallback
+    return _routine_fallback(roles, live)
 
 
 def owner_session(item):
@@ -381,6 +392,121 @@ def moved(item, at):
     return kind == "pr" and _run_started_on(item, at)
 
 
+def note_agent(payload, now=None):
+    """PreToolUse Agent hook: record a background dispatch and the PRs (#N) its prompt names off agent_skip_marker lines."""
+    ti, now = payload.get("tool_input") or {}, now or time.time()
+    if payload.get("agent_id") or str(ti.get("run_in_background")).lower() != "true":
+        return
+    marker = cfg()["agent_skip_marker"]
+    text = "\n".join(l for l in str(ti.get("prompt") or "").splitlines() if not (marker and marker in l))
+    prs = sorted(set(int(n) for n in re.findall(r"(?<![\w&/])#(\d{1,6})(?!\w)", text)))
+    if prs:
+        _agent_log(now, {"at": now, "tid": payload.get("tool_use_id") or "", "desc": str(ti.get("description") or "")[:200],
+                         "transcript": payload.get("transcript_path") or "", "prs": prs})
+
+
+def note_agent_stop(payload, now=None):
+    """SubagentStop hook: mark the dispatch whose tool use launched this subagent as ended (its meta file names the tool use)."""
+    t = payload.get("agent_transcript_path") or ""
+    tid = (_load(os.path.splitext(t)[0] + ".meta.json", {}) or {}).get("toolUseId") if t else None
+    if tid:
+        now = now or time.time()
+        _agent_log(now, {"at": now, "ended": tid})
+
+
+def _agent_log(now, ent):
+    """Append one line to agent-prs.jsonl under its lock, dropping lines older than in_flight_max_min."""
+    with _locked("agent-prs") as got:
+        if not got:
+            return
+        try:
+            with open(path("agent-prs.jsonl")) as fh:
+                keep = [l for l in fh if _agent_entry(l, now)]
+        except OSError:
+            keep = []
+        tmp = "%s.tmp.%d" % (path("agent-prs.jsonl"), os.getpid())
+        with open(tmp, "w") as fh:
+            fh.writelines(keep + [json.dumps(ent) + "\n"])
+        os.replace(tmp, path("agent-prs.jsonl"))
+
+
+def _agent_entry(line, now):
+    try:
+        e = json.loads(line)
+        return e if now - float(e["at"]) < cfg()["in_flight_max_min"] * 60 else None
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def _agent_launched(e):
+    """True when a subagent meta file written after the dispatch names its tool use (it launched)."""
+    d = os.path.join(os.path.splitext(e.get("transcript") or "")[0], "subagents")
+    try:
+        names = [n for n in os.listdir(d) if n.startswith("agent-") and n.endswith(".meta.json")]
+    except OSError:
+        return False
+    for n in names:
+        p = os.path.join(d, n)
+        try:
+            if os.stat(p).st_mtime < float(e["at"]) - 60:
+                continue
+        except OSError:
+            continue
+        meta = _load(p, {}) or {}
+        if (meta.get("toolUseId") == e["tid"]) if e.get("tid") else (meta.get("description") == e.get("desc")):
+            return True
+    return False
+
+
+def _work_in_flight(now):
+    """[(PR numbers or None, branch, task, evidence)] for live rdispatch runs and open background Agent dispatches."""
+    out, runs = [], cfg()["rdispatch_runs"]
+    try:
+        names = os.listdir(runs) if runs else []
+    except OSError:
+        names = []
+    for n in names:
+        st = _load(os.path.join(runs, n, "state.json"), None)
+        if not isinstance(st, dict) or st.get("status") != "running":
+            continue
+        try:
+            os.kill(int(st["pid"]), 0)  # the liveness rule of rdispatch.py pid_alive
+        except PermissionError:
+            pass
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        sp = st.get("spec") if isinstance(st.get("spec"), dict) else {}
+        dest = re.fullmatch(r"#(\d+)", str(sp.get("dest") or ""))
+        out.append(({int(dest.group(1))} if dest else None, str(sp.get("branch") or ""), str(st.get("task") or ""), "rdispatch " + n))
+    try:
+        with open(path("agent-prs.jsonl")) as fh:
+            entries = [e for e in (_agent_entry(l, now) for l in fh) if e]
+    except OSError:
+        entries = []
+    ended = {e["ended"] for e in entries if e.get("ended")}
+    for e in entries:
+        if e.get("prs") and e.get("tid") not in ended and _agent_launched(e):
+            out.append((set(e["prs"]), "", "", "agent dispatch %s" % (e.get("tid") or e.get("desc"))))
+    return out
+
+
+def in_flight(item, now, cache):
+    """Structured evidence that a pr item's work is running, "" when none; a read failure is no evidence."""
+    if item.get("kind") != "pr" or not item.get("pr"):
+        return ""
+    try:
+        if "flight" not in cache:
+            cache["flight"] = _work_in_flight(now)
+        n, head = int(item["pr"]), item.get("branch") or ""
+        for prs, branch, task, ev in cache["flight"]:
+            if ((prs and n in prs) or re.match(r"(?:pr)?%d(?:-|$)" % n, task)
+                    or (branch and (branch == head or branch.startswith("land/%d-" % n)))):
+                return ev
+    except Exception as e:
+        record_error("in-flight", e)
+    return ""
+
+
 def owned_items(sid, now):
     """Overdue items of a fresh report whose owner resolves to this session and that have not moved since."""
     rep, at = _fresh_report(now)
@@ -402,7 +528,14 @@ def owned_items(sid, now):
             record_error("moved", e)
             unverified = True
         out.append(dict(i, unverified=True) if unverified else i)
-    return out
+    cache, kept = {}, []
+    for i in out:
+        ev = in_flight(i, now, cache)
+        if ev:
+            _log("in-flight item=%s (%s); not refused" % (i["id"], ev))
+        else:
+            kept.append(i)
+    return kept
 
 
 def item_state_path(item_id):
@@ -554,7 +687,7 @@ def _wake(now, ws):
 
     rep, _at = _fresh_report(now)
     (notices, unknown), gseen = global_notices(rep), ws.setdefault("global_woken", {})
-    fb = _session_of(c["fallback_role"], _roles())
+    fb = _session_of(_routine_fallback(), _roles())
     if fb:
         # A notice that clears is sent again when it returns; an unreadable input (or no fresh report) keeps its key.
         done = [k for k in gseen.get(fb) or [] if k in notices or k in unknown or (rep is None and k.startswith("src:"))]
@@ -564,8 +697,9 @@ def _wake(now, ws):
         gseen[fb] = done
     by_sid = {}
     if not os.path.exists(path("HOLD")):
+        cache = {}
         for i in (rep or {}).get("items") or []:
-            if _owed_item(i):
+            if _owed_item(i) and not in_flight(i, now, cache):
                 by_sid.setdefault(owner_session(i), []).append(i)
         d = _dispatch_item(now)
         if d:
@@ -590,6 +724,12 @@ def _wake(now, ws):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--role"] and len(sys.argv) == 3:
         print(register_role(sys.argv[2]))
+        sys.exit(0)
+    if sys.argv[1:2] in (["--agent-dispatch"], ["--agent-stop"]):
+        try:
+            (note_agent if sys.argv[1] == "--agent-dispatch" else note_agent_stop)(json.load(sys.stdin))
+        except Exception as e:  # a recording failure only means no in-flight evidence
+            record_error(sys.argv[1], e)
         sys.exit(0)
     reason = stop_reason(json.load(sys.stdin))
     if reason:

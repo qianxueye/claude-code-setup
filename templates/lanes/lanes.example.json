@@ -14,7 +14,8 @@
       "start every lane from `lane-start.py <role>`; the marker line re-registers the role, overwriting the old session id in roles.json",
       "turn Remote Control back on for the sessions you follow from another device",
       "re-enable claude.ai catalog plugins and skills the lanes use; local ~/.claude hooks, tools and state need nothing",
-      "artifacts published under the old account stay there; republish any a lane still needs"
+      "artifacts published under the old account stay there; republish any a lane still needs",
+      "start the coordinator and the supervisor from lane-start.py; the supervisor arms its monitors and crons; the coordinator reads its state record"
     ]
   },
   "roles": {
@@ -22,24 +23,28 @@
       "model": "opus",
       "effort": "high",
       "duties": [
-        "dispatch to lanes and report to the user",
-        "records, rulings and user questions",
+        "design and judgment only: store design results as records, write the run spec, decide scope, write rulings, ask the user, write redesign and gate-only records",
+        "hand every launch and collection to the supervisor by one message carrying the record id and the spec path",
         "start and replace lanes only from lane-start.py"
       ],
       "escalates": [
         "user decisions"
       ],
       "monitors": [],
-      "note": "arms no monitors; the supervisor owns them"
+      "note": "arms no monitors and no crons; wakes only on the user, its own design seats and supervisor escalations"
     },
     "supervisor": {
       "model": "sonnet",
       "effort": "medium",
       "duties": [
+        "arm the board tick (crons below)",
         "own the merge-queue and work-owed-watch monitors",
-        "collect, retire and route ended runs",
+        "collect, retire and route ended runs; collect every ended run through a typed subagent",
         "triage a batch gate failure: culprit with evidence, mark it draft, lift the pause",
-        "route free executor slots"
+        "route free executor slots",
+        "launch runs from coordinator-stored specs in a background Bash call and collect them through typed subagents",
+        "own queue lines whose next step is collect, push, land or wait (owner=supervisor)",
+        "escalate by one message carrying a record id and one line"
       ],
       "escalates": [
         "redesigns",
@@ -54,6 +59,13 @@
           "timeout_min": 30,
           "rearm": "at expiry",
           "command": "tail -n 0 -F ~/.claude/tools/work-owed-watch.log | grep -E --line-buffered 'dispatch now|dispatch owed|could not wake|uncollected|ended|stale|Traceback|Error' | awk '{print substr($0,1,220); fflush()}'"
+        }
+      ],
+      "crons": [
+        {
+          "name": "board tick",
+          "every_min": 20,
+          "prompt": "Board tick (role marker: supervisor; default every 20 min, plain configuration). Load skill board-coordinator. Read the stale-work report, collect every ended executor run through a typed subagent, fill free executor slots from ready items, answer owed items, and re-arm the merge-queue Monitor if it expired. Report only changes."
         }
       ]
     },
