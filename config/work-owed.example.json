@@ -20,6 +20,9 @@
   "error_refusal": true,
   "dispatch_guard": "",
   "dispatch_wake_idle_min": 20,
+  "in_flight_max_min": 90,
+  "agent_skip_marker": "no-attach",
+  "rdispatch_runs": "~/.claude/tools/remote-dispatch/runs",
   "gh_queue": {
     "repo": "your-account/your-repo",
     "clone": "~/src/your-repo",
