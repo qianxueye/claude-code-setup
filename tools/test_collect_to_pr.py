@@ -39,9 +39,9 @@ class Env(unittest.TestCase):
         self.list_json = t + "/list.json"
         open(self.list_json, "w").write("[]")
         self.cfg = t + "/cfg.json"
-        open(self.cfg, "w").write(json.dumps({"*": {"pr_text_chinese": True}, "demo": {"queue_record": "task-queue-test"}, "plain": {}}))
+        open(self.cfg, "w").write(json.dumps({"*": {"pr_text_chinese": True, "pr_budget": {"min_lines": 0}}, "demo": {"queue_record": "task-queue-test"}, "plain": {}}))
         self.stub("gh", 'echo "gh $*" >> "$LOG"\n'
-                  'case "$1 $2" in "pr view") cat "$PRJSON";; "pr create") cat >"$LOG.body"; echo https://example.test/o/r/pull/77;; "pr list") case "$*" in *--head*) cat "$LISTJSON";; *) cat "$OPENJSON";; esac;; esac')
+                  'case "$1 $2" in "pr view") cat "$PRJSON";; "pr create") cat >"$LOG.body"; echo https://example.test/o/r/pull/77;; "pr list") case "$*" in *--head*) cat "$LISTJSON";; *--search*) echo "[]";; *) cat "$OPENJSON";; esac;; esac')
         self.stub("node-check", 'echo "node $*" >> "$LOG"')
         self.stub("local-agents-run", 'echo "codex $*" >> "$LOG"')
         self.open_json = t + "/open.json"

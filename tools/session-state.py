@@ -178,6 +178,9 @@ def _queue_lines(c, b, role):
     parser = os.path.join(HERE, c.get("queue_parser") or "")
     if not c.get("queue_record") or not c.get("queue_parser") or not os.path.isfile(parser):
         return []
+    body = get_record(c["queue_record"], b.left())["data"]["body"]
+    mod = _load_module("queue_parser", parser)
+    return [i for i in mod.parse_queue(body)["items"] if i["mark"] == "run" and i.get("owner") == role]
 
 
 def _cache(c):
@@ -246,9 +249,6 @@ def _drift(body, wrote, c):
                 m = max(marks, key=lambda x: _utc(x.get("at")))
                 drift.append("drift: item %d #%d verdict %s on %s at %s after the item" % (n, num, m.get("verdict"), cur[:7], m.get("at")))
     return drift, (["drift: skipped items %s (set after the GitHub cache)" % ",".join(map(str, skipped))] if skipped else [])
-    body = get_record(c["queue_record"], b.left())["data"]["body"]
-    mod = _load_module("queue_parser", parser)
-    return [i for i in mod.parse_queue(body)["items"] if i["mark"] == "run" and i.get("owner") == role]
 
 
 def _compute(rid, c, b):
@@ -276,7 +276,7 @@ def _compute(rid, c, b):
         return dirt[br]
 
     for r in mine:
-        if (r.get("status") in ("running", "setup") or not r.get("acked")) and not named(r):
+        if r.get("owner") in (me, os.environ.get("CLAUDE_CODE_SESSION_ID")) and (r.get("status") in ("running", "setup") or not r.get("acked")) and not named(r):
             res["missing"].append("missing: run %s %s (%s%s)" % (r["id"], (r.get("spec") or {}).get("task", ""), r.get("status"),
                                                                 "" if r.get("acked") else ", not acked"))
         if named(r) and r.get("status") not in ("running", "setup") and _utc(r.get("updated")) > wrote:
@@ -304,7 +304,8 @@ def _compute(rid, c, b):
             res["missing"].append("missing: branch %s unpushed (head %s)" % (br, head[:7]))
     for q in _queue_lines(c, b, c["role"]):
         n = q.get("pr")
-        if n is None or not re.search(r"#%d\b" % n, body):
+        named = re.search(r"#%d\b" % n, body) if n else re.search(r"(?<![\d.])%s(?!\d)" % re.escape(str(q["id"])), body)
+        if not named:  # an item without a PR yet (pr=new) is named by its queue id
             res["missing"].append("missing: queue %s %s" % (q["id"], "#%d" % n if n else "(no PR number)"))
     for r in runs:
         if r["id"] in body and r.get("status") not in ("running", "setup") and r.get("acked") and not dirty(branch(r)):
