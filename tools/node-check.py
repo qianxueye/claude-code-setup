@@ -49,6 +49,9 @@ PY_SYNC = "uv sync --frozen --extra dev --extra structure --extra charts"
 spec = importlib.util.spec_from_file_location("local_agents_run", os.path.join(TOOLS, "local-agents-run.py"))
 cl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cl)
+spec = importlib.util.spec_from_file_location("pytest_failures", os.path.join(TOOLS, "pytest_failures.py"))
+pfail = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pfail)
 
 RUNNER = r'''import os, select, signal, subprocess, sys, time
 stall, cmd = int(sys.argv[1]), sys.argv[2:]
@@ -702,8 +705,33 @@ def run_remote(host, home, wdir, body, stall_sec, log, label):
     return rc, tail, info
 
 
+#: Test-harness file and exception that mark a failure as the harness's own (plain configuration); either empty turns ENV off.
+HARNESS_FILE = os.environ.get("NODE_CHECK_HARNESS_FILE", "")
+HARNESS_EXC = os.environ.get("NODE_CHECK_HARNESS_EXC", "")
+
+
+def failure_ends(log_path):
+    """(file, exception) of the last traceback location in each FAILURES/ERRORS section of a pytest log; None if unreadable."""
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as f:
+            return [pfail.section_end(sec) for sec in pfail.failure_sections(raw.rstrip("\n") for raw in f)]
+    except OSError:
+        return None
+
+
+def harness_fix(top):
+    """Newest origin/main commit not in HEAD that changed HARNESS_FILE, or ""."""
+    return git(top, "log", "-1", "--format=%h", "origin/main", "--not", "HEAD", "--", HARNESS_FILE, check=False)
+
+
+def harness_only(ends):
+    """True when every failure section ends in HARNESS_EXC raised from HARNESS_FILE."""
+    return bool(HARNESS_FILE and HARNESS_EXC and ends) and all(e == (HARNESS_FILE, HARNESS_EXC) for e in ends)
+
+
 def verdict(kind, info):
-    """(PASS|FAIL|ERROR|STALLED, reason): PASS only if the runner reported a normal exit 0 and, for pytest, a clean summary with passes."""
+    """(PASS|FAIL|ERROR|STALLED|ENV, reason): PASS only if the runner reported a normal exit 0 and, for pytest, a clean summary with passes.
+    ENV: every failure is the test harness's own exception and origin/main holds a newer harness (info pg_ends, harness_fix)."""
     mark, ssh_rc = info["marker"], info["ssh_rc"]
     if mark is None:
         return "ERROR", "connection lost: no result from the node runner (ssh exit %d)" % ssh_rc
@@ -713,6 +741,9 @@ def verdict(kind, info):
     if what == "lost-stdin":
         return "ERROR", "runner lost its control connection and stopped the check"
     summary = info["summary"]
+    junit, ends = info.get("junit"), info.get("pg_ends")
+    if kind == "pytest" and code == 1 and junit and info.get("harness_fix") and junit[1] + junit[2] == len(ends or []) and harness_only(ends):
+        return "ENV", "test harness predates main's fix %s; it arrives with the branch's one main merge" % info["harness_fix"]
     if kind == "pytest" and code in PYTEST_EXIT:
         status, why = PYTEST_EXIT[code]
         return status, "%s, pytest exit %d" % (why, code)
@@ -767,8 +798,8 @@ NO_PASS = ("pytest junit shows no passed test", "pytest summary shows no passed 
 
 
 def unproven_selection(args, rest, status, why, info, tail):
-    """Why this run proves nothing either way (collect mode, no test selected, no test file matched), else None."""
-    if why.endswith(("pytest exit 4", "pytest exit 5")):
+    """Why this run proves nothing either way (collect mode, no test selected, no test file matched, ENV), else None."""
+    if why.endswith(("pytest exit 4", "pytest exit 5")) or status == "ENV":
         return why
     if info.get("marker") is None or info["marker"][0] == "lost-stdin":
         return "no result from the node runner"
@@ -924,6 +955,10 @@ def main():
         holder.wait()
     secs = int(time.time() - start)
     kind = args.kind if args.cmd == "test" else None
+    if kind == "pytest" and info.get("junit") and (info["junit"][1] or info["junit"][2]) and HARNESS_FILE and HARNESS_EXC:
+        info["pg_ends"] = failure_ends(log_path)
+        if harness_only(info["pg_ends"]):
+            info["harness_fix"] = harness_fix(top)
     status, why = verdict(kind, info)
     over_cap = (args.cmd == "preflight" and phase == "push" and not sides and status == "FAIL" and why == "exit 1"
                 and any(OVER_CAP in l for l in tail) and not any(m in l for l in tail for m in DRIFT))
@@ -957,7 +992,7 @@ def main():
         print(n)
     sys.stdout.write("".join(shown))
     RUN.save(summary="; ".join([status + (" (%s)" % why if why else "")] + (["pytest: " + info["summary"]] if info["summary"] else [])))
-    return {"PASS": 0, "FAIL": 1, "ERROR": 2, "STALLED": 124}[status]
+    return {"PASS": 0, "FAIL": 1, "ERROR": 2, "ENV": 2, "STALLED": 124}[status]
 
 def entry():
     """Run main() and close the run record with the exit code, also on sys.exit and Ctrl-C."""

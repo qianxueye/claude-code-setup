@@ -12,7 +12,8 @@
   "stop_block_cap": 2,
   "idle_abort_min": 60,
   "provider_reason_max_level": 3,
-  "review_round_budget": 2
+  "review_round_budget": 2,
+  "idle_abort_input_tokens": null
  },
  "levels": {
   "L1": {
@@ -306,6 +307,23 @@
  "refuse_added_tests": {
   "enabled": false
  },
+ "env_verify": [
+  {
+   "file": "src/app/runtime_dirs.py",
+   "exception": "PermissionError",
+   "text": "must have mode",
+   "cause": "the sandbox cannot set the directory mode"
+  }
+ ],
+ "repos": {
+  "project-a": {
+   "change_checks": {
+    "surface_test": "tests/checks/test_public_surface.py",
+    "pytest": "python3 -m pytest -q -p no:cacheprovider",
+    "mypy": "python3 -m mypy"
+   }
+  }
+ },
  "hooks": {
   "protected_paths": [
    "~/records-store"
@@ -368,6 +386,9 @@
   "limits.review_round_budget": "plain configuration; reviewed heads an executor may spend on a package before the owner sends the redesign packet; printed in each brief, spec.review_round_budget overrides",
   "require_design_record": "plain configuration; with enabled true, a run at difficulty 4 or higher whose allowed_write_paths overlap paths needs spec.design_record (a task record with non-empty State model, Invariants and Verify sections; Verify must hold a test id (path::name), a command in backticks (an inline code span containing a space, or a fenced block) or a line starting with `$ `); paths lists the code that needs a design record first",
   "cheap_verify_first": "plain configuration; with enabled true and spec.repo in repos, verify runs cmd (the repository's cheap check phase) before the named tests; max_seconds is the longest measured cheap-phase duration under which it may be enabled",
-  "refuse_added_tests": "plain configuration; with enabled true, check_patch refuses a patch that adds a test file or test function unless spec.test_approval names a stored approval record (kind ruling, status current or decided)"
+  "refuse_added_tests": "plain configuration; with enabled true, check_patch refuses a patch that adds a test file or test function unless spec.test_approval names a stored approval record (kind ruling, status current or decided)",
+  "limits.idle_abort_input_tokens": "plain configuration; input tokens a live pi-engine attempt may spend while its working-tree diff stays unchanged before it ends as fail/idle and the ladder moves up one level; set it above the largest whole-attempt input of your accepted attempts; null turns it off; providers.<name>.limits.idle_abort_input_tokens overrides",
+  "env_verify": "plain configuration; a verify failure whose every failed or errored test ends in a rule's file and exception, with the rule's text in the section, is the build environment's (cause), not the patch's: the dispatch hands back at once with unverified.patch kept; a patch that changes a rule's file is judged normally",
+  "repos.<repo>.change_checks": "plain configuration; verify steps the node adds by what the tree changed against base: surface_test runs when a changed file is quoted in it, mypy runs when a .py module is added and definitions are removed; pytest and mypy are the repository's commands; remove a key to turn its step off"
  }
 }
