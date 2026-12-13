@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""PreToolUse guard: refuse `git stash` and moving work by copying patches (cherry-pick, am, apply, patch)."""
+"""PreToolUse guard: refuse `git stash`, moving work by copying patches (cherry-pick, am, apply, patch) and zsh-mangled git paths."""
 import json
 import os
 import re
@@ -8,6 +8,8 @@ import sys
 
 COPY_REFUSAL = ("已拒绝：不得用复制补丁的方式搬运工作（git cherry-pick、git am、git apply、patch）。"
                 "请合并或快进原分支；目标不对时请让协调者在目标分支头上重新派工。")
+MODIFIER_REFUSAL = ("已拒绝：git 参数 %s 里未加花括号的 $%s 后面跟冒号，zsh 即使在双引号里也会把它当作历史修饰符，路径会被改掉。"
+                    "请写成 \"${%s}:%s\"。")
 STASH_REFUSAL = ("已拒绝：用户规定不运行任何 `git stash` 命令（包括 `git stash list`）。"
                  "需要保存改动时请提交到分支；需要查看 stash 时请告诉主会话，由用户执行。")
 
@@ -193,6 +195,28 @@ def runs_stash(cmd: str) -> bool:
     return any(inv["sub"] == "stash" for inv in invocations(cmd))
 
 
+UNBRACED_MODIFIER = re.compile(r"\$([A-Za-z_][A-Za-z_0-9]*):([aAcefFghlpPqQrstuwWx][^\s'\";&|()<>`]*)")  # zsh history modifiers only
+
+
+def modifier_hits(cmd):
+    """(text, name, rest) of each unbraced `$NAME:<modifier>` that zsh expands: outside single quotes and heredoc bodies."""
+    text, _ = split_heredocs(cmd)
+    quote, i, hits = None, 0, []
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and quote != "'":
+            i += 2
+            continue
+        if ch in {"'", '"'} and quote in (None, ch):
+            quote = None if quote else ch
+        elif ch == "$" and quote != "'":
+            m = UNBRACED_MODIFIER.match(text, i)
+            if m:
+                hits.append((m.group(0), m.group(1), m.group(2)))
+        i += 1
+    return hits
+
+
 def is_copy(inv):
     sub, args = inv["sub"], inv["args"]
     if sub in RECOVERY:
@@ -218,6 +242,10 @@ def main() -> None:
     if any(is_copy(inv) for inv in invs):
         print(COPY_REFUSAL, file=sys.stderr)
         sys.exit(2)
+    for hit, name, rest in modifier_hits(cmd):
+        if any("$%s:%s" % (name, rest[0]) in arg for inv in invs for arg in inv["args"]):
+            print(MODIFIER_REFUSAL % (hit, name, name, rest), file=sys.stderr)
+            sys.exit(2)
 
 
 if __name__ == "__main__":
