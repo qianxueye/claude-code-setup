@@ -39,7 +39,7 @@ Terms
 ## 3. Collect
 
 - Collect each ended run in the turn it ends (read the report, compare the diff with the brief's Fix scope, commit), then refill the slot. [stale-work-watch.py: report]
-- An accepted rdispatch patch is already applied to the branch's local worktree: review and commit it like a collected run. A handback (exit 3) belongs to the dispatching session: take it over, then `rdispatch.py ack <id>`; `rdispatch.py reap` closes a dispatch whose dispatcher process is gone. [remote-dispatch-guard: Stop]
+- An accepted rdispatch patch is already applied to the branch's local worktree: review and commit it like a collected run. When a pre-commit check refuses to commit a worktree that must stay as reference, the run directory's `accepted.patch` is the kept copy: prove the worktree diff byte-identical to it before restoring the worktree; never bypass the check. A handback (exit 3) belongs to the dispatching session: take it over, then `rdispatch.py ack <id>`; `rdispatch.py reap` closes a dispatch whose dispatcher process is gone. [remote-dispatch-guard: Stop]
 - Every open line of work has a wake (a run's completion notice, a Monitor, the board tick); give a line with no wake one before the turn ends. [manual]
 - An executor's claim counts only with commands and result counts; verify the diff and the reproduction yourself. [manual]
 - Tracking counts Claude subagent and session work as well as Codex runs, matched by branch ancestry and patch-id against pushed PR heads and the default branch. [stale-work-watch.py, local-agents-run.py auto-collect]
@@ -76,7 +76,8 @@ Terms
 - Delete review-bot comments that are only quota notices; never delete a finding, a status summary or a human comment. [manual]
 - Where a repository has no remote reviewer, the overlay names the local review; the reviewer reads only the diff and reuses the implementer's test evidence. [manual]
 - Round cap: a PR reviewed on `max_rounds` (default 3, plain configuration) or more heads since its last redesign gets no further fix round. The lane sends the coordinator a redesign packet: the requirement (issue, rulings and deferred items), all findings clustered by mechanism, the stable part that could merge alone, and the state each mechanism carries with the root of each cluster. The coordinator writes a redesign record; the implementing commit carries `Redesign-Record: <id>`. [round-gate.py pre-push hook]
-  - Each record id resets the count once; a reused trailer does not.
+  - The redesign starts from the requirement and the default branch's behaviour, never from the PR's fix commits; fix rounds already running finish as reference only. The coordinator writes it from a read-only fact packet and has it reviewed before dispatch. [manual]
+  - Each redesign record id resets the count once; a reused trailer does not. A gate-only record (its id matches `gate_only_pattern`) lets one push through and never resets the count. [round-gate.py]
   - A push that only merges the default branch passes, and only the branch's own commits are checked: regeneration, re-chains and pins belong inside that merge commit, and a commit after the merge is refused.
   - A precheck or CI failure on a PR past the cap gets a coordinator "gate-only fix" record, not a review round.
   - Rebuilding from the default branch and closing the old PR is a valid redesign; old branches stay as reference until their replacements merge.
@@ -111,6 +112,7 @@ Terms
 - Standing rules live in records, are cited from CLAUDE.md or this file and are enforced by a tool or hook; memory holds no copy. [manual]
 - Every status statement (PR state, counts, estimates) comes from a command run in the same turn; a claim about a cause cites a source checked in that turn, never a file name or a note. [manual]
 - Task records are created only with `records.py task-add --id <id> --body-file -` and changed with `task-update --replace OLD NEW` or `--body-file -`; there is no `--append`, and `add task` is refused. [records.py]
+- Record text goes to `records.py` on stdin through a quoted heredoc (`<<'EOF'`), so the shell expands nothing in it. [manual]
 
 ## Project overlay
 

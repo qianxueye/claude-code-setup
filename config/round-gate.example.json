@@ -12,5 +12,6 @@
   "redesign_cite": "",
   "redesign_reject_exit": [
     1
-  ]
+  ],
+  "gate_only_pattern": "gate-(only|fix)"
 }

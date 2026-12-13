@@ -2,7 +2,8 @@
 """Pre-push gate: refuse a push to an open PR whose remote review already ran on max_rounds or more heads since its last redesign.
 
 A redesign is a pushed commit carrying the trailer `<trailer>: <record id>` that redesign_check accepts; rounds count again from it,
-and a record id resets the count once. A push that only merges <remote>/<main> passes. Unreadable GitHub or record state refuses.
+and a record id resets the count once; a record id matching gate_only_pattern lets one push through but never resets the count.
+A push that only merges <remote>/<main> passes. Unreadable GitHub or record state refuses.
 Usage (from a pre-push hook, once per pushed ref): round-gate.py <local sha> <remote sha or zeros> <branch> [<push url>]
 Config: ROUND_GATE_CONFIG (default ~/.claude/tools/round-gate.json); keys in config/round-gate.example.json, design in the README.
 """
@@ -30,6 +31,7 @@ DEFAULTS = {
     "redesign_check": [],  # argv with {id} and {pr}; exit 0 with redesign_cite in stdout accepts; empty accepts no redesign
     "redesign_reject_exit": [1],  # verifier exit codes meaning "rejected"; any other nonzero exit means the record was unreadable
     "redesign_cite": "",  # text ({id} and {pr} expanded) the verifier's output must contain to accept
+    "gate_only_pattern": "",  # regex on the record id of a gate-only fix record; empty means none
 }
 ZERO = "0" * 40
 REPO_URL = re.compile(r"github\.com[:/]([^/\s]+)/([^/\s]+?)(?:\.git)?/?$")
@@ -90,6 +92,10 @@ def own_trailers(*revs: str) -> list:
             c, ids = line.split("\x00", 1)
             rows.append((c, [i.strip() for i in ids.split("\x01") if i.strip()]))
     return rows
+
+
+def gate_only(rid: str) -> bool:
+    return bool(CFG["gate_only_pattern"]) and re.search(CFG["gate_only_pattern"], rid) is not None
 
 
 def redesign_ok(rid: str, pr: int) -> bool:
@@ -159,7 +165,7 @@ def check_pr(n: int, repo: str, sha: str, remote: str) -> int:
     oldest = {}
     for c, ids in hist:
         for r in ids:
-            if redesign_ok(r, n):
+            if not gate_only(r) and redesign_ok(r, n):
                 oldest[r] = c
     since = min(oldest.values(), key=order.index) if oldest else None
     rounds = len(heads)
@@ -182,7 +188,7 @@ def check_pr(n: int, repo: str, sha: str, remote: str) -> int:
     new_set = set(new)
     for c, ids in own_trailers(sha):
         if c in new_set and any(r not in used and redesign_ok(r, n) for r in ids):
-            print(f"pre-push: PR #{n} past {CFG['max_rounds']} review rounds; redesign commit {c[:8]} accepted", file=sys.stderr)
+            print(f"pre-push: PR #{n} past {CFG['max_rounds']} review rounds; redesign or gate-only commit {c[:8]} accepted", file=sys.stderr)
             return 0
     print(f"pre-push: PR #{n} has had {rounds} review rounds since its last redesign: stop and redesign. "
           f"Push only with a commit carrying the trailer '{CFG['trailer']}: <record id>' for an accepted redesign record, "
