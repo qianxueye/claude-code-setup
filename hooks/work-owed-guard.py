@@ -454,14 +454,16 @@ def _live_marked_runs(deadline):
 
 
 def _alive_since(pid, started, deadline):
-    """True when ps shows pid alive with a start time no later than the recorded UTC start plus 1 s (lstart has 1 s resolution)."""
+    """True when ps shows pid alive and not a zombie, started no later than the recorded UTC start plus 1 s (lstart has 1 s resolution)."""
     if type(pid) is not int or pid <= 0 or not isinstance(started, str) or time.time() >= deadline:
         return False
     t0 = datetime.datetime.strptime(started, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()
-    r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    r = subprocess.run(["ps", "-o", "stat=,lstart=", "-p", str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                        universal_newlines=True, timeout=deadline - time.time(), env=dict(os.environ, LC_ALL="C"))
-    when = " ".join(r.stdout.split())
-    return r.returncode == 0 and bool(when) and time.mktime(time.strptime(when, "%a %b %d %H:%M:%S %Y")) <= t0 + 1
+    stat, when = (r.stdout.split(None, 1) + ["", ""])[:2]
+    if r.returncode or not stat or stat.startswith("Z") or not when.strip():
+        return False
+    return time.mktime(time.strptime(" ".join(when.split()), "%a %b %d %H:%M:%S %Y")) <= t0 + 1
 
 
 def in_flight(item, deadline):
