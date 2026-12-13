@@ -5,6 +5,7 @@ from typing import Iterable, List, Optional, Tuple
 SECTION_RE = re.compile(r"^_+ (.*[^_ ].*?) _+$")
 LOCATION_RE = re.compile(r"^(\S+):\d+: (\w+)$")
 BLOCK_RE = re.compile(r"^=+ (FAILURES|ERRORS) =+$")
+CAPTURED_RE = re.compile(r"^-+ Captured .* -+$")
 
 
 def failure_sections(lines: Iterable[str]) -> List[List[str]]:
@@ -24,6 +25,7 @@ def failure_sections(lines: Iterable[str]) -> List[List[str]]:
 
 
 def section_end(section: List[str]) -> Optional[Tuple[str, str]]:
-    """(file, exception) of a section's last traceback location line, or None."""
-    locs = [m.groups() for m in map(LOCATION_RE.match, section) if m]
+    """(file, exception) of a section's last traceback location line before pytest's captured output, or None."""
+    cut = next((i for i, x in enumerate(section) if CAPTURED_RE.match(x)), len(section))
+    locs = [m.groups() for m in map(LOCATION_RE.match, section[:cut]) if m]
     return locs[-1] if locs else None

@@ -474,16 +474,23 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
         repo_path = ((reg if isinstance(reg, dict) else {}).get(spec.get("repo") or cfg.get("default_repo") or "") or {}).get("repo")
         base_sha: List[str] = []
 
-        def is_dir(entry: str) -> bool:  # a tree at the base; with no readable base an entry stays a directory, so the gate stays strict
+        def is_dir(entry: str) -> bool:  # not a file at the dispatch base (resolver's: the branch tip on a fix round); no readable base: True
             if not base_sha:
-                r = subprocess.run(["git", "-C", repo_path, "rev-parse", "--verify", "--quiet", "--end-of-options", spec["base"] + "^{commit}"],
-                                   capture_output=True, text=True, timeout=60) if repo_path and spec.get("base") else None
-                base_sha.append(r.stdout.strip() if r is not None and r.returncode == 0 else "")
+                base = spec.get("base")
+                if not base and spec.get("wave"):
+                    try:
+                        base = wave_tool().load(spec["wave"]).get("base")
+                    except Exception:  # an unreadable wave keeps the gate strict
+                        base = None
+                refs = (["refs/heads/" + spec["branch"]] if spec.get("apply", True) and spec.get("branch") else []) + ([base] if base else [])
+                rs = [subprocess.run(["git", "-C", repo_path, "rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}"],
+                                     capture_output=True, text=True, timeout=60) for ref in refs] if repo_path else []
+                base_sha.append(next((r.stdout.strip() for r in rs if r.returncode == 0), ""))
             if not base_sha[0]:
                 return True
             t = subprocess.run(["git", "-C", repo_path, "cat-file", "-t", "%s:%s" % (base_sha[0], entry.rstrip("/"))],
                                capture_output=True, text=True, timeout=60)
-            return t.returncode == 0 and t.stdout.strip() == "tree"
+            return t.returncode != 0 or t.stdout.strip() == "tree"
         hit = touches_paths(paths, list(rdr.get("paths") or []), is_dir)
         gap = (design_record_gap(design) if design else "spec.design_record is not set") if hit else ""
         if hit and gap:
@@ -548,7 +555,7 @@ def goal_sentences(goal: str) -> int:
 
 
 def guard_ranges(spec: Dict[str, Any], repo_path: str, base: str) -> List[Dict[str, Any]]:
-    """spec.must_not_change resolved at the base commit; a path::function entry gets the function's lines, decorators included.
+    """spec.must_not_change resolved at the base commit; a path::function entry gets the lines of every def of that name, decorators included.
     A def inside a try, except, else or finally block keeps the name of the function or class around it."""
     blocks = tuple(getattr(ast, n) for n in ("Try", "TryStar") if hasattr(ast, n)) + (ast.ExceptHandler,)
     out: List[Dict[str, Any]] = []
@@ -561,23 +568,24 @@ def guard_ranges(spec: Dict[str, Any], repo_path: str, base: str) -> List[Dict[s
             tree = ast.parse(git_show(repo_path, base, path))
         except SyntaxError as e:
             raise Refuse("must_not_change %s: %s does not parse at the base commit (%s)" % (entry, path, e))
-        found = None
+        found: List[Any] = []
         stack: List[Tuple[Any, str]] = [(tree, "")]
-        while stack and not found:
+        while stack:
             node, prefix = stack.pop()
             for ch in ast.iter_child_nodes(node):
                 if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                     name = prefix + ch.name
                     if name == func and not isinstance(ch, ast.ClassDef):
-                        found = ch
-                        break
+                        found.append(ch)
+                        continue
                     stack.append((ch, name + "."))
                 elif isinstance(ch, blocks):
                     stack.append((ch, prefix))
         if not found:
             raise Refuse("must_not_change %s: the base commit has no function %s in %s" % (entry, func, path))
-        first = min([found.lineno] + [d.lineno for d in found.decorator_list])
-        out.append({"entry": entry, "path": path, "func": func, "lines": [first, found.end_lineno]})
+        for fn in sorted(found, key=lambda n: n.lineno):
+            first = min([fn.lineno] + [d.lineno for d in fn.decorator_list])
+            out.append({"entry": entry, "path": path, "func": func, "lines": [first, fn.end_lineno]})
     return out
 
 
@@ -603,6 +611,8 @@ def guard_hits(files: List[Dict[str, Any]], guard: List[Dict[str, Any]]) -> List
     """must_not_change entries a patch touches: any change to a listed path, or a changed line inside a listed function."""
     hits: List[str] = []
     for g in guard:
+        if g["entry"] in hits:  # another def of the same name already hit
+            continue
         for f in files:
             if not any(path_allowed(p, [g["path"]]) for p in f["paths"]):
                 continue
@@ -623,10 +633,10 @@ def change_checks(spec: Dict[str, Any], cfg: Dict[str, Any], base_sha: str) -> s
         return ""
     q, b = shlex.quote, shlex.quote(base_sha)
     L = ['CC="$TMPDIR/rdispatch-change"; rm -rf "$CC"; mkdir -p "$CC"',
-         '{ git diff --name-only %s; git ls-files -o --exclude-standard; } > "$CC/changed" 2>/dev/null' % b]
+         '{ git diff --name-only --no-renames %s; git ls-files -o --exclude-standard; } > "$CC/changed" 2>/dev/null' % b]
     if cc.get("surface_test"):
         t = q(cc["surface_test"])
-        L += ['if [ -f %s ]; then { grep -oE \'"[^"]+"\' %s | tr -d \'"\'; echo %s; } > "$CC/surface"' % (t, t, t),
+        L += ['if [ -f %s ]; then { grep -oE "\\"[^\\"]+\\"|\'[^\']+\'" %s | tr -d "\\"\'"; echo %s; } > "$CC/surface"' % (t, t, t),
               '  if grep -qxF -f "$CC/surface" "$CC/changed"; then echo "rdispatch: the change touches a file %s pins; running it"; %s %s || exit $?; fi' % (t, cc["pytest"], t),
               'fi']
     if cc.get("mypy"):
@@ -646,7 +656,8 @@ def verify_script(spec: Dict[str, Any], cfg: Dict[str, Any], base_sha: str) -> s
         first = ('C="$TMPDIR/rdispatch-cheap.log"; ( %s ) > "$C" 2>&1 || { echo "cheap phase failed: %s"; tail -n 40 "$C"; exit 1; }\n'
                  % (cv["cmd"], cv["cmd"].replace('"', "'")))
     ext = change_checks(spec, cfg, base_sha)
-    body = first + spec["verify_cmd"] + ('\nrc=$?; [ "$rc" = 0 ] || exit "$rc"\n' + ext if ext else "")
+    # a subshell keeps verify_cmd's cd, exec or exit 0 from skipping the change checks, which run from the checkout root
+    body = '(\n%s%s\n)\nrc=$?; [ "$rc" = 0 ] || exit "$rc"\n%s' % (first, spec["verify_cmd"], ext) if ext else first + spec["verify_cmd"]
     if not spec.get("red_test"):
         return body
     q = shlex.quote
@@ -920,7 +931,7 @@ def paths_overlap(a: List[str], b: List[str]) -> List[str]:
 # ---------------------------------------------------------------- errors, fingerprints, hints
 
 ERR_RE = re.compile(r"(FAILED|ERROR|Error|error:|AssertionError|assert |Traceback|^E\s{2,}|failed|Exception)")
-PYTEST_FINAL_RE = re.compile(r"^=* ?\d+ (failed|passed|errors?)\b.* in [\d.]+s\b")
+PYTEST_FINAL_RE = re.compile(r"^=* ?\d+ (failed|passed|errors?|skipped|deselected|xfailed|xpassed|warnings?)\b.* in [\d.]+s\b")
 
 
 def env_failure(log: str, rules: List[Dict[str, str]]) -> str:

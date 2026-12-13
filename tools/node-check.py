@@ -798,8 +798,8 @@ NO_PASS = ("pytest junit shows no passed test", "pytest summary shows no passed 
 
 
 def unproven_selection(args, rest, status, why, info, tail):
-    """Why this run proves nothing either way (collect mode, no test selected, no test file matched), else None."""
-    if why.endswith(("pytest exit 4", "pytest exit 5")):
+    """Why this run proves nothing either way (collect mode, no test selected, no test file matched, ENV), else None."""
+    if why.endswith(("pytest exit 4", "pytest exit 5")) or status == "ENV":
         return why
     if info.get("marker") is None or info["marker"][0] == "lost-stdin":
         return "no result from the node runner"
@@ -955,7 +955,7 @@ def main():
         holder.wait()
     secs = int(time.time() - start)
     kind = args.kind if args.cmd == "test" else None
-    if kind == "pytest" and info.get("junit") and info["junit"][2] and HARNESS_FILE and HARNESS_EXC:
+    if kind == "pytest" and info.get("junit") and (info["junit"][1] or info["junit"][2]) and HARNESS_FILE and HARNESS_EXC:
         info["pg_ends"] = failure_ends(log_path)
         if harness_only(info["pg_ends"]):
             info["harness_fix"] = harness_fix(top)
