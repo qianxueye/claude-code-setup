@@ -621,10 +621,14 @@ def script_postmerge(main_files, branch_files):
         "cat \"$PM/note\"; echo 'post-merge checks passed'"]) + "\n"
 
 
+# Vitest 4 removed --minWorkers; the installed major decides on the node.
+MIN_WORKERS = "$(node -p \"require('vitest/package.json').version.split('.')[0]<4?'--minWorkers=1':''\" 2>/dev/null)"
+
+
 def worker_flags(args):
     """Vitest worker cap that keeps min at or below max; flags the caller already passed are not repeated."""
     given = lambda name: any(a == name or a.startswith(name + "=") for a in args)
-    return " ".join(f for f in ("" if given("--minWorkers") else "--minWorkers=1", "" if given("--maxWorkers") else "--maxWorkers=4") if f)
+    return " ".join(f for f in ("" if given("--minWorkers") else MIN_WORKERS, "" if given("--maxWorkers") else "--maxWorkers=4") if f)
 
 
 def script_web(files, specs):
