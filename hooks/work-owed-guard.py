@@ -395,18 +395,20 @@ def moved(item, at):
 
 RDISPATCH_GUARD = os.path.join(HERE, "remote-dispatch-guard.py")
 _RDG = []
+_RUNS = {}
 
 
 def _run_records():
     """(path, is_rdispatch) of every rdispatch state.json and every run-meta.json under runs_dir; an unreadable directory adds none."""
     roots = [(cfg()["runs_dir"], "run-meta.json", False)]
     try:
-        if not _RDG:
+        if not _RDG and os.path.isfile(RDISPATCH_GUARD):
             spec = importlib.util.spec_from_file_location("remote_dispatch_guard", RDISPATCH_GUARD)
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             _RDG.append(mod)
-        roots.append((os.path.join(_RDG[0].STATE, "runs"), "state.json", True))
+        if _RDG:
+            roots.append((os.path.join(_RDG[0].STATE, "runs"), "state.json", True))
     except Exception as e:  # noqa: BLE001 - an unloadable rdispatch guard is no evidence
         record_error("in-flight rdispatch state", e)
     out = []
@@ -436,6 +438,21 @@ def _run_identity(p, rd):
     return repo, doc.get("task"), branch, doc.get("pid"), doc.get("started")
 
 
+def _live_marked_runs(deadline):
+    """Identities of live-marked run records plus an evidence label, read once per stop (keyed by its deadline)."""
+    if deadline not in _RUNS:
+        _RUNS.clear()
+        out = []
+        for p, rd in _run_records():
+            if time.time() >= deadline:
+                break
+            r = _run_identity(p, rd)
+            if r:
+                out.append(r + ("%s %s" % ("rdispatch" if rd else "run", os.path.basename(os.path.dirname(p))),))
+        _RUNS[deadline] = out
+    return _RUNS[deadline]
+
+
 def _alive_since(pid, started, deadline):
     """True when ps shows pid alive with a start time no later than the recorded UTC start plus 1 s (lstart has 1 s resolution)."""
     if type(pid) is not int or pid <= 0 or not isinstance(started, str) or time.time() >= deadline:
@@ -455,17 +472,16 @@ def in_flight(item, deadline):
         repo, n, branch = item.get("repo"), item.get("pr"), item.get("branch") or ""
         if item.get("kind") != "pr" or not isinstance(repo, str) or not repo or type(n) is not int:
             return ""
-        for p, rd in _run_records():
+        for r in _live_marked_runs(deadline):
             if time.time() >= deadline:
                 return ""
             try:
-                r = _run_identity(p, rd)
-                if not r or r[0] != repo:
+                if r[0] != repo:
                     continue
                 task, rbranch = r[1] if isinstance(r[1], str) else "", r[2] if isinstance(r[2], str) else ""
                 named = re.match(r"(?:pr)?%d-" % n, task) or (item.get("cross") is False and rbranch and rbranch == branch)
                 if named and _alive_since(r[3], r[4], deadline):
-                    return "%s %s" % ("rdispatch" if rd else "run", os.path.basename(os.path.dirname(p)))
+                    return r[5]
             except (OSError, ValueError, TypeError, OverflowError, subprocess.SubprocessError):
                 continue  # one unreadable record is skipped alone
     except Exception as e:  # noqa: BLE001 - a failed read is no evidence, never a released stop
