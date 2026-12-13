@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a repository's preflight, web and test selectors on a free build node (NODE_CHECK_NODES, or this machine when its load is under its core count)."""
+"""Run a repository's preflight, web and test selectors on a free build node (NODE_CHECK_NODES; this machine only with an explicit --node, or with NODE_CHECK_LOCAL_AUTO=1)."""
 import argparse
 import hashlib
 import importlib.util
@@ -16,6 +16,7 @@ LOG_DIR = os.path.join(TOOLS, "node-check-logs")
 HOOKS = os.path.join(TOOLS, "git-hooks", os.environ.get("NODE_CHECK_REPO", "repo"))
 LOCAL_NODE = os.environ.get("NODE_CHECK_LOCAL", "local")
 NODES = (*filter(None, os.environ.get("NODE_CHECK_NODES", "node1,node2,node3").split(",")), LOCAL_NODE)
+LOCAL_AUTO = os.environ.get("NODE_CHECK_LOCAL_AUTO") == "1"  # otherwise the local node takes work only through --node
 GIT_HOOK_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR",
                 "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")
 LOCAL_HOST = {"local": True, "nc": "node-check-local", "env": {}}
@@ -26,7 +27,7 @@ REMOTE_SLOTS = 3
 BUSY_RC = 75
 WT_IDLE_HOURS = 12
 WT_MIN_FREE_GB = 100
-RUNNER_MARK_RE = re.compile(r"NC-RUNNER (exit|timeout|lost-stdin)(?: (\d+))?\s*$")
+RUNNER_MARK_RE = re.compile(r"NC-RUNNER (exit|stalled|lost-stdin)(?: (\d+))?\s*$")
 JUNIT_MARK_RE = re.compile(r"NC-PYTEST tests=(\d+) failures=(\d+) errors=(\d+) skipped=(\d+)\s*$")
 JUNIT_SUM = r'''import sys, xml.etree.ElementTree as E
 try:
@@ -42,18 +43,43 @@ PYTEST_EXIT = {1: ("FAIL", "tests failed"), 2: ("ERROR", "run interrupted"), 3: 
 SECRET_RE = re.compile(r"(^|/)(\.env[^/]*|[^/]*\.(pem|key|secrets?))$")
 RUN_DIR = os.path.expanduser("~/.cache/node-check-runs")
 RUN_KEEP_S = 7 * 86400
-DEADLINE_MARGIN_S = 300
 RUN = None
 PY_SYNC = "uv sync --frozen --extra dev --extra structure --extra charts"
 
-spec = importlib.util.spec_from_file_location("codex_local", os.path.join(TOOLS, "codex-local.py"))
+spec = importlib.util.spec_from_file_location("local_agents_run", os.path.join(TOOLS, "local-agents-run.py"))
 cl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cl)
 
 RUNNER = r'''import os, select, signal, subprocess, sys, time
-limit, cmd = int(sys.argv[1]), sys.argv[2:]
-p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, start_new_session=True)
-end = time.time() + limit
+stall, cmd = int(sys.argv[1]), sys.argv[2:]
+p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+def secs(t):
+    d, _, t = t.rpartition("-")
+    n = 0.0
+    for x in t.split(":"):
+        n = n * 60 + float(x)
+    return n + (86400 * int(d) if d else 0)
+def tree_cpu(root):
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,time="], capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return None
+    kids, cpu = {}, {}
+    for ln in out.splitlines():
+        f = ln.split()
+        if len(f) == 3:
+            try:
+                kids.setdefault(int(f[1]), []).append(int(f[0]))
+                cpu[int(f[0])] = secs(f[2])
+            except ValueError:
+                pass
+    todo, seen = [root], set()
+    while todo:
+        n = todo.pop()
+        if n not in seen:
+            seen.add(n)
+            todo.extend(kids.get(n, []))
+    return sum(cpu.get(n, 0.0) for n in seen)
 def stop(code):
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
@@ -66,15 +92,38 @@ def stop(code):
         except subprocess.TimeoutExpired:
             pass
     sys.exit(code)
-while p.poll() is None:
-    r, _, _ = select.select([0], [], [], 1)
-    if r and os.read(0, 1) == b"":
+out = p.stdout.fileno()
+last_act, last_cpu, next_ps = time.time(), None, 0
+while True:
+    fds = [0, out] if out is not None else [0]
+    r, _, _ = select.select(fds, [], [], 1)
+    if 0 in r and os.read(0, 1) == b"":
         print("\nNC-RUNNER lost-stdin", flush=True)
         stop(143)
-    if time.time() > end:
-        print("\nnode-check: timeout after %ds\nNC-RUNNER timeout" % limit, flush=True)
+    if out in r:
+        data = os.read(out, 65536)
+        if data:
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+            last_act = time.time()
+        else:
+            out = None
+    if out is None and p.poll() is not None:
+        break
+    if p.poll() is not None and not r:
+        break
+    now = time.time()
+    if now >= next_ps:
+        next_ps = now + max(1, min(5, stall / 4.0))
+        cpu = tree_cpu(p.pid)
+        if cpu is not None and cpu != last_cpu:
+            last_act = now
+        last_cpu = cpu
+    if now - last_act > stall:
+        print("\nnode-check: stalled: no output and no CPU for %d s\nNC-RUNNER stalled" % stall, flush=True)
         stop(124)
-code = p.returncode if p.returncode >= 0 else 128 - p.returncode
+code = p.wait()
+code = code if code >= 0 else 128 - code
 print("\nNC-RUNNER exit %d" % code, flush=True)
 sys.exit(code)
 '''
@@ -196,14 +245,14 @@ def prune_runs(now):
 
 
 class RunRecord:
-    """One JSON file per invocation, read by `codex-local.py status` for the /codex pane."""
+    """One JSON file per invocation, read by `local-agents-run.py status` for the /codex pane."""
 
-    def __init__(self, cmd, worktree, head, uncommitted, log, wait_s, timeout_s):
+    def __init__(self, cmd, worktree, head, uncommitted, log, wait_s, stall_s):
         now = time.time()
         self.path = os.path.join(RUN_DIR, "%s-%d.json" % (time.strftime("%Y%m%d%H%M%S"), os.getpid()))
         self.data = {"v": 1, "claude_session": os.environ.get("CLAUDE_CODE_SESSION_ID", ""), "pid": os.getpid(), "cmd": cmd,
                      "worktree": worktree, "head": head, "uncommitted": uncommitted, "state": "waiting", "node": None,
-                     "started_at": now, "node_at": None, "finished_at": None, "deadline": now + wait_s + timeout_s + DEADLINE_MARGIN_S,
+                     "started_at": now, "node_at": None, "finished_at": None, "deadline": now + wait_s + RUN_KEEP_S,
                      "exit_code": None, "summary": "", "log": log}
         prune_runs(now)
         self.save()
@@ -269,13 +318,20 @@ def run(host, cmd, stdin=None, timeout=30):
         return subprocess.CompletedProcess(args, 127, b"", str(e).encode())
 
 
+NCPU = {}  # core count of each probed remote node; an automatic pick skips a node whose load is at or above it
+
+
 def probe_load(name, hosts):
     if hosts[name].get("local"):
         return os.getloadavg()[0], ""
-    r = cl.ssh_run(hosts[name], "uptime", timeout=15)
+    r = cl.ssh_run(hosts[name], "uptime; getconf _NPROCESSORS_ONLN", timeout=15)
     if r.returncode:
         return None, cl.ssh_err(r)
-    m = re.search(r"load averages?: ([\d.]+)", cl.ssh_text(r))
+    text = cl.ssh_text(r)
+    cores = re.search(r"^(\d+)\s*$", text, re.M)
+    if cores:
+        NCPU[name] = int(cores.group(1))
+    m = re.search(r"load averages?: ([\d.]+)", text)
     return (float(m.group(1)) if m else 999.0), ""
 
 
@@ -307,10 +363,12 @@ def acquire(hosts, want, wait_s, key):
     first = True
     while True:
         unreachable, busy, ranked = [], [], []
-        for n in ([want] if want else [x for x in NODES if x in hosts and x not in drained()]):
+        for n in ([want] if want else [x for x in NODES if (x != LOCAL_NODE or LOCAL_AUTO) and x in hosts and x not in drained()]):
             load, err = probe_load(n, hosts)
             if load is None:
                 unreachable.append("%s (%s)" % (n, err))
+            elif not want and n in NCPU and load >= NCPU[n]:
+                busy.append("%s (load %.1f at or over its %d cores)" % (n, load, NCPU[n]))
             elif n in MAX_LOAD and load >= MAX_LOAD[n]:
                 busy.append("%s (load %.1f at or over limit %.0f)" % (n, load, MAX_LOAD[n]))
             else:
@@ -437,6 +495,12 @@ def prelude(host, home, wdir):
         '  if [ -z "$p" ] || [ ! -e "$p" ]; then echo "== playwright install chromium"; npx playwright install chromium || exit 1; fi ) || exit 1; }',
         'free_port() { python3 -c \'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])\'; }',
         'tick() { date +%s; }',
+        # A killed postmaster leaves its 56-byte SysV interlock segment; enough of them exhaust kern.sysv.shmmni and initdb fails.
+        'shmclean() { [ "$(uname)" = Darwin ] || return 0; local n=0 x me; me=$(id -un)',
+        '  for x in $(ipcs -m -a 2>/dev/null | awk -v u="$me" \'$1=="m" && $5==u && $9==0 && $10==56 && $11+0>0 {print $2":"$11}\'); do',
+        '    ps -p "${x#*:}" >/dev/null 2>&1 || { ipcrm -m "${x%%:*}" 2>/dev/null && n=$((n+1)); }; done',
+        '  echo "node-check: removed $n orphaned PostgreSQL shared memory segments"; }',
+        'shmclean',
     ]) + "\n"
 
 
@@ -450,12 +514,30 @@ def preflight_phase(top):
     return "push" if m and '"push"' in m.group(1) else "cheap"
 
 
+PG_DSN_VAR = os.environ.get("NODE_CHECK_PG_DSN_VAR", "TEST_PG_DSN")  # the variable the repository's tests read the DSN from
+PG_SCRATCH = r"""export PATH=/opt/homebrew/opt/postgresql@16/bin:$PATH
+pgd=
+pgstop() { [ -z "$pgd" ] || { pg_ctl -D "$pgd/data" -m immediate stop >/dev/null 2>&1; rm -rf "$pgd"; pgd=; }; unset @DSN@ DATABASE_URL; }
+pgstart() {
+  local port; pgd=$(mktemp -d "${TMPDIR:-/tmp}/nc-pg.XXXXXX") || return 1
+  port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])') || return 1
+  env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 initdb -D "$pgd/data" -U postgres --auth=trust -E UTF8 >/dev/null 2>&1 \
+    && env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 pg_ctl -D "$pgd/data" -w -l "$pgd/log" -o "-p $port -k '$pgd' -c listen_addresses=127.0.0.1 -c fsync=off -c full_page_writes=off -c synchronous_commit=off" start >/dev/null 2>&1 \
+    && createdb -h 127.0.0.1 -p "$port" -U postgres app_test >/dev/null 2>&1 || { echo "node-check: scratch postgres failed to start"; pgstop; return 1; }
+  export @DSN@="postgresql+asyncpg://postgres@127.0.0.1:$port/app_test" DATABASE_URL="postgresql+asyncpg://postgres@127.0.0.1:$port/app_test"
+}
+trap pgstop EXIT
+pgstart || exit 1""".replace("@DSN@", PG_DSN_VAR)
+
+
 def script_preflight(top, flags, sha, phase="cheap"):
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", PG_DSN_VAR):
+        fail("NODE_CHECK_PG_DSN_VAR must be a shell variable name, got %r" % PG_DSN_VAR, 2)
     py, docs, web = flags
     lines = ["ensure_py"]
     if web == "true":
         lines.append("ensure_web")
-    lines += ["echo '== run_preflight --phase %s'" % phase,
+    lines += [PG_SCRATCH, "echo '== run_preflight --phase %s'" % phase,
               ".venv/bin/python scripts/checks/run_preflight.py --phase %s --python %s --docs %s --webadmin %s || exit 1" % ((phase,) + flags)]
     # The push phase runs mypy itself.
     if py == "true" and phase == "cheap":
@@ -512,7 +594,7 @@ def script_postmerge(main_files, branch_files):
     q = shlex.quote
     return "\n".join([
         "echo '== post-merge: %d main-side, %d branch-side changed files'" % (len(main_files), len(branch_files)),
-        "PM=\"$TMPDIR/nc-pm-$$\"; mkdir -p \"$PM\"; trap 'rm -rf \"$PM\"' EXIT",
+        "PM=\"$TMPDIR/nc-pm-$$\"; mkdir -p \"$PM\"; trap 'rm -rf \"$PM\"; ! declare -F pgstop >/dev/null || pgstop' EXIT",
         "printf '%s\\n' " + " ".join(map(q, main_files)) + " > \"$PM/main\"",
         "printf '%s\\n' " + " ".join(map(q, branch_files)) + " > \"$PM/branch\"",
         "cat > \"$PM/sel.py\" <<'NCSEL'", PM_SELECT.rstrip("\n"), "NCSEL",
@@ -576,14 +658,14 @@ def script_test(kind, args):
             "npx playwright test %s\n" % strip)
 
 
-def run_remote(host, home, wdir, body, timeout, log, label):
+def run_remote(host, home, wdir, body, stall_sec, log, label):
     rid = "%s-%d" % (time.strftime("%H%M%S"), os.getpid())
     rdir = "%s/%s/run/%s" % (home, nc_name(host), rid)
     files = [("run.sh", (prelude(host, home, wdir) + body).encode(), 0o755), ("nc_run.py", RUNNER.encode(), 0o644)]
     r = run(host, "mkdir -p %s && tar -xf - -C %s" % ((shlex.quote(rdir),) * 2), cl.tar_bytes(files), timeout=60)
     if r.returncode:
         fail("cannot ship the run script: " + cl.ssh_err(r), 3)
-    cmd = "python3 %s/nc_run.py %d bash %s/run.sh; rc=$?; rm -rf %s; exit $rc" % (rdir, timeout, rdir, shlex.quote(rdir))
+    cmd = "python3 %s/nc_run.py %d bash %s/run.sh; rc=$?; rm -rf %s; exit $rc" % (rdir, stall_sec, rdir, shlex.quote(rdir))
     p = subprocess.Popen(argv(host, cmd), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     tail, info = [], {"marker": None, "summary": None, "junit": None}
     try:
@@ -612,17 +694,18 @@ def run_remote(host, home, wdir, body, timeout, log, label):
             pass
         rc = p.wait()
     info["ssh_rc"] = rc
+    info["stall_sec"] = stall_sec
     return rc, tail, info
 
 
 def verdict(kind, info):
-    """(PASS|FAIL|ERROR|TIMEOUT, reason): PASS only if the runner reported a normal exit 0 and, for pytest, a clean summary with passes."""
+    """(PASS|FAIL|ERROR|STALLED, reason): PASS only if the runner reported a normal exit 0 and, for pytest, a clean summary with passes."""
     mark, ssh_rc = info["marker"], info["ssh_rc"]
     if mark is None:
         return "ERROR", "connection lost: no result from the node runner (ssh exit %d)" % ssh_rc
     what, code = mark
-    if what == "timeout":
-        return "TIMEOUT", "killed by the runner at the --timeout limit"
+    if what == "stalled":
+        return "STALLED", "stalled: no output and no CPU for %d s" % info.get("stall_sec", 0)
     if what == "lost-stdin":
         return "ERROR", "runner lost its control connection and stopped the check"
     summary = info["summary"]
@@ -674,14 +757,77 @@ def cmd_clean(hosts, args):
     return 0
 
 
+OVER_CAP = "this change needs a targeted node-check test run or the batch gate"  # run_preflight.py push-test cap refusal
+DRIFT = ("checkout changed during checks", "cannot verify checkout")
+NO_PASS = ("pytest junit shows no passed test", "pytest summary shows no passed test")
+
+
+def unproven_selection(args, rest, status, why, info, tail):
+    """Why this run proves nothing either way (collect mode, no test selected, no test file matched), else None."""
+    if why.endswith(("pytest exit 4", "pytest exit 5")):
+        return why
+    if info.get("marker") is None or info["marker"][0] == "lost-stdin":
+        return "no result from the node runner"
+    if args.cmd != "test":
+        return None
+    if args.kind == "pytest" and any(a in ("--collect-only", "--co") for a in rest):
+        return "collect mode, no test run"
+    if status == "ERROR" and why in NO_PASS:
+        junit = info.get("junit")
+        ran = re.search(r"\d+ (passed|skipped|xfailed|xpassed)", info.get("summary") or "")
+        if (junit and junit[0] == 0) or (not junit and not ran):
+            return "no test selected, exit 0"
+    if args.kind == "vitest" and any("No test files found" in l for l in tail):
+        return "no test file matched the filter"
+    return None
+
+
+def selection_key(cmd, selection):
+    """Short stable id of one test/web invocation's selected set."""
+    return hashlib.sha1("\0".join([cmd] + list(selection)).encode()).hexdigest()[:12]
+
+
+def record_targeted(common_dir, sha, key, status, summary):
+    """Keep targeted-ok/<sha> only while no selection key of that sha is red; return the lines to print."""
+    ok = os.path.join(common_dir, "targeted-ok", sha)
+    fdir = os.path.join(common_dir, "targeted-fail", sha)
+    fpath = os.path.join(fdir, key)
+    # A run stopped with no failure in its summary is unverified, not red.
+    if status in ("STALLED", "TIMEOUT") and not re.search(r"\b\d+ (failed|errors?)\b", summary or ""):
+        return ["targeted-pass: not recorded for %s, group %s %s with no failure (unverified, not red)"
+                % (sha, key, "stalled" if status == "STALLED" else "timed out")]
+    if status != "PASS":
+        os.makedirs(fdir, exist_ok=True)
+        with open(fpath, "w") as fh:
+            fh.write("%s %s\n" % (status, summary))
+        had = os.path.exists(ok)
+        if had:
+            os.remove(ok)
+        return ["targeted-pass: withheld for %s, group %s is %s%s" % (sha, key, status, "; removed existing marker" if had else "")]
+    if os.path.exists(fpath):
+        os.remove(fpath)
+    red = sorted(os.listdir(fdir)) if os.path.isdir(fdir) else []
+    if red:
+        return ["targeted-pass: withheld for %s, still red: %s" % (sha, ", ".join(red))]
+    os.makedirs(os.path.dirname(ok), exist_ok=True)
+    with open(ok, "w") as fh:
+        fh.write(summary + "\n")
+    red = sorted(os.listdir(fdir)) if os.path.isdir(fdir) else []
+    if red:  # a concurrent failure recorded after the check above; it may have found no marker to remove
+        os.remove(ok)
+        return ["targeted-pass: withheld for %s, still red: %s" % (sha, ", ".join(red))]
+    return ["targeted-pass: recorded %s" % sha]
+
+
 def main():
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--worktree", default=os.getcwd())
     common.add_argument("--node", help="force one node")
-    common.add_argument("--timeout", type=int, default=1800, help="seconds for the check itself")
+    common.add_argument("--timeout", type=int, default=None, help="refused: no check is stopped by elapsed time")
+    common.add_argument("--stall-sec", type=int, default=1800, help="stop a check only after this many seconds with no output and no CPU in its process tree")
     common.add_argument("--wait", type=int, default=900, help="seconds to wait for a free node")
     common.add_argument("--log", help="log file on this Mac")
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, epilog="No check is stopped by elapsed time; one is stopped only after --stall-sec (default 1800) seconds with no output and no CPU in its process tree.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     pf = sub.add_parser("preflight", parents=[common], help="push-phase preflight (cheap phase on branches without it) on a clean committed HEAD; writes the preflight-ok marker on pass")
     pf.add_argument("--post-merge", choices=("auto", "on", "off"), default="off",
@@ -699,12 +845,16 @@ def main():
     argv_in = sys.argv[1:]
     if argv_in[:1] == ["e2e"]:
         i, rest = 1, argv_in[1:]
-        while i <= len(rest) and i - 1 < len(rest) and rest[i - 1] in ("--worktree", "--node", "--timeout", "--wait", "--log", "--clean"):
+        while i <= len(rest) and i - 1 < len(rest) and rest[i - 1] in ("--worktree", "--node", "--timeout", "--stall-sec", "--wait", "--log", "--clean"):
             i += 1 if rest[i - 1] == "--clean" else 2
         argv_in = ["test"] + rest[:i - 1] + ["playwright"] + rest[i - 1:]
         if "--project" not in argv_in and "-c" not in argv_in:
             argv_in += ["--project", "chromium"]
     args = ap.parse_args(argv_in)
+    if args.cmd in ("preflight", "web", "test") and args.timeout is not None:
+        fail("--timeout is refused: no check is stopped by elapsed time; next: drop it, a stuck check is stopped by --stall-sec", 2)
+    if args.cmd in ("preflight", "web", "test") and args.stall_sec <= 0:
+        fail("--stall-sec must be positive", 2)
     hosts = load_all_hosts()
     if args.cmd == "status":
         return cmd_status(hosts, args)
@@ -750,7 +900,7 @@ def main():
     log_path = args.log or os.path.join(LOG_DIR, "%s-%s-%s.log" % (time.strftime("%Y%m%d-%H%M%S"), args.cmd, key))
     start = time.time()
     global RUN
-    RUN = RunRecord(args.cmd if args.cmd != "test" else args.kind, top, sha, dirty and dirty_tree, log_path, args.wait, args.timeout)
+    RUN = RunRecord(args.cmd if args.cmd != "test" else args.kind, top, sha, dirty and dirty_tree, log_path, args.wait, args.stall_sec)
     name, home, holder, slot = acquire(hosts, args.node, args.wait, key)
     RUN.save(state="running", node=name, node_at=time.time())
     host = hosts[name]
@@ -760,7 +910,7 @@ def main():
             log.write("node-check %s on %s worktree %s head %s\n" % (args.cmd, name, top, sha))
             prune_wt(host, name, slot_key(key, slot), log)
             wdir = node_sync(host, home, top, repo, key, dirty, log, slot)
-            rc, tail, info = run_remote(host, home, wdir, body, args.timeout, log, args.cmd)
+            rc, tail, info = run_remote(host, home, wdir, body, args.stall_sec, log, args.cmd)
             log.write("[exit %d after %ds]\n" % (rc, time.time() - start))
     finally:
         try:
@@ -771,19 +921,27 @@ def main():
     secs = int(time.time() - start)
     kind = args.kind if args.cmd == "test" else None
     status, why = verdict(kind, info)
-    if status == "PASS" and args.cmd == "preflight":
+    over_cap = (args.cmd == "preflight" and phase == "push" and not sides and status == "FAIL" and why == "exit 1"
+                and any(OVER_CAP in l for l in tail) and not any(m in l for l in tail for m in DRIFT))
+    if over_cap:  # every earlier phase passed; only the related-test set is too large, and the batch gate runs the full suite
+        phase += ", over-cap: push tests left to the batch gate"
+        print("preflight-head: all checks before the push tests passed; %s" % OVER_CAP)
+    if (status == "PASS" or over_cap) and args.cmd == "preflight":
         d = os.path.join(common_dir, "preflight-ok")
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, sha), "w") as fh:
             fh.write(phase + "\n")
         print("preflight-head: passed %s (%s phase)" % (sha, phase))
-    elif status == "PASS" and args.cmd in ("test", "web") and not dirty_tree and not (args.cmd == "test" and not args.clean):
-        # D-248: a targeted-test pass on a clean committed HEAD lets that head be pushed; the full preflight runs in CI.
-        d = os.path.join(common_dir, "targeted-ok")
-        os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, sha), "w") as fh:
-            fh.write((info.get("summary") or args.cmd) + "\n")
-        print("targeted-pass: recorded %s" % sha)
+    elif args.cmd in ("test", "web") and not dirty_tree and not (args.cmd == "test" and not args.clean):
+        # A targeted-test pass on a clean committed HEAD lets that head be pushed; the full preflight runs in CI.
+        sel = [args.kind] + [x[len("webadmin/"):] if args.kind != "pytest" and x.startswith("webadmin/") else x for x in rest] \
+            if args.cmd == "test" else sorted(files)
+        unproven = unproven_selection(args, rest if args.cmd == "test" else [], status, why, info, tail)
+        if unproven:  # a selection that ran no test proves nothing about the code, so it is neither red nor a pass
+            print("targeted-pass: not recorded for %s, %s (unverified, not red)" % (sha, unproven))
+        else:
+            for line in record_targeted(common_dir, sha, selection_key(args.cmd, sel), status, info.get("summary") or args.cmd):
+                print(line)
     print("node-check %s: %s%s on %s in %ds; log %s" % (args.cmd, status, " (%s)" % why if why else "", name, secs, log_path))
     shown = [l for l in tail[-25:] if l.strip()] if status != "PASS" else []
     if info.get("junit") and not info["summary"]:
@@ -795,7 +953,7 @@ def main():
         print(n)
     sys.stdout.write("".join(shown))
     RUN.save(summary="; ".join([status + (" (%s)" % why if why else "")] + (["pytest: " + info["summary"]] if info["summary"] else [])))
-    return {"PASS": 0, "FAIL": 1, "ERROR": 2, "TIMEOUT": 124}[status]
+    return {"PASS": 0, "FAIL": 1, "ERROR": 2, "STALLED": 124}[status]
 
 def entry():
     """Run main() and close the run record with the exit code, also on sys.exit and Ctrl-C."""

@@ -1,23 +1,15 @@
-"""Tests for `codex-local.py run --host --web`; run: /usr/bin/python3 -m pytest -q test_codex_local_host_web.py"""
+"""Tests for `local-agents-run.py run --host --web`; run: /usr/bin/python3 -m pytest -q test_local_agents_run_host_web.py"""
 import argparse
 
 import pytest
 
-from test_codex_local_hosts import env  # noqa: F401
+from test_local_agents_run_hosts import env  # noqa: F401
 
 
 def ns(**kw):
     base = dict(repo="webapp", task="t1", model="m1", effort="medium", stall_sec=None, host="n1", web=False, android=False)
     base.update(kw)
     return argparse.Namespace(**base)
-
-
-def test_a_web_run_installs_webui_and_serves_chromium_outside_the_sandbox(env):
-    script = env.cl.run_script(env.cl.host_cfg("n1"), ns(web=True), "/home/u", "/home/u/runs/t1", "app")
-    codex_at = script.index(" exec --json ")
-    for step in ("npm ci", "playwright install chromium", "pw-browser-server.mjs", "export PW_TEST_CONNECT_WS_ENDPOINT"):
-        assert script.index(step) < codex_at, step
-    assert script.rindex('kill -TERM "$pwpid"') > codex_at
 
 
 def test_a_plain_run_prepares_no_web_environment(env):

@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""codex-local.py refuses a node worktree path whose parent is missing, so a doubled root leaves nothing behind."""
+"""local-agents-run.py refuses a node worktree path whose parent is missing, so a doubled root leaves nothing behind."""
 import argparse
 import importlib.util
 import json
@@ -14,13 +14,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 @pytest.fixture
 def cl(tmp_path):
-    # codex-local.py reads codex-local.repos.json beside itself at import; the repository ships none.
+    # local-agents-run.py reads local-agents-run.repos.json beside itself at import; the repository ships none.
     home = tmp_path / "tool"
     home.mkdir()
-    shutil.copy(os.path.join(HERE, "codex-local.py"), home / "codex-local.py")
-    (home / "codex-local.repos.json").write_text(json.dumps({"x": {"home": str(tmp_path / "lane"), "launcher": "run.sh",
+    shutil.copy(os.path.join(HERE, "local-agents-run.py"), home / "local-agents-run.py")
+    (home / "local-agents-run.repos.json").write_text(json.dumps({"x": {"home": str(tmp_path / "lane"), "launcher": "run.sh",
                                                                     "repo": None, "wt_parent": str(tmp_path / "wt"), "gh": "o/r"}}))
-    spec = importlib.util.spec_from_file_location("codex_local_wt_parent", str(home / "codex-local.py"))
+    spec = importlib.util.spec_from_file_location("local_agents_run_wt_parent", str(home / "local-agents-run.py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

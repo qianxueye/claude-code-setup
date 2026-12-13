@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Remove finished git worktrees and their local branches for codex-local repositories; a dry run unless --apply.
+"""Remove finished git worktrees and their local branches for local-agents-run repositories; a dry run unless --apply.
 
 A worktree goes only when it is no open PR's head, no run uses it, it holds no unpushed or uncommitted work, no process
 has files open in it, and its work is finished: on the default branch, a merged or closed PR head, a retired run's
@@ -16,7 +16,7 @@ import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 TOOLS = os.path.dirname(os.path.realpath(__file__))
-REGISTRY = os.environ.get("REAPER_REGISTRY") or os.path.join(TOOLS, "codex-local.repos.json")
+REGISTRY = os.environ.get("REAPER_REGISTRY") or os.path.join(TOOLS, "local-agents-run.repos.json")
 RDISPATCH_RUNS = os.environ.get("REAPER_RDISPATCH_RUNS") or os.path.join(TOOLS, "remote-dispatch", "runs")
 LOG = os.environ.get("REAPER_LOG") or os.path.join(TOOLS, "worktree-reaper.log")
 LOCK = os.environ.get("REAPER_LOCK") or os.path.join(TOOLS, "worktree-reaper.lock")
@@ -73,12 +73,12 @@ def worktrees(repo: str) -> List[Dict[str, Any]]:
 
 
 def run_index(home: str, repo_key: str) -> Dict[str, Dict[str, Set[str]]]:
-    """codex-local and rdispatch runs by worktree path and branch: {"active": {...}, "retired": {...}}."""
+    """local-agents-run and rdispatch runs by worktree path and branch: {"active": {...}, "retired": {...}}."""
     idx: Dict[str, Set[str]] = {"active": set(), "retired": set()}
     try:
         entries = list(os.scandir(home))
     except OSError as e:
-        raise Unreadable("codex-local home %s: %s" % (home, e))
+        raise Unreadable("local-agents-run home %s: %s" % (home, e))
     for ent in entries:
         if not ent.is_dir(follow_symlinks=False):
             continue
@@ -232,7 +232,7 @@ def load_repo_cfg(key: str) -> Dict[str, Any]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--repo", action="append", required=True, help="codex-local registry key; repeatable")
+    ap.add_argument("--repo", action="append", required=True, help="local-agents-run registry key; repeatable")
     ap.add_argument("--path", help="judge only this worktree (used when a run is retired)")
     ap.add_argument("--apply", action="store_true", help="remove; without it nothing changes")
     ap.add_argument("--quiet", action="store_true", help="print only the summary")

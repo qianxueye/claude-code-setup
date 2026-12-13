@@ -1,9 +1,15 @@
 #!/usr/bin/python3
-"""PreToolUse guard: refuse any Bash command that runs `git stash` (User 2026-10-13)."""
+"""PreToolUse guard: refuse `git stash` and moving work by copying patches (cherry-pick, am, apply, patch)."""
 import json
+import os
 import re
 import shlex
 import sys
+
+COPY_REFUSAL = ("已拒绝：不得用复制补丁的方式搬运工作（git cherry-pick、git am、git apply、patch）。"
+                "请合并或快进原分支；目标不对时请让协调者在目标分支头上重新派工。")
+STASH_REFUSAL = ("已拒绝：用户规定不运行任何 `git stash` 命令（包括 `git stash list`）。"
+                 "需要保存改动时请提交到分支；需要查看 stash 时请告诉主会话，由用户执行。")
 
 OPTS_WITH_ARG = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"}
 
@@ -77,27 +83,62 @@ def split_heredocs(cmd):
                 shell_bodies.append("\n".join(body))
     return "\n".join(out), shell_bodies
 
+RAW_COPY = re.compile(r"(^|[\s;&|(`'\"])git(\s+(-[Cc]\s+\S+|--\S+|-\S+))*\s+(cherry-pick|am|apply)(\s|$|;|&|\|)")
+GIT_DIFFISH = re.compile(r"\bgit\s+(?:-\S+\s+(?:\S+\s+)?)*(?:diff|show|format-patch)\b")
+RECOVERY = {"cherry-pick": {"--abort", "--quit", "--skip"}, "am": {"--abort", "--quit", "--skip"}, "apply": {"--check", "--stat", "--numstat", "--summary"}}
+WRAPPERS = {
+    "sudo": {"-u", "-g", "-h", "-p", "-C", "-T", "-R", "-D", "--user", "--group", "--host", "--prompt", "--chroot", "--chdir"},
+    "xcrun": {"--sdk", "--toolchain", "-sdk", "-toolchain"},
+    "env": {"-u", "--unset", "-C", "--chdir"},
+    "exec": {"-a"},
+    "builtin": set(),
+    "command": set(),
+}
+QUERY_OPTIONS = {
+    "sudo": {"-l", "--list", "-v", "--validate", "-V", "--version", "--help"},
+    "xcrun": {"-f", "--find", "--show-sdk-path", "--show-sdk-version", "--show-sdk-platform-path", "--show-sdk-platform-version", "--version", "--help"},
+    "command": {"-v", "-V"},
+    "env": {"--help", "--version"},
+}
 
-def runs_stash(cmd: str) -> bool:
-    cmd, shell_bodies = split_heredocs(cmd)
-    if any(runs_stash(body) for body in shell_bodies):
-        return True
-    if any(runs_stash(part) for part in substitutions(cmd)):
-        return True
+
+def tokenize(cmd):
+    """Return (tokens, ok); a separator token is kept as its own element."""
     lexer = shlex.shlex(cmd, posix=True, punctuation_chars=";&|()\n")
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
     try:
-        tokens = list(lexer)
+        return list(lexer), True
     except ValueError:
-        return bool(RAW_STASH.search(cmd))  # unparsable: fail toward refusing
-    segments = [[]]
-    for token in tokens:
+        return [], False
+
+
+def invocations(cmd, cwd=None):
+    """Yield one dict per git or patch invocation: sub, args, dir (cwd after -C and cd); a patch also has fed (piped from git diff/show)."""
+    cmd, shell_bodies = split_heredocs(cmd)
+    for body in shell_bodies:
+        yield from invocations(body, cwd)
+    for part in substitutions(cmd):
+        yield from invocations(part, cwd)
+    toks, ok = tokenize(cmd)
+    if not ok:
+        for m in RAW_STASH.finditer(cmd):
+            yield {"sub": "stash", "args": [], "dir": cwd}
+        for m in RAW_COPY.finditer(cmd):
+            yield {"sub": m.group(4), "args": [], "dir": cwd}
+        return
+    segments, seps = [[]], [""]
+    for token in toks:
         if token and all(c in ";&|()\n" for c in token):
+            if not segments[-1] and not token.strip("\n") and seps[-1].strip("\n") == "|":
+                continue  # a line break after a pipe continues the pipeline
             segments.append([])
+            seps.append(token)
         else:
             segments[-1].append(token)
-    for toks in segments:
+    cur, prev = cwd, ""
+    for toks, sep in zip(segments, seps):
+        before, prev = prev, " ".join(toks)
         i = 0
         while i < len(toks):
             t = toks[i]
@@ -105,26 +146,14 @@ def runs_stash(cmd: str) -> bool:
                 i += 1
                 continue
             name = t.rsplit("/", 1)[-1]
-            if name in {"sudo", "xcrun", "builtin", "command", "exec", "env"}:
-                options_with_arg = {
-                    "sudo": {"-u", "-g", "-h", "-p", "-C", "-T", "-R", "-D", "--user", "--group", "--host", "--prompt", "--chroot", "--chdir"},
-                    "xcrun": {"--sdk", "--toolchain", "-sdk", "-toolchain"},
-                    "env": {"-u", "--unset", "-C", "--chdir"},
-                    "exec": {"-a"},
-                }.get(name, set())
-                query_options = {
-                    "sudo": {"-l", "--list", "-v", "--validate", "-V", "--version", "--help"},
-                    "xcrun": {"-f", "--find", "--show-sdk-path", "--show-sdk-version", "--show-sdk-platform-path", "--show-sdk-platform-version", "--version", "--help"},
-                    "command": {"-v", "-V"},
-                    "env": {"--help", "--version"},
-                }.get(name, set())
+            if name in WRAPPERS:
                 i += 1
                 while i < len(toks) and toks[i].startswith("-"):
                     option = toks[i]
-                    if option in query_options:
+                    if option in QUERY_OPTIONS.get(name, set()):
                         i = len(toks)
                         break
-                    i += 2 if option in options_with_arg else 1
+                    i += 2 if option in WRAPPERS[name] else 1
                     if option == "--":
                         break
                 continue
@@ -133,22 +162,45 @@ def runs_stash(cmd: str) -> bool:
                 while j < len(toks) and toks[j].startswith("-"):
                     option = toks[j]
                     if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", option):
-                        if j + 1 < len(toks) and runs_stash(toks[j + 1]):
-                            return True
+                        if j + 1 < len(toks):
+                            yield from invocations(toks[j + 1], cur)
                         break
                     j += 2 if option in {"-o", "-O"} else 1
                     if option == "--":
                         break
                 break
-            if t.rsplit("/", 1)[-1] != "git":
+            if name == "cd":
+                if i + 1 < len(toks) and not toks[i + 1].startswith("-"):
+                    cur = os.path.join(cur or os.getcwd(), os.path.expanduser(toks[i + 1]))
+                break
+            if name == "patch":
+                yield {"sub": "patch", "args": toks[i + 1:], "dir": cur, "fed": sep.strip("\n") == "|" and bool(GIT_DIFFISH.search(before))}
+                break
+            if name != "git":
                 break
             j = i + 1
+            where = cur
             while j < len(toks) and toks[j].startswith("-"):
+                if toks[j] == "-C" and j + 1 < len(toks):
+                    where = os.path.join(where or os.getcwd(), os.path.expanduser(toks[j + 1]))
                 j += 2 if toks[j] in OPTS_WITH_ARG else 1
-            if j < len(toks) and toks[j] == "stash":
-                return True
+            if j < len(toks):
+                yield {"sub": toks[j], "args": toks[j + 1:], "dir": where}
             break
-    return False
+
+
+def runs_stash(cmd: str) -> bool:
+    return any(inv["sub"] == "stash" for inv in invocations(cmd))
+
+
+def is_copy(inv):
+    sub, args = inv["sub"], inv["args"]
+    if sub in RECOVERY:
+        opts = args[:args.index("--")] if "--" in args else args  # operands after -- are never mode flags
+        if sub == "apply":
+            return "--apply" in opts or not RECOVERY[sub].intersection(opts)
+        return not (opts and "--" not in args and set(opts) <= RECOVERY[sub])
+    return sub == "patch" and "--dry-run" not in args and inv["fed"]
 
 
 def main() -> None:
@@ -159,9 +211,12 @@ def main() -> None:
     if data.get("tool_name") != "Bash":
         return
     cmd = (data.get("tool_input") or {}).get("command") or ""
-    if runs_stash(cmd):
-        print("已拒绝：用户 2026-10-13 规定不运行任何 `git stash` 命令（包括 `git stash list`）。"
-              "需要保存改动时请提交到分支；需要查看 stash 时请告诉主会话，由用户执行。", file=sys.stderr)
+    invs = list(invocations(cmd, data.get("cwd") or os.getcwd()))
+    if any(inv["sub"] == "stash" for inv in invs):
+        print(STASH_REFUSAL, file=sys.stderr)
+        sys.exit(2)
+    if any(is_copy(inv) for inv in invs):
+        print(COPY_REFUSAL, file=sys.stderr)
         sys.exit(2)
 
 

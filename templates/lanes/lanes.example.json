@@ -1,0 +1,109 @@
+{
+  "marker": "lane-role",
+  "rulings": [],
+  "common": {
+    "start": [
+      "the role-autoregister hook registers the role from the marker line",
+      "reconcile the queue lines this role owns with live PR state"
+    ],
+    "tools": [
+      "work-owed-watch.py --report",
+      "stray-procs.sh <own worktree> before reporting"
+    ],
+    "after_account_switch": [
+      "start every lane from `lane-start.py <role>`; the marker line re-registers the role, overwriting the old session id in roles.json",
+      "turn Remote Control back on for the sessions you follow from another device",
+      "re-enable claude.ai catalog plugins and skills the lanes use; local ~/.claude hooks, tools and state need nothing",
+      "artifacts published under the old account stay there; republish any a lane still needs"
+    ]
+  },
+  "roles": {
+    "coordinator": {
+      "model": "opus",
+      "effort": "high",
+      "duties": [
+        "dispatch to lanes and report to the user",
+        "records, rulings and user questions",
+        "start and replace lanes only from lane-start.py"
+      ],
+      "escalates": [
+        "user decisions"
+      ],
+      "monitors": [],
+      "note": "arms no monitors; the supervisor owns them"
+    },
+    "supervisor": {
+      "model": "sonnet",
+      "effort": "medium",
+      "duties": [
+        "own the merge-queue and work-owed-watch monitors",
+        "collect, retire and route ended runs",
+        "triage a batch gate failure: culprit with evidence, mark it draft, lift the pause",
+        "route free executor slots"
+      ],
+      "escalates": [
+        "redesigns",
+        "user questions",
+        "design choices",
+        "cross-lane conflicts",
+        "holds"
+      ],
+      "monitors": [
+        {
+          "name": "work-owed watch",
+          "timeout_min": 30,
+          "rearm": "at expiry",
+          "command": "tail -n 0 -F ~/.claude/tools/work-owed-watch.log | grep -E --line-buffered 'dispatch now|dispatch owed|could not wake|uncollected|ended|stale|Traceback|Error' | awk '{print substr($0,1,220); fflush()}'"
+        }
+      ]
+    },
+    "collector": {
+      "model": "opus",
+      "effort": "medium",
+      "duties": [
+        "collect ended runs routed to it",
+        "land branches and publish"
+      ],
+      "escalates": [
+        "design choices",
+        "cross-lane conflicts"
+      ],
+      "monitors": []
+    },
+    "review-threads": {
+      "model": "opus",
+      "effort": "medium",
+      "duties": [
+        "answer and resolve review threads",
+        "fix in place findings that need fixing; record the rest as deferred"
+      ],
+      "escalates": [
+        "PRs past the review round cap"
+      ],
+      "monitors": []
+    },
+    "design": {
+      "model": "opus",
+      "effort": "high",
+      "duties": [
+        "design and land packages on money, order or protection paths"
+      ],
+      "escalates": [
+        "design choices",
+        "user questions"
+      ],
+      "monitors": []
+    },
+    "docs": {
+      "model": "sonnet",
+      "effort": "medium",
+      "duties": [
+        "documentation and handbook PRs"
+      ],
+      "escalates": [
+        "behaviour questions"
+      ],
+      "monitors": []
+    }
+  }
+}

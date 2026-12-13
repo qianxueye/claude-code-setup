@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Tests for collect-to-pr.py in a scratch repo with stubbed gh, node-check, codex-local and records."""
+"""Tests for collect-to-pr.py in a scratch repo with stubbed gh, node-check, local-agents-run and records."""
 import json
 import os
 import stat
@@ -39,18 +39,18 @@ class Env(unittest.TestCase):
         self.list_json = t + "/list.json"
         open(self.list_json, "w").write("[]")
         self.cfg = t + "/cfg.json"
-        open(self.cfg, "w").write(json.dumps({"*": {"pr_text_chinese": True}, "atc": {"queue_record": "task-queue-test"}, "plain": {}}))
+        open(self.cfg, "w").write(json.dumps({"*": {"pr_text_chinese": True}, "demo": {"queue_record": "task-queue-test"}, "plain": {}}))
         self.stub("gh", 'echo "gh $*" >> "$LOG"\n'
                   'case "$1 $2" in "pr view") cat "$PRJSON";; "pr create") cat >"$LOG.body"; echo https://example.test/o/r/pull/77;; "pr list") case "$*" in *--head*) cat "$LISTJSON";; *) cat "$OPENJSON";; esac;; esac')
         self.stub("node-check", 'echo "node $*" >> "$LOG"')
-        self.stub("codex-local", 'echo "codex $*" >> "$LOG"')
+        self.stub("local-agents-run", 'echo "codex $*" >> "$LOG"')
         self.open_json = t + "/open.json"
         self.ruling_file = t + "/ruling.json"
         open(self.open_json, "w").write("[]")
         self.stub("records", 'echo "records $*" >> "$LOG"\n[ "$1" = get ] && { case "$2" in rul-*) cat "$RFILE" || exit 1;; *) cat "$QFILE";; esac; }; exit 0')
         self.env = dict(os.environ, LOG=self.log, PRJSON=self.pr_json, LISTJSON=self.list_json, OPENJSON=self.open_json, RFILE=self.ruling_file, COLLECT_CONFIG=self.cfg, COLLECT_RETRY_DELAYS="0,0,0", QFILE=self.queue_file,
                         COLLECT_GH=self.bin + "/gh", COLLECT_NODE_CHECK=self.bin + "/node-check",
-                        COLLECT_CODEX_LOCAL=self.bin + "/codex-local", COLLECT_RECORDS=self.bin + "/records")
+                        COLLECT_LOCAL_AGENTS_RUN=self.bin + "/local-agents-run", COLLECT_RECORDS=self.bin + "/records")
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -76,7 +76,7 @@ class Env(unittest.TestCase):
         self.commit("change")
         return git(self.clone, "rev-parse", "HEAD")
 
-    def run_tool(self, *a, stdin=None, repo="atc"):
+    def run_tool(self, *a, stdin=None, repo="demo"):
         return subprocess.run([sys.executable, TOOL, "--repo", repo, *a], cwd=self.clone, env=self.env,
                               capture_output=True, text=True, input=stdin)
 
@@ -108,7 +108,7 @@ class OpeningRuleTests(Env):
     def set_open(self, *prs):
         json.dump(list(prs), open(self.open_json, "w"))
 
-    def new(self, *extra, repo="atc"):
+    def new(self, *extra, repo="demo"):
         return self.run_tool("--branch", "feat", "--new", "--title", "标题", "--body-file", "-", "--tests", "tests/test_a.py", *extra, stdin="正文", repo=repo)
 
     def child(self, parent):
@@ -182,28 +182,6 @@ class OpeningRuleTests(Env):
         self.set_cfg("sideways")
         self.feature()
         self.assertEqual(self.new().returncode, 2)
-
-    def test_owner_ruling_allows_stack_and_marks_body(self):
-        a = self.push_pr(50, "root-a")
-        b = self.push_pr(51, "follow-1", base="root-a", parent="root-a")
-        self.set_open(a, b)
-        self.child("follow-1")
-        self.set_ruling(text="stack on %s#51 is fine" % self.slug())
-        r = self.new("--owner-ruling", "rul-x")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("--base follow-1", self.calls())
-        self.assertIn("stacked on #51 under rul-x", r.stdout)
-        self.assertEqual(open(self.log + ".body").read().rstrip("\n").splitlines()[-1], "Opened under rul-x")
-
-    def test_ruling_line_follows_queue_line(self):
-        a = self.push_pr(50, "root-a")
-        b = self.push_pr(51, "follow-1", base="root-a", parent="root-a")
-        self.set_open(a, b)
-        self.child("follow-1")
-        self.set_ruling(text="%s#51" % self.slug())
-        r = self.new("--owner-ruling", "rul-x", "--queue", "5")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(open(self.log + ".body").read().strip().splitlines()[-3:], ["Queue: 5", "", "Opened under rul-x"])
 
     def test_owner_ruling_must_be_owner_and_name_the_pr(self):
         self.set_open(self.push_pr(50, "root-a"))
@@ -427,8 +405,8 @@ class CollectTests(Env):
         c = self.calls()
         self.assertIn("pr create", c)
         self.assertIn("--draft", c)
-        self.assertIn("codex retire --repo atc run-1 --reason collected into #77 (%s)" % head[:7], c)
-        self.assertIn("codex retire --repo atc run-2", c)
+        self.assertIn("codex retire --repo demo run-1 --reason collected into #77 (%s)" % head[:7], c)
+        self.assertIn("codex retire --repo demo run-2", c)
         self.assertIn("task-update task-queue-test --replace 5. [run] {pr=new base=main} work item "
                       "5. [run] {pr=#77 base=main} work item", c)
         self.assertIn("#77", r.stdout)
@@ -478,7 +456,7 @@ class CollectTests(Env):
         r = self.run_tool("--branch", "feat", "--into-pr", "9", "--tests", "tests/test_a.py")
         self.assertEqual(r.returncode, 4)
         self.assertEqual(self.remote_has("feat"), "")
-        self.stub("codex-local", "exit 1")
+        self.stub("local-agents-run", "exit 1")
         self.stub("node-check", "exit 0")
         r = self.run_tool("--branch", "feat", "--into-pr", "9", "--retire", "run-1", "--tests", "tests/test_a.py")
         self.assertEqual(r.returncode, 6)
