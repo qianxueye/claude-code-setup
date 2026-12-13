@@ -11,7 +11,8 @@
   "no_capacity_wait_sec": 1800,
   "stop_block_cap": 2,
   "idle_abort_min": 60,
-  "provider_reason_max_level": 3
+  "provider_reason_max_level": 3,
+  "review_round_budget": 2
  },
  "levels": {
   "L1": {
@@ -287,6 +288,24 @@
    "slots_per_node": 1
   }
  },
+ "require_design_record": {
+  "enabled": false,
+  "paths": [
+   "src/orders/",
+   "src/payments/*"
+  ]
+ },
+ "cheap_verify_first": {
+  "enabled": false,
+  "repos": [
+   "project-a"
+  ],
+  "max_seconds": 300,
+  "cmd": "scripts/preflight.sh --phase cheap"
+ },
+ "refuse_added_tests": {
+  "enabled": false
+ },
  "hooks": {
   "protected_paths": [
    "~/records-store"
@@ -345,6 +364,10 @@
   "hooks.direct_codex_wave_open": "plain configuration; while true the pre hook lets a direct local-agents-run.py run --wave through, for wave fix rounds rdispatch does not take yet; edit hooks.direct_codex_wave_open in this file",
   "levels": "plain configuration (difficulty routing): a task starts at its effective level; an unavailable or peak-window model is replaced by an entry of the same or a higher level; a model failure moves up one level, never down; edit levels in this file",
   "levels.L4.share.fraction": "plain configuration; the fraction of L4 tasks (chosen by the sha256 of the task name) that run on the share model first; edit levels.L4.share in this file",
-  "spec.difficulty": "LLM seat: the dispatching seat sets spec.difficulty (1-5) and states spec.difficulty_reason; spec.review_round is recorded only and never lifts the level"
+  "spec.difficulty": "LLM seat: the dispatching seat sets spec.difficulty (1-5) and states spec.difficulty_reason; spec.review_round is recorded only and never lifts the level",
+  "limits.review_round_budget": "plain configuration; reviewed heads an executor may spend on a package before the owner sends the redesign packet; printed in each brief, spec.review_round_budget overrides",
+  "require_design_record": "plain configuration; with enabled true, a run at difficulty 4 or higher whose allowed_write_paths overlap paths needs spec.design_record (a task record with non-empty State model, Invariants and Verify sections; Verify must hold a test id (path::name), a command in backticks (an inline code span containing a space, or a fenced block) or a line starting with `$ `); paths lists the code that needs a design record first",
+  "cheap_verify_first": "plain configuration; with enabled true and spec.repo in repos, verify runs cmd (the repository's cheap check phase) before the named tests; max_seconds is the longest measured cheap-phase duration under which it may be enabled",
+  "refuse_added_tests": "plain configuration; with enabled true, check_patch refuses a patch that adds a test file or test function unless spec.test_approval names a stored approval record (kind ruling, status current or decided)"
  }
 }

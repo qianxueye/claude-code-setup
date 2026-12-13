@@ -27,7 +27,7 @@
         "hand a launch or a collection to the supervisor by one message carrying the record id and the spec path; for a run this session owns, record the hand-off first (`local-agents-run.py handoff <task> --to supervisor`)",
         "answer the supervisor's [ask] and design waits",
         "a background Agent brief for PR work starts with `Work-PR: owner/name#N`",
-        "start and replace lanes only from lane-start.py"
+        "start and replace sessions only from lane-start.py"
       ],
       "escalates": [
         "user decisions"
@@ -41,19 +41,21 @@
       "duties": [
         "arm the board tick (crons below) and send the coordinator its cron id",
         "own the merge-queue and work-owed-watch monitors",
+        "read the report's escalation list at each tick",
         "collect, retire and route ended runs, including runs the work-owed guard routes to this session",
         "launch runs only from specs the coordinator stored; a ready item without a readable spec goes back to the coordinator unmarked",
         "own queue lines whose next step is collect, push, land or wait (owner=supervisor); write notes only on operational waits",
         "triage a batch gate failure: culprit with evidence, mark it draft, lift the pause",
         "route free executor slots",
-        "a background Agent brief for PR work starts with `Work-PR: owner/name#N`"
+        "a background Agent brief for PR work starts with `Work-PR: owner/name#N`",
+        "write the verdict marker for a head whose only findings are P2/P3 with 0 unresolved threads"
       ],
       "escalates": [
-        "redesigns",
+        "redesign and gate-only records",
         "user questions",
         "design choices",
         "cross-lane conflicts",
-        "holds",
+        "holds and drop markers",
         "a train pause or red main it cannot clear",
         "[ask] and design waits"
       ],
@@ -62,7 +64,7 @@
           "name": "work-owed watch",
           "timeout_min": 30,
           "rearm": "at expiry",
-          "command": "tail -n 0 -F ~/.claude/tools/work-owed-watch.log | grep -E --line-buffered 'dispatch now|dispatch owed|could not wake|uncollected|ended|stale|Traceback|Error' | awk '{print substr($0,1,220); fflush()}'"
+          "command": "tail -n 0 -F ~/.claude/tools/work-owed-watch.log | grep -v --line-buffered '^ESCALATED ' | grep -E --line-buffered 'dispatch now|dispatch owed|could not wake|uncollected|ended|stale|Traceback|Error' | awk '{print substr($0,1,220); fflush()}'"
         },
         {
           "name": "merge queue (set the project's merge-queue log path)",
@@ -79,51 +81,19 @@
         }
       ]
     },
-    "collector": {
+    "package": {
       "model": "opus",
       "effort": "medium",
+      "note": "effort high only when the package must design or decide (ambiguous requirements, cross-module invariants, concurrency, a redesign without a settled record); medium when it applies a settled record or fixes bounded findings; never chosen by area or because it touches money",
       "duties": [
-        "collect ended runs routed to it",
-        "land branches and publish"
+        "own one package end to end: fix rounds, land step, publish",
+        "collect its runs through typed subagents",
+        "write a handoff task record and end when the PR merges or is handed back"
       ],
       "escalates": [
-        "design choices",
-        "cross-lane conflicts"
-      ],
-      "monitors": []
-    },
-    "review-threads": {
-      "model": "opus",
-      "effort": "medium",
-      "duties": [
-        "answer and resolve review threads",
-        "fix in place findings that need fixing; record the rest as deferred"
-      ],
-      "escalates": [
-        "PRs past the review round cap"
-      ],
-      "monitors": []
-    },
-    "design": {
-      "model": "opus",
-      "effort": "high",
-      "duties": [
-        "design and land packages on money, order or protection paths"
-      ],
-      "escalates": [
-        "design choices",
+        "redesign past the review round cap",
+        "design choices outside the package's rulings",
         "user questions"
-      ],
-      "monitors": []
-    },
-    "docs": {
-      "model": "sonnet",
-      "effort": "medium",
-      "duties": [
-        "documentation and handbook PRs"
-      ],
-      "escalates": [
-        "behaviour questions"
       ],
       "monitors": []
     }
