@@ -59,6 +59,12 @@ While the board has ready items, every free worker slot is filled. Backlog (fini
   - one no-attach line per PR that is mentioned but not worked on.
 - **CI is measured, not guessed.** Use job start offsets and per-shard planned-versus-actual times before changing the gate. Structure checks once queued behind the test shards because of an unused `needs:` dependency.
 - **Edit running scripts atomically:** write a temp file, then `os.replace`. A long-running shell script edited in place broke a live batch.
+- **A main-red pause must not stop enqueueing.** If the merge train exits on a main-red wait before the per-PR loop that writes its queue entries, and the red probe covers only queued PRs, a fix reviewed after the pause is never probed. Until the train enqueues while paused: the tick a main-red fix gets a clean verdict, check its queue entry; if it is missing, write it dated at the review's `submitted_at` in UTC, with the Owner's allow.
+- **Verdicts live in review bodies.** The remote reviewer's `head=<sha> verdict=` marker is in the PR review (`gh api repos/<r>/pulls/<n>/reviews`), not in issue comments. A status line that says "no verdict" comes from reading the reviews.
+- **A gate counts what its rule forbids.** A base-merge land rule that counted every base merge on the branch refused each later push of a twice-merged branch, though the rule only forbids adding one. Before enforcing a gate, run it over the open branches and check every refusal against the rule text.
+- **Attribute a red test from origin/main.** A batch failure lists ids from the batch tree. Run `git grep <test> origin/main` before calling it a main defect; the test may exist only in a PR's restored tests.
+- **A brief's premise carries its evidence.** "Reuse the existing X" cites X at file:line before dispatch. A brief once assumed an auth-code set that did not exist, and the executor skipped that change without saying so; the collector's per-change check caught it.
+- **Very large single-page docs are beyond the fetch tool.** A vendor API reference of about 400k characters on one page is truncated by the fetcher, which also ignores `#` anchors. Ask the Owner to paste the section, or read it with the browser by element id.
 
 ## Tools this loop relies on
 
