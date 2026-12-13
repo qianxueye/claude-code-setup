@@ -34,6 +34,9 @@ CONFIG_PATH = os.environ.get("RDISPATCH_CONFIG") or os.path.join(TOOLS, "rdispat
 LOCAL_AGENTS_RUN = os.environ.get("RDISPATCH_LOCAL_AGENTS_RUN") or os.path.join(TOOLS, "local-agents-run.py")
 WAVE_TOOL = os.environ.get("RDISPATCH_WAVE_TOOL") or os.path.join(TOOLS, "wave.py")
 PY = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+_PF_SPEC = importlib.util.spec_from_file_location("pytest_failures", os.path.join(TOOLS, "pytest_failures.py"))
+pfail = importlib.util.module_from_spec(_PF_SPEC)
+_PF_SPEC.loader.exec_module(pfail)  # type: ignore[union-attr]
 _RUN_FLAGS: List[frozenset] = []
 
 
@@ -66,7 +69,8 @@ LIMITS = {
     "verify_timeout_sec": 1200, "verify_gate_sec": 900, "receipt_lines": 40, "hunk_lines": 20, "verify_tail_lines": 8,
     "stat_lines": 12, "context_lines": 400, "line_chars": 200, "no_capacity_wait_sec": 1800,
     "slot_check_sec": 10, "tunnel_wait_sec": 30, "tunnel_margin_sec": 600,
-    "check_repairs": 1, "goal_sentences": 2, "idle_sec": 2700, "idle_abort_min": 60, "provider_reason_max_level": 3,
+    "check_repairs": 1, "goal_sentences": 2, "idle_sec": 2700, "idle_abort_min": 60, "idle_abort_input_tokens": None,
+    "provider_reason_max_level": 3,
     "review_round_budget": 2,
 }
 RUNG_CAPS = ("timeout_sec", "max_turns", "repair_rounds")  # rdispatch.json providers.<name>.limits may lower these for its rungs
@@ -87,6 +91,7 @@ DEFAULT_CONFIG = {
     "require_design_record": {"enabled": False, "paths": []},
     "cheap_verify_first": {"enabled": False, "repos": [], "max_seconds": 300, "cmd": ""},
     "refuse_added_tests": {"enabled": False},
+    "env_verify": [],
     "packages": {"refactor": {"min_difficulty": 4, "require_steps": True}, "slim": {"min_difficulty": 3, "require_steps": True}},
     "providers": {"codex": {"nodes": []}, "deepseek": {"enabled": False, "peak_utc": {"weekdays": [0, 1, 2, 3, 4],
                                                                                         "ranges": ["01:00-04:00", "06:00-10:00"]}}},
@@ -95,6 +100,14 @@ DEFAULT_CONFIG = {
 }
 FINAL = {"accepted", "handback", "refused", "orphaned"}
 LAUNCH_GRACE_SEC = 360  # above local-agents-run's 300 s ssh cap for the start step
+# Input tokens so far from pi-events.jsonl assistant message_end usage; Codex exec reports usage only at exit.
+TOKENS_PY = ("import json,sys\nt=0\n"
+             "for l in open(sys.argv[1],'rb'):\n"
+             " if l.startswith(b'{\"type\":\"message_end\"'):\n"
+             "  m=json.loads(l).get('message') or {}\n"
+             "  u=m.get('usage') or {} if m.get('role')=='assistant' else {}\n"
+             "  t+=int(u.get('input') or 0)+int(u.get('cacheRead') or 0)\n"
+             "print(t)")
 IDLE_PY = "import os,sys,time;m=[os.path.getmtime(p) for p in sys.argv[1:] if os.path.exists(p)];print(int(time.time()-max(m)) if m else '')"
 STEP_RE = r'^\{"type":"item\.completed","item":\{"id":"[^"]*","type":"(command_execution|file_change|mcp_tool_call|web_search)"'
 SPEC_KEYS = {"repo", "task", "difficulty", "difficulty_reason", "review_round", "design_record", "provider", "provider_reason", "fallback_provider", "red_test", "must_not_change", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
@@ -585,15 +598,39 @@ def guard_hits(files: List[Dict[str, Any]], guard: List[Dict[str, Any]]) -> List
     return hits
 
 
+def change_checks(spec: Dict[str, Any], cfg: Dict[str, Any], base_sha: str) -> str:
+    """Verify steps chosen on the node by what the tree changed against base_sha, from rdispatch.json repos.<repo>.change_checks; "" without it."""
+    cc = ((cfg.get("repos") or {}).get(spec.get("repo")) or {}).get("change_checks") or {}
+    if not cc:
+        return ""
+    q, b = shlex.quote, shlex.quote(base_sha)
+    L = ['CC="$TMPDIR/rdispatch-change"; rm -rf "$CC"; mkdir -p "$CC"',
+         '{ git diff --name-only %s; git ls-files -o --exclude-standard; } > "$CC/changed" 2>/dev/null' % b]
+    if cc.get("surface_test"):
+        t = q(cc["surface_test"])
+        L += ['if [ -f %s ]; then { grep -oE \'"[^"]+"\' %s | tr -d \'"\'; echo %s; } > "$CC/surface"' % (t, t, t),
+              '  if grep -qxF -f "$CC/surface" "$CC/changed"; then echo "rdispatch: the change touches a file %s pins; running it"; %s %s || exit $?; fi' % (t, cc["pytest"], t),
+              'fi']
+    if cc.get("mypy"):
+        L += ['{ git diff --name-only --diff-filter=A %s -- \'*.py\'; git ls-files -o --exclude-standard -- \'*.py\'; } > "$CC/added" 2>/dev/null' % b,
+              'git diff %s -- \'*.py\' > "$CC/py.diff" 2>/dev/null' % b,
+              'if [ -s "$CC/added" ] && grep -qE \'^-[[:space:]]*(async[[:space:]]+)?(def|class)[[:space:]]\' "$CC/py.diff"; then',
+              '  echo "rdispatch: the change adds a module and removes definitions; running the type check"; %s || exit $?' % cc["mypy"],
+              'fi']
+    return "\n".join(L)
+
+
 def verify_script(spec: Dict[str, Any], cfg: Dict[str, Any], base_sha: str) -> str:
-    """The verify file's body: verify_cmd, then with red_test the green run on the checkout and the red run on a base copy that has only the test-file hunks."""
+    """The verify file's body: verify_cmd and the change checks, then with red_test the green run on the checkout and the red run on a base copy that has only the test-file hunks."""
     cv = cfg.get("cheap_verify_first") or {}
     first = ""
     if cv.get("enabled") and cv.get("cmd") and spec.get("repo") in (cv.get("repos") or []):
         first = ('C="$TMPDIR/rdispatch-cheap.log"; ( %s ) > "$C" 2>&1 || { echo "cheap phase failed: %s"; tail -n 40 "$C"; exit 1; }\n'
                  % (cv["cmd"], cv["cmd"].replace('"', "'")))
+    ext = change_checks(spec, cfg, base_sha)
+    body = first + spec["verify_cmd"] + ('\nrc=$?; [ "$rc" = 0 ] || exit "$rc"\n' + ext if ext else "")
     if not spec.get("red_test"):
-        return first + spec["verify_cmd"]
+        return body
     q = shlex.quote
     ids = " ".join(q(i) for i in spec["red_test"])
     py = " ".join(q(x) for x in cfg["pytest"])
@@ -601,7 +638,7 @@ def verify_script(spec: Dict[str, Any], cfg: Dict[str, Any], base_sha: str) -> s
     return "\n".join([
         'R="$TMPDIR/rdispatch-red"; rm -rf "$R"; mkdir -p "$R"',
         "(",
-        first + spec["verify_cmd"],
+        body,
         ")",
         'rc=$?; echo "$rc" > "$R/verify.rc"; [ "$rc" = 0 ] || exit "$rc"',
         "git add -N . >/dev/null 2>&1",
@@ -863,6 +900,27 @@ def paths_overlap(a: List[str], b: List[str]) -> List[str]:
 # ---------------------------------------------------------------- errors, fingerprints, hints
 
 ERR_RE = re.compile(r"(FAILED|ERROR|Error|error:|AssertionError|assert |Traceback|^E\s{2,}|failed|Exception)")
+PYTEST_FINAL_RE = re.compile(r"^=* ?\d+ (failed|passed|errors?)\b.* in [\d.]+s\b")
+
+
+def env_failure(log: str, rules: List[Dict[str, str]]) -> str:
+    """The rdispatch.json env_verify cause when pytest ran last and every failed or errored test ends in one rule, else ""."""
+    lines = [x.rstrip() for x in log.splitlines()]
+    shown = [x for x in lines if x.strip()]
+    entries = [x for x in lines if re.match(r"^(FAILED|ERROR) \S", x)]
+    if not rules or not shown or not PYTEST_FINAL_RE.match(shown[-1]) or not entries:
+        return ""
+    sections = pfail.failure_sections(lines)
+    if len(sections) != len(entries):
+        return ""
+    causes = set()
+    for sec in sections:
+        end = pfail.section_end(sec)
+        hit = next((r["cause"] for r in rules if end and end == (r["file"], r["exception"]) and any(r["text"] in x for x in sec)), None)
+        if hit is None:
+            return ""
+        causes.add(hit)
+    return "; ".join(sorted(causes))
 
 
 def compress_error(log: str, limit: int) -> str:
@@ -1345,6 +1403,11 @@ class CodexProvider(Provider):
     def worker_model(self, att: Dict[str, Any]) -> str:
         return att["model"]
 
+    def tokens_capped(self) -> bool:
+        """Whether polls read live input tokens: a pi-engine run under an idle_abort_input_tokens cap."""
+        pl = (getattr(self, "pcfg", None) or {}).get("limits") or {}
+        return self.engine == "pi" and pl.get("idle_abort_input_tokens", self.lim.get("idle_abort_input_tokens")) is not None
+
     def poll(self, h: Dict[str, Any]) -> Dict[str, Any]:
         d, g = shlex.quote(h["rdir"]), shlex.quote(h["gate"])
         script = "\n".join([
@@ -1363,6 +1426,8 @@ class CodexProvider(Provider):
                 d, shlex.quote(h["repo_dir"] or "") if h.get("repo_dir") else "__none__", d, shlex.quote(h["base_sha"]), shlex.quote(h["base_sha"])),
             "true",
         ]) + "\n"
+        if self.tokens_capped():
+            script += "echo \"TOKENS $(python3 -c %s %s/pi-events.jsonl 2>/dev/null)\"\n" % (shlex.quote(TOKENS_PY), d)
         r = self._ssh(h, script, timeout=30)
         if r.returncode:
             h["lost"] += 1
@@ -1373,9 +1438,11 @@ class CodexProvider(Provider):
         h["steps"] = int(m.group(1)) if m else h.get("steps", 0)
         m = re.search(r"^IDLE (\d+)", out, re.M)
         h["idle_s"] = int(m.group(1)) if m else None
+        m = re.search(r"^TOKENS (\d+)", out, re.M)
+        h["tokens"] = int(m.group(1)) if m else h.get("tokens", 0)
         diff = re.search(r"^DIFF (\d+ \d+)$", out, re.M)
         if diff and diff.group(1) != h.get("diff_sig"):
-            h["diff_sig"], h["diff_at"] = diff.group(1), time.time()
+            h["diff_sig"], h["diff_at"], h["diff_tokens"] = diff.group(1), time.time(), h["tokens"]
         ex = re.search(r"^EXIT (.*)$", out, re.M)
         line = ex.group(1).strip() if ex else ""
         if "MISSING" in out.split():
@@ -1391,7 +1458,8 @@ class CodexProvider(Provider):
             if h["dead"] >= 2:
                 return {"phase": "exited", "steps": h["steps"], "exit_code": None, "exit_line": "ended without an exit-status file"}
         return {"phase": "running", "steps": h["steps"], "idle_s": h.get("idle_s"),
-                "diff_idle_s": time.time() - h["diff_at"] if diff and h.get("diff_at") else 0}
+                "diff_idle_s": time.time() - h["diff_at"] if diff and h.get("diff_at") else 0,
+                "diff_idle_tokens": h["tokens"] - h.get("diff_tokens", h["tokens"]) if diff and h.get("diff_at") else 0}
 
     def abort(self, h: Dict[str, Any], reason: str) -> None:
         d, g = h["rdir"], h["gate"]
@@ -1690,6 +1758,8 @@ class Dispatcher:
                 st["attempts"].append({k: v for k, v in res.items() if k not in ("patch_bytes", "patch_text")})
                 self.save(st)
                 last = res
+                if res["outcome"] == "infra" and res["reason"] == "verify_env":  # another node or model meets the same environment
+                    return self.final(st, "handback", "verify_env: %s" % res["detail"], start, res)
                 if res["outcome"] == "infra":
                     infra += 1
                     n_left = self.lim["infra_retries"] - infra
@@ -1791,7 +1861,7 @@ class Dispatcher:
         """Watch a launched run through gate, verify and integrity to its result; `collect` resumes here for a gone dispatcher."""
         logdir = res["logdir"]
         try:
-            aborted, idle_for = "", 0.0
+            aborted, idle_for = "", ""
             check: Optional[Dict[str, Any]] = None
             patch = b""
             while True:
@@ -1802,12 +1872,13 @@ class Dispatcher:
                     prov.abort(h, "idle")
                     raise InfraError("stall", res["node"], "no worker event for %d s" % p["idle_s"])
                 if not aborted:
+                    idle = self.idle_note(res["provider"], p) if p["phase"] == "running" else ""
                     if spec["max_turns"] is not None and p.get("steps", 0) > spec["max_turns"]:
                         aborted = "max_turns"
                     elif p["phase"] != "exited" and self.clock() > deadline:
                         aborted = "timeout"
-                    elif p["phase"] == "running" and p.get("diff_idle_s", 0) > 60 * (((self.cfg["providers"].get(res["provider"]) or {}).get("limits") or {}).get("idle_abort_min") or self.lim["idle_abort_min"]):
-                        aborted, idle_for = "idle", p["diff_idle_s"]
+                    elif idle:
+                        aborted, idle_for = "idle", idle
                     if aborted and p["phase"] != "exited":
                         prov.abort(h, aborted)
                 if p["phase"] == "gate" and not aborted:
@@ -1831,7 +1902,7 @@ class Dispatcher:
             if aborted:
                 patch = prov.fetch_patch(h)
                 res.update(outcome="fail", reason=aborted, detail="stopped after %s" % (
-                    "%d s" % spec["timeout_sec"] if aborted == "timeout" else "no diff change for %d s" % idle_for if aborted == "idle" else "%d tool steps" % spec["max_turns"]))
+                    "%d s" % spec["timeout_sec"] if aborted == "timeout" else idle_for if aborted == "idle" else "%d tool steps" % spec["max_turns"]))
                 return self.close_fail(prov, h, res, patch, logdir, t0)
             kind = prov.exit_class(h, p)
             if kind:
@@ -1868,6 +1939,13 @@ class Dispatcher:
                 raise InfraError("gate", res["node"], "verify did not run (gate missed or verify-rc unreadable); patch kept in unverified.patch")
             red = self.red_check(prov, h, spec, res) if spec.get("red_test") else None
             if rc != 0 and not (red and red["verify_rc"] == "0"):
+                rules = self.cfg.get("env_verify") or []
+                env = env_failure(vlog, rules) if rc == 1 and not set(check["files"]) & {r["file"] for r in rules} else ""
+                if env:
+                    res["patch"] = os.path.join(logdir, "unverified.patch")
+                    with open(res["patch"], "wb") as f:
+                        f.write(patch)
+                    raise InfraError("verify_env", res["node"], "verify failed only because %s; patch kept in unverified.patch" % env)
                 err = compress_error(vlog, self.lim["error_chars"])
                 if rc == 124:
                     err = "verify timed out after %d s" % self.lim["verify_timeout_sec"]
@@ -1887,6 +1965,16 @@ class Dispatcher:
             return res
         except InfraError as e:
             return self.infra(prov, h, res, e, t0)
+
+    def idle_note(self, provider: str, p: Dict[str, Any]) -> str:
+        """Why a running attempt with no diff progress ends as idle (time or input tokens past its limit), else ""."""
+        pl = ((self.cfg["providers"].get(provider) or {}).get("limits") or {})
+        if p.get("diff_idle_s", 0) > 60 * (pl.get("idle_abort_min") or self.lim["idle_abort_min"]):
+            return "no diff change for %d s" % p["diff_idle_s"]
+        cap = pl.get("idle_abort_input_tokens", self.lim.get("idle_abort_input_tokens"))
+        if cap is not None and p.get("diff_idle_tokens", 0) > cap:
+            return "no diff change over %d input tokens" % p["diff_idle_tokens"]
+        return ""
 
     def check(self, spec: Dict[str, Any], patch: bytes, base_sha: str = "") -> Dict[str, Any]:
         text, args = patch.decode("utf-8", "replace"), (spec["allowed_write_paths"], spec["max_diff_lines"], spec.get("guard"))
@@ -1953,7 +2041,7 @@ class Dispatcher:
             return False
 
     def infra(self, prov: Provider, h: Dict[str, Any], res: Dict[str, Any], e: InfraError, t0: float) -> Dict[str, Any]:
-        if e.kind == "endpoint" or res.get("collected"):  # the model's server failed, or the dispatcher did: no cooldown, no other node
+        if e.kind in ("endpoint", "verify_env") or res.get("collected"):  # the model's server, the build environment or the dispatcher failed: no cooldown
             res["retry_node"] = False
         else:
             self.health.fail(e.node, e.kind, e.detail)
