@@ -2945,6 +2945,7 @@ WEB_HOST_PREAMBLE = (
     "`origin/main` in your checkout is this run's base commit; use it for any prove-on-origin/main step. The Python environment "
     "is ready (.venv/bin is first on PATH): run tests with `python -m pytest -q -o addopts= <paths>`. A PostgreSQL server is running "
     "and TEST_PG_DSN points to it (TEST_PG_REQUIRED=1), so PostgreSQL tests are expected to run, not skip. GitHub is not reachable. "
+    "No browser runs here: leave Playwright and other browser checks to the check after collection. "
     "Still forbidden: anything under ~/actions-runner or ~/demo-tests.\n")
 WEB_NC_ROOTS = ("~/node-check/cache",)
 WEB_PY_SYNC = "uv sync --frozen --extra dev --extra structure --extra charts"
@@ -3006,19 +3007,12 @@ def webapp_env_lines(task: str, src: str) -> List[str]:
     ]
 
 
-def web_browser_lines(src: str) -> List[str]:
-    """run.sh lines installing webui dependencies and serving Chromium outside the Codex sandbox, which cannot start it."""
+def web_deps_lines(src: str) -> List[str]:
+    """run.sh lines installing webui dependencies; no browser runs during a Codex run, so browser checks run after collection."""
     w = shlex.quote(src + "/webui")
     return [
-        'export npm_config_cache="$NC/cache/npm" PLAYWRIGHT_BROWSERS_PATH="$NC/pw-browsers"',
+        'export npm_config_cache="$NC/cache/npm"',
         '(cd %s && npm ci --ignore-scripts --no-audit --no-fund) >>"$D/sync.log" 2>&1 || envfail "npm ci rc=$?"' % w,
-        '(cd %s && p=$(node -e \'try{process.stdout.write(require("@playwright/test").chromium.executablePath())}catch(e){}\') '
-        '&& { [ -n "$p" ] && [ -e "$p" ] || npx playwright install chromium; }) >>"$D/sync.log" 2>&1 || envfail "playwright install chromium"' % w,
-        'PWEP="$D/tmp/pw-endpoint"; rm -f "$PWEP"',
-        'node "$D/pw-browser-server.mjs" %s "$PWEP" $$ >"$D/tmp/pw-server.log" 2>&1 & pwpid=$!' % shlex.quote(src),
-        'for _ in $(seq 300); do [ -s "$PWEP" ] && break; kill -0 "$pwpid" 2>/dev/null || break; sleep 0.1; done',
-        '[ -s "$PWEP" ] || { kill -TERM "$pwpid" 2>/dev/null; envfail "browser server did not start; see $D/tmp/pw-server.log"; }',
-        'export PW_TEST_CONNECT_WS_ENDPOINT="$(cat "$PWEP")"',
     ]
 
 
@@ -3071,7 +3065,7 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     if webapp:
         L += webapp_env_lines(a.task, src)
     if web:
-        L += web_browser_lines(src)
+        L += web_deps_lines(src)
     L.append("python3 %s --events \"$D/events.jsonl\" --stall-sec %d -- %s exec --json -C %s -m %s -s workspace-write "
              "-c sandbox_workspace_write.network_access=true -c %s -c 'approval_policy=\"never\"' -c model_reasoning_effort=%s "
              "-o \"$D/last-message.md\" - < \"$D/prompt.txt\" > \"$D/events.jsonl\" 2> \"$D/stderr.log\""
@@ -3080,8 +3074,6 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     L.append("rc=$?")
     if getattr(a, "verify_file", None):
         L += verify_gate_lines(h, a, home, src)
-    if web:
-        L.append('kill -TERM "$pwpid" 2>/dev/null')
     if webapp:
         L.append('pg_ctl -D "$D/pg" -m fast stop >/dev/null 2>&1')
     L += ["dirty=$(git -C %s status --short | wc -l | tr -d ' ')" % shlex.quote(src),
@@ -3227,6 +3219,8 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
     merge_sha = resolve_run_base(cfg["repo"], a.merge_ref) if getattr(a, "merge_ref", None) else ""
     sibs = [parse_sibling(s, repo_dir) for s in getattr(a, "sibling", None) or []]
     wt = os.path.abspath(a.wt) if a.wt else wt_for(cfg, a.branch)
+    if not os.path.isdir(wt):
+        require_wt_parent(cfg, wt)
     wait = True if getattr(a, "wait", None) is None else a.wait
     poll = float(os.environ.get("LOCAL_AGENTS_RUN_POLL_S") or 20)
     gated: Dict[str, bytes] = {}
@@ -3315,9 +3309,6 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
             extra: List[Tuple[str, bytes, int]] = []
             if webapp:
                 shipped_text, extra = ship_inputs(cfg, a.task, text, rdir)
-            if getattr(a, "web", False):
-                with open(os.path.join(os.path.dirname(os.path.realpath(__file__)), "pw-browser-server.mjs"), "rb") as f:
-                    extra.append(("pw-browser-server.mjs", f.read(), 0o644))
             if gate:
                 with open(os.path.join(tdir, STRUCTURE_RULES_LOG), "rb") as f:
                     extra.append((STRUCTURE_RULES_LOG, f.read(), 0o644))
@@ -3484,6 +3475,20 @@ def host_sync(a: argparse.Namespace, cfg: Cfg, tdir: str, meta: Dict[str, Any]) 
     return []
 
 
+def require_wt_parent(cfg: Cfg, wt: str) -> None:
+    """Refuse a new worktree whose parent directory is missing, except the configured worktree root itself.
+
+    A --wt that repeats the root (<root>/Volumes/.../<root>/x) otherwise leaves a stray directory chain under the root."""
+    parent = os.path.dirname(os.path.abspath(wt))
+    if os.path.isdir(parent):
+        return
+    if cfg.get("wt_parent") and parent == os.path.abspath(cfg["wt_parent"]):
+        os.makedirs(parent, exist_ok=True)
+        return
+    die("the parent of worktree %s does not exist; next: pass --wt an existing worktree or a new path directly under %s"
+        % (wt, cfg.get("wt_parent")))
+
+
 def apply_node_patch(h: Cfg, a: argparse.Namespace, cfg: Cfg, tdir: str, meta: Dict[str, Any], rdir: str, repo_dir: str, wt: str) -> None:
     pfile = os.path.join(tdir, "node.patch")
     src = "%s/src/%s" % (rdir, repo_dir)
@@ -3507,7 +3512,7 @@ def apply_node_patch(h: Cfg, a: argparse.Namespace, cfg: Cfg, tdir: str, meta: D
     if not wt:
         die("no local worktree known; next: pass --wt <path>, a clean checkout at %s" % base)
     if not os.path.isdir(wt):
-        os.makedirs(os.path.dirname(wt), exist_ok=True)
+        require_wt_parent(cfg, wt)
         if git(cfg["repo"], "show-ref", "--verify", "--quiet", "refs/heads/" + meta["branch"]).returncode == 0:
             r2 = git(cfg["repo"], "worktree", "add", "-q", wt, meta["branch"])
         else:

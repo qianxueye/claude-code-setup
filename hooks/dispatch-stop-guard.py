@@ -68,14 +68,25 @@ def note_dispatch(session_id="", via="", now=None, refresh=True):
         pass
 
 
+def _state_strict():
+    """The state file as a dict; {} when it does not exist, an exception when it exists but does not load as a dict."""
+    if not os.path.exists(STATE):
+        return {}
+    with open(STATE) as fh:
+        doc = json.load(fh)
+    if not isinstance(doc, dict):
+        raise ValueError("dispatch state is not an object")
+    return doc
+
+
 def owed(now, idle_min):
-    """(free slots, ready count, idle minutes) when dispatch is owed, else None."""
+    """(free slots, ready count, idle minutes) when dispatch is owed, else None; raises when the state file exists but is unreadable."""
     if os.path.exists(HOLD):
         return None
     pct = (((_load(RATE, {}) or {}).get("rate_limits") or {}).get("seven_day") or {}).get("used_percentage")
     if isinstance(pct, (int, float)) and pct >= WEEK_STOP_PCT:
         return None
-    last = (_load(STATE, {}) or {}).get("last") or 0
+    last = _state_strict().get("last") or 0
     if now - last < idle_min * 60:
         return None
     idle = int((now - last) / 60) if last else None
@@ -132,7 +143,47 @@ def stop_reason(payload, now=None):
         reasons.append(_remote_dispatch_reason(payload))
     except Exception as e:  # noqa: BLE001 - the rdispatch gate fails open
         _log("remote dispatch check error %s" % str(e)[:150])
+    try:
+        reasons.append(_snapshot_reason(payload))
+    except Exception as e:  # noqa: BLE001 - the snapshot gate fails open
+        _log("snapshot check error %s" % str(e)[:150])
     return "\n\n".join(r for r in reasons if r) or None
+
+
+def _snapshot_reason(payload):
+    """Coordinator end-of-turn gate: in-flight work the state snapshot does not name; refuses once per distinct set, only when stop_refuse is true."""
+    import hashlib
+    import importlib.util
+    path = os.path.join(HOME, ".claude/tools/session-state.py")
+    sid = payload.get("session_id") or ""
+    if not sid or not os.path.exists(path):
+        return None
+    spec = importlib.util.spec_from_file_location("session_state", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    c = mod.cfg()
+    if c["role"] not in mod.role_of(sid, c):
+        return None
+    items = mod.refusable(mod.check())
+    if not items:
+        return None
+    if c.get("stop_refuse") is not True:
+        _log("would-refuse snapshot session=%s items=%s" % (sid, "; ".join(items)[:300]))
+        return None
+    if payload.get("stop_hook_active"):
+        return None
+    key = hashlib.sha1("|".join(sorted(items)).encode()).hexdigest()[:16]
+    st = _load(STATE, {}) or {}
+    if (st.get("snapshot_block") or {}).get(sid) == key:
+        return None
+    st.setdefault("snapshot_block", {})[sid] = key
+    try:
+        _save(STATE, st)
+    except OSError:
+        pass
+    _log("block session=%s snapshot=%s" % (sid, "; ".join(items)[:300]))
+    return ("State snapshot does not name in-flight work: %s. Before ending this turn, add or update the snapshot items with "
+            "`session-state.py set <n> <text>` (or collect the run); this stop is refused once per distinct set." % "; ".join(items))
 
 
 def _remote_dispatch_reason(payload):
@@ -173,7 +224,11 @@ def _dispatch_reason(payload, now=None):
         return ("Collection owed: finished worker runs with no commit since they ended: %s. Before ending this turn, "
                 "collect them (review the diff, commit, start the land) or hand each one to its owner by name."
                 % "; ".join("%s %d min" % tm for tm in late))
-    o = owed(now, IDLE_MIN)
+    try:
+        o = owed(now, IDLE_MIN)
+    except (OSError, ValueError) as e:
+        _log("dispatch state unreadable (%r); stop passes" % e)
+        return None
     if not o:
         return None
     free, nxt, idle, stale = o

@@ -67,6 +67,10 @@ def stop(g, now, sid, active=False):
     return g.stop_reason({"session_id": sid, "stop_hook_active": active}, now=now.timestamp())
 
 
+def escalated(g, item_id):
+    return bool((g._load(g.item_state_path(item_id), {}) or {}).get("escalated_at"))
+
+
 def run_dir(tmp, job, **files):
     d = tmp / "runs" / job
     d.mkdir(parents=True)
@@ -106,7 +110,7 @@ def test_a_queue_note_alone_does_not_release_a_stale_pr(env, monkeypatch):
     publish(g, at("19:00"), w.build_items(stale))
     assert "pr:101" in stop(g, at("19:00"), S1)
     publish(g, at("19:00"), w.build_items(src.stale_prs(at("19:05"), [p], lines + ["25.9. [run] {pr=#101} 2026-12-03T19:04Z (lane-1): another note"])))
-    assert "pr:101" in stop(g, at("19:06"), S1)
+    assert stop(g, at("19:06"), S1) is None and escalated(g, "pr:101")  # not released: the refused head feeds the escalation list
 
 
 def git_repo(tmp, branches):
@@ -170,28 +174,36 @@ def test_a_later_line_holds_its_branch_only_when_it_cites_a_ruling_that_resolves
 
 def test_the_cap_escalates_instead_of_going_silent(env):
     g, w, tmp = env
-    run_dir(tmp, "r11", **{"run-meta.json": {"branch": "fix/r11"}, "CLAIMED": S1})
-    items = w.build_items([{"id": "run:r11", "kind": "run", "task": "r11", "branch": "fix/r11", "minutes": 30, "next": "collect"}])
-    publish(g, at("20:11"), items)
-    chain = [stop(g, at("20:11"), S1, active) for active in (False, True, True, True)]
-    assert [bool(r) for r in chain] == [True, True, True, False]
-    assert stop(g, at("20:13"), S1) and "run:r11" in stop(g, at("20:13"), S1, True)  # the next turn is refused again
+    for n in range(11, 15):
+        run_dir(tmp, "r%d" % n, **{"run-meta.json": {"branch": "fix/r%d" % n}, "CLAIMED": S1})
+    raw = [{"id": "run:r%d" % n, "kind": "run", "task": "r%d" % n, "branch": "fix/r%d" % n, "minutes": 30, "next": "collect"} for n in range(11, 15)]
+    got = []
+    for k, active in enumerate((False, True, True, True)):  # a new owed item appears before each stop of the chain
+        publish(g, at("20:11"), w.build_items(raw[:k + 1]))
+        got.append(bool(stop(g, at("20:11"), S1, active)))
+    assert got == [True, True, True, False]
     st = {}
+    items = w.build_items(raw)
     w.stamp_seen(st, items, at("20:15"), healthy=True)
-    esc = w.escalations(st, items)
-    assert [(e["id"], e["owner"], e["refusals"], e["listed_now"]) for e in esc] == [("run:r11", S1, 5, True)]
+    esc = [e for e in w.escalations(st, items) if e["id"] == "run:r14"]
+    assert [(e["id"], e["owner"], e["refusals"], e["listed_now"]) for e in esc] == [("run:r14", S1, 0, True)]
     assert esc[0]["first_seen"] == "2026-12-03T20:15:00Z" and esc[0]["last_move"].endswith("(run ended)")
-    assert w.escalations(st, []) == [] and [e["id"] for e in w.escalations(st, [], healthy=False)] == ["run:r11"]
+    assert w.escalations(st, []) == [] and "run:r14" in [e["id"] for e in w.escalations(st, [], healthy=False)]
 
 
-def test_an_escalated_unmoved_item_is_refused_on_every_later_turn(env):
+def test_an_unmoved_item_is_refused_once_per_head_and_its_later_turns_escalate_it(env):
     g, w, tmp = env
     run_dir(tmp, "r1", **{"CLAIMED": S1})
     publish(g, at("10:00"), [{"id": "run:r1", "kind": "run", "branch": "fix/r1", "minutes": 30, "next": "collect"}])
     now = at("10:01").timestamp()
-    for turn in range(6):
-        got = [bool(g.stop_reason({"session_id": S1, "stop_hook_active": k > 0}, now=now + turn * 60 + k)) for k in range(4)]
-        assert got == [True, True, True, False]
+    for turn in range(4):
+        got = [bool(g.stop_reason({"session_id": S1, "stop_hook_active": k > 0}, now=now + turn * 60 + k)) for k in range(3)]
+        assert got == ([True, False, False] if turn == 0 else [False, False, False])
+    assert escalated(g, "run:r1")
+    publish(g, at("10:10"), [pr_item(head="1111111")])
+    assert stop(g, at("10:10"), S1) and stop(g, at("10:11"), S1) is None
+    publish(g, at("10:12"), [pr_item(head="2222222")])
+    assert stop(g, at("10:12"), S1)  # a new head is refused again
 
 
 def test_a_failed_counter_write_does_not_change_the_decision_or_refuse_forever(env):
@@ -212,7 +224,8 @@ def test_a_hand_off_moves_the_block_to_the_new_owner_and_is_counted(env):
     publish(g, at("10:00"), items)
     assert stop(g, at("10:00"), S1) and stop(g, at("10:00"), S2) is None
     (d / "CLAIMED").write_text(S2)
-    assert stop(g, at("10:01"), S1) is None and "run:r1" in stop(g, at("10:01"), S2)
+    assert stop(g, at("10:01"), S1) is None and stop(g, at("10:01"), S2) is None  # the refused head passes for the new owner
+    assert g._load(g.item_state_path("run:r1"), {})["owner_sid"] == S2
     st = {}
     w.stamp_seen(st, items, at("10:00"), healthy=True)
     items = w.build_items(raw)
@@ -318,7 +331,8 @@ def test_each_release_path_is_a_state_the_gate_verifies_itself(env, move, releas
         run_dir(tmp, "301-r2", **{"run-meta.json": {"branch": "fix/301", "started": later.strftime("%Y-%m-%dT%H:%M:%SZ")}})
     if move != "unknown-read":
         src.prs[301] = state
-    assert (stop(g, later, S1) is None) is released
+    assert stop(g, later, S1) is None  # a refused head passes; an unmoved item feeds the escalation list
+    assert escalated(g, "pr:301") is not released
 
 
 def test_a_busy_root_is_not_released_by_its_own_commits(env):
@@ -391,7 +405,7 @@ def test_writing_a_queue_line_for_a_leftover_does_not_release_it_or_reset_its_ag
     (tmp / "queue.txt").write_text("1.1. [run] 2026-12-03T19:08Z (lane-1): fix/a is being finished")
     item = w.run(at("19:10"), src)["items"][0]
     assert (item["id"], item["kind"], item["first_seen"], item["age_min"], item["owner"]) == ("branch:fix/a", "branch", "2026-12-03T18:00:00Z", 70, "lane-1")
-    assert stop(g, at("19:10"), S1) and stop(g, at("19:10"), COORD) is None
+    assert stop(g, at("19:10"), S1) is None and stop(g, at("19:10"), COORD) is None and escalated(g, "branch:fix/a")
 
 
 def test_zero_open_prs_is_a_known_state_and_a_failed_gh_read_is_not(env, monkeypatch):
@@ -443,13 +457,13 @@ def test_a_pr_missing_from_the_open_list_is_closed_only_after_gh_view_says_so(en
     assert src.open_prs() is None  # a full page may be truncated: unknown
 
 
-def test_an_item_that_cannot_be_verified_within_the_budget_is_refused_not_released(env):
+def test_an_item_that_cannot_be_verified_within_the_budget_is_skipped_not_refused(env):
     g, w, tmp = env
     conf = json.loads((tmp / "config.json").read_text())
     (tmp / "config.json").write_text(json.dumps(dict(conf, stop_budget_s=0)))
     g._SOURCE[0].prs[301] = {"state": "MERGED"}
     publish(g, at("12:00"), [pr_item()])
-    assert "[could not verify]" in stop(g, at("12:01"), S1)
+    assert stop(g, at("12:01"), S1) is None
 
 
 def test_branch_activity_reads_the_reflog_time_not_digits_of_the_branch_name(env, monkeypatch):
