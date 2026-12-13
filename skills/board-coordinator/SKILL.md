@@ -20,11 +20,10 @@ While the board has ready items, every free worker slot is filled. Backlog (fini
    - the launcher's run status (`local-agents-run.py status`);
    - the merge-train log.
    A report older than about 40 minutes is itself a defect: regenerate it and find out why the scheduled run stopped.
-2. **Answer first.** Every queue item waiting on a coordinator answer gets a dated `(coordinator)` note in its queue line this tick. Use a real `HH:MMZ` time; parsers skip malformed times.
+2. **Answer first.** The supervisor answers no coordinator question: it routes each queue item waiting on a coordinator answer to the coordinator, and the coordinator gives it a dated `(coordinator)` note in its queue line. Use a real `HH:MMZ` time; parsers skip malformed times.
 3. **Drain, in parallel with step 4:**
    - Collect finished runs.
    - Push branches whose land check is READY.
-   - Hand pushes to the supervisor.
    - A "written but never started" task is either started now or marked `UNDISPATCHED until <PR or event>` in its title line.
 4. **Fill slots:**
    - Fewer active runs than capacity means dispatch now, from the ready (`[next]`) items in queue order. Mark each item `[run]` first, so two dispatchers never take the same one.

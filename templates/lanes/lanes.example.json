@@ -45,7 +45,7 @@
       "duties": [
         "arm the board tick (Crons below) and own the merge-queue and work-owed-watch monitors",
         "launch rdispatch runs from the ready queue items",
-        "own queue items whose next step is collect, push, land or wait: the dispatcher writes owner=supervisor in the queue line at dispatch, so the stop guard refuses this session while they are overdue",
+        "own queue items whose next step is collect, push, land or wait: the dispatcher writes owner=supervisor in the queue line at dispatch, so the stop guard refuses this session while they are overdue; an item with a run another session launched moves here only by rewriting the run's CLAIMED (docs/lanes.md), since CLAIMED and the run owner come before the queue field",
         "read the report's escalation list at each tick",
         "collect, retire and route ended runs",
         "triage a batch gate failure: culprit with evidence, mark it draft, lift the pause",

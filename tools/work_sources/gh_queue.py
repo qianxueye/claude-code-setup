@@ -16,7 +16,8 @@ LINE = re.compile(r"^\s*-?\s*(\S+)\. \[(\w+)([^\]]*)\]\s*(\{[^}]*\})?\s*(.*)$")
 NOTE_OWNER = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\dZ \(([a-z][a-z0-9-]*)\)")
 OWNER_FIELD = re.compile(r"\bowner=([a-z][a-z0-9-]*)")
 RULING = re.compile(r"\bruling:([\w.-]+)")
-REGISTRY = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "local-agents-run.repos.json")  # read by rdispatch too
+REGISTRY = os.path.join(os.environ.get("RDISPATCH_TOOLS") or os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
+                        "local-agents-run.repos.json")  # the registry rdispatch and remote-dispatch-guard read
 DEFAULTS = {
     "repo": "your-account/your-repo",  # gh -R value
     "clone": "",  # local clone used for branch reads; empty means the current directory
