@@ -2,15 +2,20 @@
 """Print the standard start brief, model and effort for one lane role from lanes.json (LANES_JSON, default ~/.claude/tools/lanes.json)."""
 import json
 import os
+import re
 import sys
 
 LANES = os.path.expanduser(os.environ.get("LANES_JSON") or "~/.claude/tools/lanes.json")
 
 
-def brief(role, doc):
+PKG = "pkg-"
+
+
+def brief(role, doc, name=None):
     r = doc["roles"][role]
+    marker_role = PKG + name if name else role
     common = doc.get("common") or {}
-    out = ["%s: %s" % (doc.get("marker", "lane-role"), role), "model: %s  effort: %s" % (r["model"], r["effort"]),
+    out = ["%s: %s" % (doc.get("marker", "lane-role"), marker_role), "model: %s  effort: %s" % (r["model"], r["effort"]),
            "rulings: " + ", ".join(doc.get("rulings", []) + r.get("rulings", []))]
     out = [x for x in out if x != "rulings: "]
     for title, items in (("Duties", r.get("duties")), ("Escalate to the coordinator", r.get("escalates")),
@@ -26,10 +31,16 @@ def brief(role, doc):
 
 def main(argv):
     doc = json.load(open(LANES))
-    if len(argv) != 2 or argv[1] not in doc["roles"]:
-        print("usage: lane-start.py <role>; roles: " + ", ".join(doc["roles"]), file=sys.stderr)
+    args = argv[1:]
+    name = None
+    if args and args[0].startswith(PKG) and len(args[0]) > len(PKG):
+        args = ["package", args[0][len(PKG):]]
+    if len(args) == 2 and args[0] == "package" and re.fullmatch(r"[a-z0-9][a-z0-9-]*", args[1]):
+        name = args[1]
+    elif args != ["package", "--registered"] and not (len(args) == 1 and args[0] in doc["roles"] and args[0] != "package"):
+        print("usage: lane-start.py <role> | package <name>; roles: " + ", ".join(doc["roles"]), file=sys.stderr)
         return 2
-    print(brief(argv[1], doc))
+    print(brief(args[0], doc, name))
     return 0
 
 

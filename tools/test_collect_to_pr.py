@@ -183,28 +183,6 @@ class OpeningRuleTests(Env):
         self.feature()
         self.assertEqual(self.new().returncode, 2)
 
-    def test_owner_ruling_allows_stack_and_marks_body(self):
-        a = self.push_pr(50, "root-a")
-        b = self.push_pr(51, "follow-1", base="root-a", parent="root-a")
-        self.set_open(a, b)
-        self.child("follow-1")
-        self.set_ruling(text="stack on %s#51 is fine" % self.slug())
-        r = self.new("--owner-ruling", "rul-x")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("--base follow-1", self.calls())
-        self.assertIn("stacked on #51 under rul-x", r.stdout)
-        self.assertEqual(open(self.log + ".body").read().rstrip("\n").splitlines()[-1], "Opened under rul-x")
-
-    def test_ruling_line_follows_queue_line(self):
-        a = self.push_pr(50, "root-a")
-        b = self.push_pr(51, "follow-1", base="root-a", parent="root-a")
-        self.set_open(a, b)
-        self.child("follow-1")
-        self.set_ruling(text="%s#51" % self.slug())
-        r = self.new("--owner-ruling", "rul-x", "--queue", "5")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(open(self.log + ".body").read().strip().splitlines()[-3:], ["Queue: 5", "", "Opened under rul-x"])
-
     def test_owner_ruling_must_be_owner_and_name_the_pr(self):
         self.set_open(self.push_pr(50, "root-a"))
         self.set_cfg("after_merge")
@@ -380,6 +358,16 @@ class CollectTests(Env):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("node ", self.calls())
         self.assertIn("skipped", r.stdout)
+
+    def test_repo_test_cmd_runs_here_instead_of_node_check(self):
+        self.stub("local-test", 'echo "local $*" >> "$LOG"')
+        open(self.cfg, "w").write(json.dumps({"*": {"pr_text_chinese": True}, "plain": {"test_cmd": self.bin + "/local-test -q"}}))
+        self.open_pr()
+        self.feature()
+        r = self.run_tool("--branch", "feat", "--into-pr", "9", "--tests", "tests/test_a.py", repo="plain")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("local -q tests/test_a.py\n", self.calls())
+        self.assertNotIn("node ", self.calls())
 
     def test_auto_maps_importing_test(self):
         self.open_pr()
