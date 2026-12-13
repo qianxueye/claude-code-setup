@@ -127,24 +127,24 @@ test('the bar fill is coloured by level and any value above zero draws a cell', 
 
 const check = (over: Partial<NodeCheck>): NodeCheck => ({
   cmd: 'pytest', worktree: '/w/project-a-wt/main-27f3', head: '0123456789abcdef0123456789abcdef01234567', uncommitted: false,
-  state: 'running', node: 'mac-p02', started_at: 0, elapsed_s: 125, claude_session: 's', ...over,
+  state: 'running', node: 'node-2', started_at: 0, elapsed_s: 125, claude_session: 's', ...over,
 })
 
 test('a node Codex run shows its host, and a stale one is marked', async ($, on) => {
   const runs = [
-    run({ task: 'fresh', host: 'mac-p01', host_fresh: true }),
-    run({ task: 'old', host: 'mac-p03', host_fresh: false }),
+    run({ task: 'fresh', host: 'node-1', host_fresh: true }),
+    run({ task: 'old', host: 'node-3', host_fresh: false }),
     run({ task: 'local' }),
-    run({ task: 'fin', state: 'done', exit: 0, host: 'mac-p02', host_fresh: true, updated: '2026-11-02T06:10:30Z' }),
+    run({ task: 'fin', state: 'done', exit: 0, host: 'node-2', host_fresh: true, updated: '2026-11-02T06:10:30Z' }),
   ]
   on('state.get', () => seed({ status: { ...BASE, runs }, fetchedAt: 1000, failedAt: null }))
   on('clock.now', () => ({ value: 12000 }))
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   const checks: [string, RegExp][] = [
-    ['fresh', /^fresh webapp mac-p01 gpt-x\/high 12m/],
-    ['stale', /^old webapp mac-p03 \(stale\) gpt-x\/high 12m/],
+    ['fresh', /^fresh webapp node-1 gpt-x\/high 12m/],
+    ['stale', /^old webapp node-3 \(stale\) gpt-x\/high 12m/],
     ['local', /^local webapp gpt-x\/high 12m/],
-    ['finished', /^fin done .* · mac-p02$/],
+    ['finished', /^fin done .* · node-2$/],
   ]
   for (const [name, text] of checks) {
     const found = await ui.find({ type: 'Text', text })
@@ -163,7 +163,7 @@ test('node checks list the node, short head and elapsed time, and wait rows say 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   const checks: [string, RegExp][] = [
     ['heading', /^Node checks$/],
-    ['running', /^pytest mac-p02 01234567 main-27f3 2m$/],
+    ['running', /^pytest node-2 01234567 main-27f3 2m$/],
     ['waiting', /^vitest waiting for a node 01234567 \+uncommitted main-27f3 30s$/],
   ]
   for (const [name, text] of checks) {

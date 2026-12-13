@@ -1,9 +1,9 @@
-"""Tests for `codex-local.py run --host --web`; run: /usr/bin/python3 -m pytest -q test_codex_local_host_web.py"""
+"""Tests for `local-agents-run.py run --host --web`; run: /usr/bin/python3 -m pytest -q test_local_agents_run_host_web.py"""
 import argparse
 
 import pytest
 
-from test_codex_local_hosts import env  # noqa: F401
+from test_local_agents_run_hosts import env  # noqa: F401
 
 
 def ns(**kw):

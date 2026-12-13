@@ -11,15 +11,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from test_codex_local_hosts import env as node_env, git as fixture_git, run_args, shipped, ssh_log
+from test_local_agents_run_hosts import env as node_env, git as fixture_git, run_args, shipped, ssh_log
 
 
-SRC = Path(__file__).with_name("codex-local.py")
+SRC = Path(__file__).with_name("local-agents-run.py")
 
 
 @pytest.fixture
 def cl(tmp_path, monkeypatch):
-    spec = importlib.util.spec_from_file_location("codex_local_generalize", SRC)
+    spec = importlib.util.spec_from_file_location("local_agents_run_generalize", SRC)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     mod.real_active_runs = mod.active_runs
@@ -35,7 +35,7 @@ def args(**kw):
     return argparse.Namespace(**values)
 
 
-def test_atc_report_golden_unchanged(cl, tmp_path, monkeypatch, capsys):
+def test_webapp_report_golden_unchanged(cl, tmp_path, monkeypatch, capsys):
     home = tmp_path / "home"
     task = home / "fixture"
     task.mkdir(parents=True)

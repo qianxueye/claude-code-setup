@@ -1,4 +1,4 @@
-"""Tests for `codex-local.py run --host`, host reports and host status; run: /usr/bin/python3 -m pytest -q test_codex_local_hosts.py"""
+"""Tests for `local-agents-run.py run --host`, host reports and host status; run: /usr/bin/python3 -m pytest -q test_local_agents_run_hosts.py"""
 import argparse
 import importlib.util
 import io
@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-SRC = Path(__file__).with_name("codex-local.py")
+SRC = Path(__file__).with_name("local-agents-run.py")
 FAKE_SSH = '''#!/usr/bin/python3
 import json, os, sys
 d = os.environ["FAKE_SSH_DIR"]
@@ -83,7 +83,7 @@ class FakeRecords:
 
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
-    spec = importlib.util.spec_from_file_location("codex_local_hosts_under_test", SRC)
+    spec = importlib.util.spec_from_file_location("local_agents_run_hosts_under_test", SRC)
     cl = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(cl)
     home = tmp_path / "home"
@@ -121,7 +121,7 @@ def env(tmp_path, monkeypatch):
     (sd / "probe.out").write_text(BASE_PROBE)
     monkeypatch.setenv("PATH", str(fake) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("FAKE_SSH_DIR", str(sd))
-    monkeypatch.setenv("CODEX_LOCAL_POLL_S", "0")
+    monkeypatch.setenv("LOCAL_AGENTS_RUN_POLL_S", "0")
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "sess-1")
     monkeypatch.setattr(cl, "records_store",
                         lambda: (FakeRecords(home / "task-t1.md", "Change a.txt."), SimpleNamespace(close=lambda: None)))
@@ -155,7 +155,7 @@ def shipped(entry):
 def test_run_ships_bundles_and_starts_detached_run(env, capsys):
     env.cl.cmd_run(run_args(env, sibling=["demo-sib@" + env.sib_sha[:7]]))
     log = ssh_log(env)
-    assert all(e["args"][-2] == "n1-alias" and "ConnectTimeout=3" in e["args"] for e in log)
+    assert all(e["args"][-2] == "n1-alias" and "ConnectTimeout=12" in e["args"] for e in log)
     ship = next(e for e in log if "tar -xf -" in e["cmd"])
     files, tf = shipped(ship)
     assert set(files) >= {"task.md", "prompt.txt", "run.sh", "bundles/demo-demo.bundle", "bundles/demo-sib.bundle"}
@@ -189,6 +189,7 @@ def test_run_refuses_when_host_is_full_counting_foreign_codex(env):
     (env.sd / "probe.out").write_text(BASE_PROBE.replace(
         "PS\n", "RUN /Users/node/work/runs/old\nALIVE 1\nPID 7\nEXIT \nPS\n  900  1 05:00 node /x/bin/codex exec --skip-git-repo-check -m other -o /tmp/o.txt -\n"
         "  901  900 05:00 /x/vendor/codex exec --skip-git-repo-check -m other\n"))
+    env.cl.HOST_LOAD_WAIT_S = 0
     with pytest.raises(SystemExit) as exc:
         env.cl.cmd_run(run_args(env))
     assert exc.value.code == 2
@@ -224,7 +225,7 @@ def test_run_wait_prints_exit_line_with_local_worktree(env, capsys):
         env.cl.cmd_run(run_args(env, wait=None))
     assert exc.value.code == 3
     out = capsys.readouterr().out
-    assert "local codex t1 exit=3 wt=%s dirty=2 end=1500" % env.wt in out and "next: codex-local.py report t1 --repo demo" in out
+    assert "local codex t1 exit=3 wt=%s dirty=2 end=1500" % env.wt in out and "next: local-agents-run.py report t1 --repo demo" in out
     assert "local codex t1 exit=3 wt=%s dirty=2" % env.wt in (env.home / "t1" / "launch.log").read_text()
     events = [json.loads(p.read_text()) for p in sorted((env.tmp / "events").glob("*.json"))]
     assert [(e["kind"], e["run"]["state"], e["run"]["host"], e["run"]["task"]) for e in events] == [
@@ -254,7 +255,17 @@ def finish_remote(env, patch):
 
 
 def report_args(env, **kw):
-    return argparse.Namespace(repo="demo", task="t1", wt=kw.get("wt"), branch=None, repo_path=None)
+    return argparse.Namespace(repo="demo", task="t1", wt=kw.get("wt"), branch=None, repo_path=None, expect_sha256=kw.get("expect"))
+
+
+def test_report_applies_only_the_verified_patch_and_retire_marks_the_run(env, capsys):
+    env.cl.cmd_run(run_args(env))
+    finish_remote(env, make_patch(env))
+    with pytest.raises(SystemExit):
+        env.cl.cmd_report(report_args(env, expect="0" * 64))
+    assert "differs from the verified one" in capsys.readouterr().err and not (env.wt / "a.txt").exists()
+    env.cl.cmd_retire(argparse.Namespace(repo="demo", task="t1", reason="rejected"))
+    assert "rejected" in (env.home / "t1" / "RETIRED").read_text()
 
 
 def test_report_applies_node_patch_to_new_worktree_and_is_idempotent(env, capsys):
@@ -287,12 +298,11 @@ def test_report_refuses_dirty_worktree_and_wrong_base(env, capsys):
     assert "not clean" in err and "mine.txt" in err and "node.patch" in err
     assert (env.wt / "a.txt").read_text() == "one\n"
     (env.wt / "mine.txt").unlink()
-    (env.wt / "c.txt").write_text("c\n")
-    git(env.wt, "add", "c.txt")
-    git(env.wt, "commit", "-q", "-m", "moved")
+    git(env.wt, "checkout", "-q", "--orphan", "other")
+    git(env.wt, "commit", "-q", "-m", "unrelated")
     with pytest.raises(SystemExit):
         env.cl.cmd_report(report_args(env))
-    assert "not the run's base" in capsys.readouterr().err
+    assert "does not descend from the run's base" in capsys.readouterr().err
     assert (env.wt / "a.txt").read_text() == "one\n"
 
 
@@ -369,6 +379,30 @@ def test_status_exited_run_uses_cached_exit_then_local_launch_log(env):
     assert [r["task"] for r in env.cl.status_snapshot(active_only=True)["runs"]] == []
     assert [r["task"] for r in env.cl.status_snapshot(session="other")["runs"]] == []
     assert [r["task"] for r in env.cl.status_snapshot(session="sess-1")["runs"]] == ["t1"]
+
+
+def test_status_rerun_under_a_reused_task_name_is_running_not_the_old_exit(env):
+    env.cl.cmd_run(run_args(env))
+    _, tdir, _ = env.cl.task_paths("demo", "t1")
+    with open(os.path.join(tdir, "launch.log"), "a") as f:
+        f.write("local codex t1 exit=0 wt=/n dirty=1 end=%d\n" % (int(time.time()) - 7200))
+    rdir = "/Users/node/work/runs/t1"
+    write_cache(env, runs={rdir: {"alive": True, "pid": "4242", "exit": "", "size": 1, "changed": None, "missing": False, "seen_at": time.time()}})
+    r = next(r for r in snap(env)["runs"] if r["task"] == "t1")
+    assert (r["state"], r["exit"]) == ("running", None)
+    write_cache(env, runs={})
+    assert next(r for r in snap(env)["runs"] if r["task"] == "t1")["state"] == "running"
+    old = {"alive": False, "pid": "1111", "exit": "local codex t1 exit=0 wt=/n dirty=1 end=%d" % (int(time.time()) - 7200),
+           "size": 1, "changed": None, "missing": False, "seen_at": time.time()}
+    write_cache(env, runs={rdir: old})
+    assert next(r for r in snap(env)["runs"] if r["task"] == "t1")["state"] == "running"
+    (env.sd / "probe.out").write_text("HOME /Users/node\nRUN %s\nALIVE 1\nPID 4242\nEXIT \nPS\n" % rdir)
+    env.cl.refresh_hosts()
+    assert rdir.encode() in ssh_log(env)[-1]["stdin"]
+    with open(os.path.join(tdir, "launch.log"), "a") as f:
+        f.write("local codex t1 exit=0 wt=/n dirty=1 end=%d\n" % int(time.time()))
+    write_cache(env, runs={rdir: {"alive": True, "pid": "4242", "exit": "", "size": 1, "changed": None, "missing": False, "seen_at": time.time()}})
+    assert next(r for r in snap(env)["runs"] if r["task"] == "t1")["state"] == "done"
 
 
 def test_cmd_status_triggers_one_detached_refresh_and_never_calls_ssh(env, monkeypatch, capsys):
@@ -457,12 +491,12 @@ def webapp(env):
     return env
 
 
-def atc_args(env, **kw):
+def webapp_args(env, **kw):
     return run_args(env, repo="webapp", repo_path=None, **kw)
 
 
-def test_atc_run_ships_inputs_rewrites_paths_and_sets_origin_main(webapp):
-    webapp.cl.cmd_run(atc_args(webapp))
+def test_webapp_run_ships_inputs_rewrites_paths_and_sets_origin_main(webapp):
+    webapp.cl.cmd_run(webapp_args(webapp))
     log = ssh_log(webapp)
     files, _ = shipped(next(e for e in log if "tar -xf -" in e["cmd"]))
     assert files["inputs/records.json"] == b"{}"
@@ -476,8 +510,8 @@ def test_atc_run_ships_inputs_rewrites_paths_and_sets_origin_main(webapp):
     assert "swift" not in prompt
 
 
-def test_atc_run_sh_syncs_environment_before_codex_and_demo_does_not(webapp):
-    webapp.cl.cmd_run(atc_args(webapp))
+def test_webapp_run_sh_syncs_environment_before_codex_and_demo_does_not(webapp):
+    webapp.cl.cmd_run(webapp_args(webapp))
     run = shipped(next(e for e in ssh_log(webapp) if "tar -xf -" in e["cmd"]))[0]["run.sh"].decode()
     assert run.index("uv sync --frozen --extra dev --extra structure --extra charts") < run.index("codex exec")
     assert "TEST_PG_REQUIRED=1" in run and 'UV_CACHE_DIR="$NC/cache/uv"' in run and "/src/demo-demo/.venv/bin" in run
@@ -497,7 +531,7 @@ def test_demo_run_ships_no_inputs_and_no_origin_ref(env):
     assert "origin/main" not in next(e for e in log if e["stdin"].startswith(b"set -eu"))["stdin"].decode()
 
 
-def test_atc_sync_failure_ends_run_with_clear_status_and_no_codex(webapp):
+def test_webapp_sync_failure_ends_run_with_clear_status_and_no_codex(webapp):
     root = webapp.tmp / "node"
     rdir = root / "runs" / "t1"
     src = rdir / "src" / "demo-demo"

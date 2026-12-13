@@ -1,4 +1,4 @@
-"""codex-local auto-collect retires ended runs whose work is already in a pushed PR or origin/main; run with pytest."""
+"""local-agents-run auto-collect retires ended runs whose work is already in a pushed PR or origin/main; run with pytest."""
 import argparse
 import datetime as dt
 import importlib.util
@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-SRC = Path(__file__).with_name("codex-local.py")
+SRC = Path(__file__).with_name("local-agents-run.py")
 ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
 NOW = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -71,10 +71,10 @@ class World:
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     (tmp_path / "tools").mkdir()
-    shutil.copy(SRC, tmp_path / "tools" / "codex-local.py")
+    shutil.copy(SRC, tmp_path / "tools" / "local-agents-run.py")
     entry = {"home": str(tmp_path / "home"), "launcher": "x.sh", "repo": str(tmp_path / "repo"), "wt_parent": str(tmp_path / "wt"), "gh": "o/r"}
-    (tmp_path / "tools" / "codex-local.repos.json").write_text(json.dumps({"t": entry}))
-    spec = importlib.util.spec_from_file_location("codex_local_autocollect", tmp_path / "tools" / "codex-local.py")
+    (tmp_path / "tools" / "local-agents-run.repos.json").write_text(json.dumps({"t": entry}))
+    spec = importlib.util.spec_from_file_location("local_agents_run_autocollect", tmp_path / "tools" / "local-agents-run.py")
     cl = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(cl)
     return World(tmp_path, cl, monkeypatch)

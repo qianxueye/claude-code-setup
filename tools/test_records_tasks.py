@@ -52,7 +52,7 @@ class Store(unittest.TestCase):
         git(self.clone, "commit", "-q", "-m", "base")
         git(self.clone, "push", "-q", "origin", "main")
         repos = t / "repos.json"
-        repos.write_text(json.dumps({"atc": {"home": str(self.codex), "repo": str(self.clone), "gh": "o/r"},
+        repos.write_text(json.dumps({"demo": {"home": str(self.codex), "repo": str(self.clone), "gh": "o/r"},
                                      "other": {"home": str(t / "x"), "repo": None, "gh": "your-account/<repo>"}}))
         gh = t / "gh"
         gh.write_text(FAKE_GH)
@@ -62,7 +62,7 @@ class Store(unittest.TestCase):
         self.followups = t / "followups.tsv"
         os.environ.update(RECORDS_HOME=str(self.home), RECORDS_ACTOR="test", RECORDS_REPOS_JSON=str(repos),
                           RECORDS_GH=str(gh), FAKE_GH_PRS=str(self.prs_file), RECORDS_FOLLOWUPS=str(self.followups),
-                          RECORDS_LIVING_TASKS="task-atc-queue-to-1-0")
+                          RECORDS_LIVING_TASKS="task-demo-release-queue", RECORDS_NO_REF_REPOS="demo")
         self.r = load("records", RECORDS_PY)
         self.assertTrue(str(self.r.db_path()).startswith(self.tmp.name))
         self.con = self.r.connect()
@@ -87,8 +87,8 @@ class Store(unittest.TestCase):
             git(self.clone, "push", "-q", "origin", "main")
 
     def task(self, task, branch, started, rid=None, end=None, **meta):
-        rid = rid or "task-atc-" + task
-        self.r.write_change(self.con, "task", rid, "add", self.r.task_payload("# %s\n" % task, None, "atc", task), "test", "t")
+        rid = rid or "task-demo-" + task
+        self.r.write_change(self.con, "task", rid, "add", self.r.task_payload("# %s\n" % task, None, "demo", task), "test", "t")
         d = self.codex / task
         d.mkdir(parents=True)
         (d / "run-meta.json").write_text(json.dumps(dict({"task": task, "branch": branch, "started": started}, **meta)))
@@ -126,7 +126,7 @@ class TaskCloseMerged(Store):
         plus = self.task("plus", "fix/plus", "2026-11-20T09:00:00Z")
         pushed = self.task("pushed", "fix/pushed", "2026-11-20T09:00:00Z")
         closed = self.task("closed", "fix/closed", "2026-11-20T09:00:00Z")
-        living = self.task("queue-to-1-0", "fix/a", "2026-11-20T09:00:00Z", rid="task-atc-queue-to-1-0")
+        living = self.task("release-queue", "fix/a", "2026-11-20T09:00:00Z", rid="task-demo-release-queue")
         living_before = self.r.get_record(self.con, living)
         res = self.r.task_close_merged(self.con, apply=True, actor="test")
         self.assertEqual(self.status(merged), "done")
@@ -213,13 +213,13 @@ class QueueCompactRollback(Store):
         self.assertEqual(r.record_path("task", "task-q-history").read_text(), "another process")
 
 
-@unittest.skipUnless((TOOLS / "atc-reconcile.py").exists() and (TOOLS / "train_followups.py").exists(),
+@unittest.skipUnless((TOOLS / "queue-reconcile.py").exists() and (TOOLS / "train_followups.py").exists(),
                      "needs the queue watch tools next to records.py")
 class QueueCompact(Store):
     def setUp(self):
         super().setUp()
         self.r.write_change(self.con, "task", "task-q", "add", self.r.task_payload(QUEUE, None), "test", "t")
-        self.rc = load("atc_reconcile", str(TOOLS / "atc-reconcile.py"))
+        self.rc = load("queue_reconcile", str(TOOLS / "queue-reconcile.py"))
 
     def structure(self, body):
         q = self.rc.parse_queue(body)
@@ -256,11 +256,11 @@ class QueueCompact(Store):
         self.assertIn("4. [done] 11-27 09:3xZ (c): newest last", body)
 
 
-@unittest.skipUnless((TOOLS / "atc-reconcile.py").exists() and (TOOLS / "train_followups.py").exists(),
+@unittest.skipUnless((TOOLS / "queue-reconcile.py").exists() and (TOOLS / "train_followups.py").exists(),
                      "needs the queue watch tools next to records.py")
 class QueueCompactReaders(Store):
     def test_train_followups_and_the_watch_read_the_same_after_compaction(self):
-        qid = "task-atc-queue-to-1-0"
+        qid = "task-demo-release-queue"
         body = "\n".join([
             "# queue",
             "7. [done] {pr=#3599 base=main hold=no head=abc1234} 11-29 10:0xZ (c): merged. | 11-28 09:0xZ (c): followup 4673160526 fixed in place",
@@ -270,7 +270,7 @@ class QueueCompactReaders(Store):
         self.r.write_change(self.con, "task", qid, "add", self.r.task_payload(body, None), "test", "t")
         self.followups.write_text("2026-11-24T01:10:24Z\t3599\t983cc61\t4673160526\tP1\ta.py:1\tt\n")
         tf = load("train_followups", str(TOOLS / "train_followups.py"))
-        rc = load("atc_reconcile", str(TOOLS / "atc-reconcile.py"))
+        rc = load("queue_reconcile", str(TOOLS / "queue-reconcile.py"))
         cmd = ["/usr/bin/python3", RECORDS_PY]
 
         def readers():
@@ -334,8 +334,8 @@ class TaskHardening(Store):
     def test_task_put_stores_the_canonical_path(self):
         (self.t / "d").mkdir()
         (self.t / "ln").symlink_to(self.t / "d")
-        self.r.task_put(self.con, "task-atc-canon", "# x\n", "test", "t", path=str(self.t / "ln" / "x.md"))
-        self.assertEqual(self.r.get_record(self.con, "task-atc-canon")["data"]["path"], os.path.realpath(str(self.t / "d" / "x.md")))
+        self.r.task_put(self.con, "task-demo-canon", "# x\n", "test", "t", path=str(self.t / "ln" / "x.md"))
+        self.assertEqual(self.r.get_record(self.con, "task-demo-canon")["data"]["path"], os.path.realpath(str(self.t / "d" / "x.md")))
 
     def squash_merge(self, name):
         git(self.clone, "checkout", "-q", "-b", name, "main")
@@ -435,8 +435,8 @@ class TaskHardening(Store):
         self.r.write_change(self.con, "task", rid, "add", p, "test", "t")
 
     def test_a_short_pr_number_protects_a_stale_task(self):
-        self.old_task("task-atc-shortpr", "# x\nwaits on PR #42\n")
-        self.assertNotIn("task-atc-shortpr", self.r.task_archive_stale(self.con)["record_ids"])
+        self.old_task("task-demo-shortpr", "# x\nwaits on PR #42\n")
+        self.assertNotIn("task-demo-shortpr", self.r.task_archive_stale(self.con)["record_ids"])
 
     def test_a_branchless_run_without_a_clone_protects_a_stale_task(self):
         self.old_task("task-other-triage", "# triage\n", "other", "triage")
@@ -447,7 +447,7 @@ class TaskHardening(Store):
 
     def test_deferred_pr_lookups_are_keyed_by_repository(self):
         cfg = json.loads(pathlib.Path(os.environ["RECORDS_REPOS_JSON"]).read_text())
-        cfg["atc2"] = dict(cfg["atc"], gh="o/r2")
+        cfg["demo2"] = dict(cfg["demo"], gh="o/r2")
         pathlib.Path(os.environ["RECORDS_REPOS_JSON"]).write_text(json.dumps(cfg))
         self.r.gh_prs = lambda gh, nums: [{"number": nums[0], "state": "MERGED" if gh == "o/r" else "OPEN", "mergedAt": "2026-11-30T00:00:00Z"}]
         for rid, repo in (("dfr-r2", "o/r2"), ("dfr-r1", "o/r")):
@@ -456,11 +456,11 @@ class TaskHardening(Store):
         self.assertEqual(got, [("dfr-r1", "pr-merged")])
     def test_an_explicit_repository_wins_over_a_clone_with_the_same_basename(self):
         cfg = json.loads(pathlib.Path(os.environ["RECORDS_REPOS_JSON"]).read_text())
-        cfg["atc2"] = dict(cfg["atc"], gh="o/r2", repo=str(self.t / "z" / os.path.basename(cfg["atc"]["repo"])))
+        cfg["demo2"] = dict(cfg["demo"], gh="o/r2", repo=str(self.t / "z" / os.path.basename(cfg["demo"]["repo"])))
         pathlib.Path(os.environ["RECORDS_REPOS_JSON"]).write_text(json.dumps(cfg))
         self.r.gh_prs = lambda gh, nums: [{"number": nums[0], "state": "MERGED" if gh == "o/r2" else "OPEN", "mergedAt": "2026-11-30T00:00:00Z"}]
         self.r.write_change(self.con, "deferred", "dfr-x", "add", {"status": "in-pr", "repo": "o/r2", "pr": "#7",
-                            "project": os.path.basename(cfg["atc"]["repo"])}, "test", "t")
+                            "project": os.path.basename(cfg["demo"]["repo"])}, "test", "t")
         got = [(c["record_id"], c["signal"]) for c in self.r.deferred_candidates(self.con)["candidates"]]
         self.assertEqual(got, [("dfr-x", "pr-merged")])
 
@@ -519,8 +519,8 @@ class TaskHardening(Store):
         (real / "sub").mkdir(parents=True)
         (real / "x.md").write_text("# imported\n")
         (self.t / "link").symlink_to(real / "sub")
-        self.r.import_task(self.con, str(self.t / "link" / ".." / "x.md"), "task-atc-sym", "test")
-        self.assertEqual(self.r.get_record(self.con, "task-atc-sym")["data"]["path"], os.path.realpath(str(real / "x.md")))
+        self.r.import_task(self.con, str(self.t / "link" / ".." / "x.md"), "task-demo-sym", "test")
+        self.assertEqual(self.r.get_record(self.con, "task-demo-sym")["data"]["path"], os.path.realpath(str(real / "x.md")))
 
     def test_copy_import_skips_the_source_issue_number_in_the_title_line_too(self):
         c = {"url": "https://github.com/o/r/issues/3000#issuecomment-4700000002", "createdAt": "2026-12-01T00:00:00Z",
@@ -562,8 +562,8 @@ class TaskHardening(Store):
             return real(body, path, *a, **k)
         self.r.task_payload = swap
         with self.assertRaises(SystemExit):
-            self.r.import_task(self.con, str(src), "task-atc-swap", "test")
-        self.assertIsNone(self.r.get_record(self.con, "task-atc-swap"))
+            self.r.import_task(self.con, str(src), "task-demo-swap", "test")
+        self.assertIsNone(self.r.get_record(self.con, "task-demo-swap"))
 
     def test_copy_import_matches_the_whole_digit_run_before_picking_a_pr(self):
         c = {"url": "https://github.com/o/r/issues/3000#issuecomment-4700000003", "createdAt": "2026-12-01T00:00:00Z",
@@ -609,7 +609,7 @@ class TaskHardening(Store):
 
     def test_an_explicit_deferred_repository_matches_the_clone_name_ignoring_case(self):
         cfg = json.loads(pathlib.Path(os.environ["RECORDS_REPOS_JSON"]).read_text())
-        cfg["atc2"] = dict(cfg["atc"], gh="o/r2")
+        cfg["demo2"] = dict(cfg["demo"], gh="o/r2")
         pathlib.Path(os.environ["RECORDS_REPOS_JSON"]).write_text(json.dumps(cfg))
         self.r.gh_prs = lambda gh, nums: [{"number": nums[0], "state": "MERGED" if gh == "o/r2" else "OPEN", "mergedAt": "2026-11-30T00:00:00Z"}]
         self.r.write_change(self.con, "deferred", "dfr-case", "add", {"status": "in-pr", "repo": "O/R2", "pr": "#7"}, "test", "t")

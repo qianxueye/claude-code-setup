@@ -18,6 +18,8 @@ const PROJECTS: { repo: RegExp; labels: string[] }[] = [
 const STALE_MS = 3600 * 1000 // plain configuration: a Codex quota reading this old says how old it is
 
 const INK = { accent: '#e8834a', soft: '#cdb9aa', muted: '#a8927f', ok: '#7fb069', warn: '#e0a84a', danger: '#e5534b', pro: '#b98ad6' }
+// The inflight board's model-family colours, so a Pi chip matches the run's colour there.
+const FAMILY_INK: Record<string, string> = { DeepSeek: '#4d6bfe', Qwen: '#8e5cf7' }
 const CHIP = 'rgba(242, 230, 220, 0.06)' // a faint veil that keeps the backdrop visible
 const RULE = 'rgba(242, 230, 220, 0.10)'
 
@@ -34,6 +36,7 @@ const ICONS = {
   test: '<path d="M9 3h6M10 3v6l-5.4 9.3A1.8 1.8 0 0 0 6.2 21h11.6a1.8 1.8 0 0 0 1.6-2.7L14 9V3"/><path d="M7.5 15h9"/>',
   branch: '<circle cx="6" cy="6" r="2"/><circle cx="6" cy="18" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 8v8M18 10c0 4-6 3-10 6"/>',
   worktree: '<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/>',
+  pi: '<path d="M3 7h13"/><path d="M6.5 7v11"/><path d="M12 7v11"/><path d="M17 17.5h4"/>',
 }
 type IconName = keyof typeof ICONS | MarkName
 // The Claude star is the cd-asterisk of the owner's espresso-clawd artwork; the Codex icon outlines the Codex app's cloud and prompt.
@@ -43,7 +46,7 @@ type MarkName = 'claude'
 const GLYPHS: Record<IconName, string> = {
   claude: '✳',
   context: '◔', tokens: '≋', thinking: '◌', cost: '¤', codex: '☁', hosts: '▭', ruling: '⚖', deferred: '⚑', task: '☰',
-  test: '⚗', branch: '⎇', worktree: '◇',
+  test: '⚗', branch: '⎇', worktree: '◇', pi: 'π',
 }
 
 const WEEK_BAR = 36 // plain configuration: width of a weekly-use bar in pixels
@@ -66,6 +69,8 @@ type Tokens = { input: number; output: number; cache_read: number; cache_write: 
 type Records = { rulings: number; rulingsToday: number; deferredOpen: number; deferredUrgent: number; tasksOpen: number }
 type Codex = {
   running: number
+  /** Runs pi drives on another provider's model, counted by model family. */
+  pi: { name: string; count: number }[]
   weekly?: { used: number; resetsAt?: number; windowMs?: number; observedAt?: number }
   credits?: number
   hosts: { name: string; ok: boolean }[]
@@ -99,7 +104,8 @@ function iconSvg(name: IconName, ink: string, motion?: Chip['motion']): string {
       : motion === 'blink'
         ? `<style>.b{animation:b 1s steps(1) infinite}@keyframes b{50%{opacity:0}}${STILL}</style>`
         : ''
-  const body = motion === 'blink' ? ICONS[name].replace('<path d="M12.6 14.4h3.4"/>', '<path class="b" d="M12.6 14.4h3.4"/>') : ICONS[name]
+  // The blinking part is an icon's last path: the prompt cursor of the Codex and Pi marks.
+  const body = motion === 'blink' ? ICONS[name].replace(/<path(?![\s\S]*<path)/, '<path class="b"') : ICONS[name]
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="${ink}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${extra}${body}</svg>`
 }
 
@@ -254,6 +260,9 @@ function linesOf({ now, usage, thinking, git, codex, tokens, records }: Facts): 
   if (codex !== undefined && codex.running > 0) {
     helper.push({ key: 'codex', icon: 'codex', ink: INK.ok, text: `Codex ${codex.running} 个运行中`, motion: 'blink' })
   }
+  for (const { name, count } of codex?.pi ?? []) {
+    helper.push({ key: `pi-${name}`, icon: 'pi', ink: FAMILY_INK[name] ?? INK.soft, text: `${name} ${count} 个运行中`, motion: 'blink' })
+  }
   if (codex !== undefined && codex.hosts.length > 0) {
     const down = codex.hosts.filter(h => !h.ok).map(h => h.name)
     helper.push({
@@ -350,7 +359,7 @@ async function readGit($: EngineInterface, cwd: string): Promise<Git | undefined
 }
 
 type CodexStatus = {
-  runs?: { state?: string }[]
+  runs?: { state?: string; model?: string }[]
   limits?: {
     weekly?: { used_percent?: number; resets_at?: number; window_minutes?: number } | null
     credits?: { balance?: number; unlimited?: boolean } | null
@@ -403,13 +412,13 @@ async function readNodes($: EngineInterface, sessionId: string, cwd: string): Pr
   }
 }
 
-// codex-local.py answers from its own cached checks, so a call per refresh stays cheap.
+// local-agents-run.py answers from its own cached checks, so a call per refresh stays cheap.
 async function readCodex($: EngineInterface, home: string | undefined, sessionId: string, cwd: string): Promise<Codex | undefined> {
   if (home === undefined) {
     return undefined
   }
   const [out, nodes] = await Promise.all([
-    run($, ['/usr/bin/python3', `${home}/.claude/tools/codex-local.py`, 'status', '--json', '--active-only', '--session', sessionId], cwd, CODEX_TIMEOUT_MS),
+    run($, ['/usr/bin/python3', `${home}/.claude/tools/local-agents-run.py`, 'status', '--json', '--active-only', '--session', sessionId], cwd, CODEX_TIMEOUT_MS),
     readNodes($, sessionId, cwd),
   ])
   let status: CodexStatus
@@ -420,8 +429,16 @@ async function readCodex($: EngineInterface, home: string | undefined, sessionId
   }
   const weekly = status.limits?.weekly
   const credits = status.limits?.credits
+  const live = (status.runs ?? []).filter(r => r.state === 'setup' || r.state === 'running')
+  // A run pi drives names its model as provider/model, such as deepseek/deepseek-flash.
+  const pi = new Map<string, number>()
+  for (const r of live.filter(r => r.model?.includes('/'))) {
+    const name = /deepseek/i.test(r.model ?? '') ? 'DeepSeek' : /qwen/i.test(r.model ?? '') ? 'Qwen' : 'Pi'
+    pi.set(name, (pi.get(name) ?? 0) + 1)
+  }
   return {
-    running: (status.runs ?? []).filter(r => r.state === 'setup' || r.state === 'running').length,
+    running: live.filter(r => !r.model?.includes('/')).length,
+    pi: [...pi].map(([name, count]) => ({ name, count })),
     weekly:
       typeof weekly?.used_percent === 'number'
         ? {
@@ -572,7 +589,7 @@ let codexLatest: Codex | undefined
 let codexBusy = false
 let codexAt = 0
 
-// codex-local.py rechecks its hosts when its cache is old, which takes seconds, so it runs apart from the refresh.
+// local-agents-run.py rechecks its hosts when its cache is old, which takes seconds, so it runs apart from the refresh.
 async function pollCodex($: EngineInterface, home: string | undefined, sessionId: string, cwd: string, now: number): Promise<void> {
   codexBusy = true
   codexAt = now
