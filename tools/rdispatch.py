@@ -453,6 +453,8 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     design = spec.get("design_record")
     if design is not None and (not isinstance(design, str) or not re.fullmatch(r"task-[A-Za-z0-9._-]{1,80}", design)):
         raise Refuse("spec.design_record must name the design task record (task-...)")
+    if design:
+        design_record_text(design)
     rdr = cfg.get("require_design_record") or {}
     if rdr.get("enabled") and level >= 4:
         hit = touches_paths(paths, list(rdr.get("paths") or []))
@@ -983,11 +985,25 @@ def seed_patch(cfg: Dict[str, Any], spec: Dict[str, Any], base_sha: str) -> Tupl
     return data, path
 
 
+def design_record_text(rid: str) -> str:
+    """The body of design record rid from records.py; refuses the dispatch when it cannot be read or is empty."""
+    try:
+        r = subprocess.run([sys.executable, os.path.expanduser("~/.claude/tools/records.py"), "get", rid], capture_output=True, text=True, timeout=60)
+        body = str(((json.loads(r.stdout) if r.returncode == 0 else {}).get("data") or {}).get("body") or "").strip()
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        body = ""
+    if not body:
+        raise Refuse("spec.design_record %s cannot be read or has no body; the executor needs its text" % rid)
+    return body
+
+
 def task_body(spec: Dict[str, Any], att: Dict[str, Any], context: List[str]) -> str:
     goal = spec["goal"].strip()
     L = ["# Task: %s" % goal.splitlines()[0][:120], "",
          "Dispatched by rdispatch %s, attempt %d (%s %s)." % (att["dispatch"], att["n"], att["model"], att["effort"]),
          "Rulings: %s." % (", ".join(spec["rulings"]) or "none"), "", "## Goal", goal, ""]
+    if spec.get("design_record"):
+        L += ["## Design record %s" % spec["design_record"], design_record_text(spec["design_record"]), ""]
     if spec["steps"]:
         L += ["## Steps", *["%d. %s" % (i + 1, s) for i, s in enumerate(spec["steps"])], ""]
     L += ["## Files you may change",
