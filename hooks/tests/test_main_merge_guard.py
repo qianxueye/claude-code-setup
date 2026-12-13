@@ -71,13 +71,10 @@ class GuardTest(unittest.TestCase):
 
     def test_override_allowed(self):
         self.merge_main()
-        self.assertEqual(run("MAIN_MERGE_GUARD_ALLOW=1 git merge origin/main", self.repo)[0], 0)
-        self.assertEqual(run("git merge origin/main", self.repo, {"MAIN_MERGE_GUARD_ALLOW": "1"})[0], 0)
-
-    def test_prefix_exempts_only_its_own_segment(self):
-        self.merge_main()
-        self.assertEqual(run("MAIN_MERGE_GUARD_ALLOW=1 git merge origin/main && git merge origin/main", self.repo)[0], 2)
-        self.assertEqual(run("git merge origin/main && MAIN_MERGE_GUARD_ALLOW=1 git merge origin/main", self.repo)[0], 2)
+        code, err = run("MAIN_MERGE_GUARD_ALLOW=1 git merge origin/main", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("MAIN_MERGE_GUARD_RULING=<ruling id> is not set", err)
+        self.assertEqual(run("git merge origin/main", self.repo, {"MAIN_MERGE_GUARD_ALLOW": "1"})[0], 2)
 
     def test_non_merge_commands_ignored(self):
         self.merge_main()
