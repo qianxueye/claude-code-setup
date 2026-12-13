@@ -18,7 +18,8 @@ def brief(role, doc, name=None):
     out = ["%s: %s" % (doc.get("marker", "lane-role"), marker_role), "model: %s  effort: %s" % (r["model"], r["effort"]),
            "rulings: " + ", ".join(doc.get("rulings", []) + r.get("rulings", []))]
     out = [x for x in out if x != "rulings: "]
-    for title, items in (("Duties", r.get("duties")), ("Escalate to the coordinator", r.get("escalates")),
+    for title, items in (("Duties", r.get("duties")), ("Woken only for (one message carrying a record id)", r.get("woken_for")),
+                         ("Escalate to the coordinator", r.get("escalates")),
                          ("At start", common.get("start")), ("Tools", common.get("tools")),
                          ("After a Claude account switch", common.get("after_account_switch"))):
         if items:
@@ -26,6 +27,8 @@ def brief(role, doc, name=None):
     mons = r.get("monitors") or []
     out.append("Monitors: " + ("none" + (" (%s)" % r["note"] if r.get("note") else "") if not mons else ""))
     out += ["- %s (Monitor, %d min, re-arm %s): %s" % (m["name"], m["timeout_min"], m["rearm"], m["command"]) for m in mons]
+    if r.get("crons"):
+        out += ["Crons:"] + ["- %s (recurring, every %d min): %s" % (c["name"], c["every_min"], c["prompt"]) for c in r["crons"]]
     return "\n".join(out)
 
 

@@ -7,6 +7,8 @@ description: Coordinator loop for keeping parallel dispatch moving until the wor
 
 The coordinator decides and routes. It does not implement in bulk. Every status it reports comes from a command run in the same turn.
 
+The supervisor runs the tick below (its board-tick cron, printed by `lane-start.py supervisor`) and takes the routine wakes: collect, push, land and wait items carry `owner=supervisor` from dispatch. The coordinator is woken only for design seat results, redesign and gate-only records, Owner questions and rulings, and cross-package conflicts, by one message carrying a record id.
+
 ## The invariant
 
 While the board has ready items, every free worker slot is filled. Backlog (finished runs, unpushed branches, looping branches) gets an owner acting **in parallel** with new dispatch. Backlog never holds new dispatch back. The only skip is an item that changes the **same functions** as a waiting or in-flight package, or moves pinned identity values. A shared file is not a reason to skip; a shared function is.
@@ -95,6 +97,7 @@ While the board has ready items, every free worker slot is filled. Backlog (fini
 | `hooks/dispatch-stop-guard.py` (Stop hook, via `chinese-reply-guard.py`) | refuses an idle stop; its `owed()` feeds the work-owed waker |
 | `local-agents-run.py` (`tools/` in this repo) | runs Codex; `run` refreshes the last-dispatch time |
 | `hooks/work-owed-guard.py` waker (run by `tools/work-owed-watch.py`) | wakes the dispatch owner (`routing.dispatch`, else `fallback_role`) |
+| `hooks/work-owed-guard.py` (Stop hook) | refuses a stop over an overdue item the session owns; a stale-PR item whose run is verifiably live is no refusal reason |
 
 The watch and reconcile hooks are project-specific and are not shipped here; write equivalents that fit your queue format.
 
