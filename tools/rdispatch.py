@@ -490,7 +490,9 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
                 return True
             t = subprocess.run(["git", "-C", repo_path, "cat-file", "-t", "%s:%s" % (base_sha[0], entry.rstrip("/"))],
                                capture_output=True, text=True, timeout=60)
-            return t.returncode != 0 or t.stdout.strip() == "tree"
+            if t.returncode:  # absent at the base: a dotless name may become a directory, a name.ext stays one file
+                return "." not in os.path.basename(entry.rstrip("/"))
+            return t.stdout.strip() == "tree"
         hit = touches_paths(paths, list(rdr.get("paths") or []), is_dir)
         gap = (design_record_gap(design) if design else "spec.design_record is not set") if hit else ""
         if hit and gap:
