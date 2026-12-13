@@ -38,9 +38,10 @@ OWNER_NAMESPACE = "collect-to-pr-owner-ruling"
 SSH_KEYGEN = "/usr/bin/ssh-keygen"
 BUDGET_LOG = os.environ.get("COLLECT_BUDGET_LOG") or os.path.join(TOOLS, "collect-to-pr-budget.log.json")
 BUDGET_KINDS = ("main-red", "p0", "migration-step")
-# plain configuration: fallbacks for the pr_budget block of collect-to-pr.json; hold_tag marks a budget hold in a queue note
+# plain configuration: fallbacks for the pr_budget block of collect-to-pr.json; hold_tag marks a budget hold in a queue note,
+# hold_ruling (when set) is cited as ruling:<id> so the work source honours the [later] line
 BUDGET_DEFAULTS = {"window_h": 24, "per_window": 12, "min_lines": 40, "exclude_prefixes": ["batch/"], "count_from": None,
-                   "hold_tag": "pr-budget-hold"}
+                   "hold_tag": "pr-budget-hold", "hold_ruling": ""}
 LIST_LIMIT = 300  # plain configuration: most PRs one budget count reads; a full page refuses
 WATCH_TIMEOUT_S = 120  # plain configuration: seconds the work-owed report refresh may run
 
@@ -326,7 +327,10 @@ def work_pr_count(cfg, gh):
 def hold_queue_line(cfg, qid, branch, reason):
     """Set queue line qid to [later] with a dated coordinator note, then refresh the work-owed report."""
     now = datetime.now(timezone.utc).strftime("%m-%d %H:%MZ")
-    note = "%s (coordinator): held for a bundle: %s; branch %s; %s" % (now, reason, branch, cfg["pr_budget"]["hold_tag"])
+    b = cfg["pr_budget"]
+    note = "%s (coordinator): held for a bundle: %s; branch %s; %s" % (now, reason, branch, b["hold_tag"])
+    if b.get("hold_ruling"):
+        note += " ruling:%s" % b["hold_ruling"]
     line = queue_line(cfg, qid)
     m = re.match(r"(\S+\.\s+)\[[^\]]*\]\s*(\{[^}]*\})?\s*(.*)$", line, re.S)
     if not m:
