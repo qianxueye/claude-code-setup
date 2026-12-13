@@ -208,13 +208,18 @@ def _dispatch_reason(payload, now=None):
     if payload.get("stop_hook_active"):
         return None
     sid = payload.get("session_id") or ""
-    seen = ((_load(STATE, {}) or {}).get("sessions") or {}).get(sid)
+    st = _load(STATE, {})
+    if not isinstance(st, dict):  # same exit as an unreadable STATE in owed(); the rdispatch gate still runs
+        _log("dispatch state unreadable; dispatch check passed for session=%s" % sid)
+        return None
+    seen = (st.get("sessions") or {}).get(sid)
     if not seen or now - seen > REGISTERED_H * 3600:
         return None
     late = uncollected(now)
     if late:
         key = "%s|%s|%s" % (sid, (_load(REPORT, {}) or {}).get("at"), ",".join(sorted(t for t, _ in late)))
-        st = _load(STATE, {}) or {}
+        fresh = _load(STATE, {})
+        st = fresh if isinstance(fresh, dict) else st
         if st.get("last_collect_block") == key:
             late = []  # already refused once on this report snapshot; the next watch run re-checks live state
         else:

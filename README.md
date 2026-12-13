@@ -192,12 +192,12 @@ mkdir ~/pi-cli && cd ~/pi-cli && printf '{"name":"pi-cli","private":true}\n' > p
 
 - 工作项：已结束但没收的运行、停滞的 PR、没推送的分支、没有队列行的遗留分支、等协调者回答的队列项。每个工作项只有一个负责人（角色或会话 id）。
 - 释放：只有守卫自己能核实的状态变化才释放一项：提交或推送、合并、关闭、标记 ready、新的 head、分支被删、运行开始或退役。消息、队列备注、台账行都不释放。
-- 交接：运行目录里的 `CLAIMED` 文件写入新负责人，阻拦随之转给新负责人。守卫读 `CLAIMED` 的整个第一行。这一行等于同目录 `HANDOFFS.jsonl` 最后一条记录的 `to`（或这条记录读不出）时，它是 `handoff` 写的，按原样当作角色名或会话 id；否则是手写的旧格式，先按整行查，整行没有登记时才去掉末尾的 `HH:MMZ` 时间再查。从不按前缀查；查不到的名称不是已登记的角色或在线会话，按 `owner_hint`、`owner_fallback`、路由和「例行角色」的顺序处理，也不回到 run-meta 的 `owner`。负责人在停止时即时解析，不读报告里旧的标注。
+- 交接：运行目录里的 `CLAIMED` 文件写入新负责人，阻拦随之转给新负责人。守卫读 `CLAIMED` 的整个第一行。这一行等于同目录 `HANDOFFS.jsonl` 任一记录的 `to`（或有记录读不出）时，它是 `handoff` 写的，按原样当作角色名或会话 id；否则是手写的旧格式，先按整行查，整行没有登记时才去掉末尾的 `HH:MMZ` 时间再查。从不按前缀查；查不到的名称不是已登记的角色或在线会话，按 `owner_hint`、`owner_fallback`、路由和「例行角色」的顺序处理，也不回到 run-meta 的 `owner`。负责人在停止时即时解析，不读报告里旧的标注。
 - 等待：`[wait]` 行只在依赖未解决时有效（依赖是开着的 PR、没标 done 的队列行；PR 状态读不到时按未解决处理）。`[later]` 行引用一个有效的 `ruling:<id>` 时，其分支被搁置。
 - 每个 head 只拒绝一次：对一个工作项，停止被拒绝一次，记下当时的 head（PR 的 head、分支或遗留项的 sha，没有时用项 id）；同一 head 上之后的停止放行，该项记为已升级，进入报告的 `escalations`；监督者每次巡检时读取它，或读 `work-owed-watch.py --report` 输出的 `ESCALATED` 行。head 变了再拒绝一次。一轮的续停链里最多拒绝 `refusal_cap` 次，超过后放行并把这些项记为已升级。项不再出现在新报告里时，它记下的 head 和升级记录一并清空（拒绝次数保留）。每个项的状态文件单独写入，只拒绝写入成功的项；一项都没写成时，这次停止直接放行。
 - 监督者路由：`config/work-owed.example.json` 把 `run`、`leftover`、`dispatch` 路由到 `supervisor`；监督者没有在线会话时这些项按上面的规则落到 `fallback_role`。路由只对没有记录负责人的运行生效；运行默认属于启动它的会话，要让监督者收，启动时加 `--owner supervisor`。路由唤醒不转移收取权：只有记录的负责人能收取，所以收到唤醒的 `fallback_role` 会话要先执行 `local-agents-run.py handoff <任务> --repo <键> --to <自己的会话 id 或角色> --reason <原因>`，再收取。
 - 角色过期：角色登记超过 `role_expiry_min` 分钟，且记录过的收件 socket 都已不存在时，不再拥有工作项，这些项落到 `fallback_role`；从未记录过 socket（没有 `CLAUDE_CODE_MESSAGING_SOCKET`）或登记里没有时间的条目不过期。
-- 读取失败不丢项：来源某个采集器失败时，报告保留它上一轮的项并标 `unverified`，在 `suppressed` 里列出。
+- 读取失败不丢项：来源某个采集器失败时，报告保留它上一轮的项并标 `unverified`，在 `suppressed` 里列出；守卫路由这种运行项时不用它的 `owner_hint`、`owner_fallback` 和 `route_key`。
 - 可见性：报告里的 `suppressed` 列出所有被隐藏的项和原因，`escalations` 列出所有升级项。
 - 年龄：从首次看到起算（`age_min`），`minutes` 是来源报告的距上次动作的时间。
 - 例行角色：路由里的角色都没有在线会话时，项归 `routine_role`（默认 `supervisor`），它不可达时归 `fallback_role`。可达指角色解析到的会话已登记，并且在 `socket_probe_s` 秒内能连上它的收件 socket；探测和比较都按会话 id 进行，所以记成 supervisor 会话 id 的负责人同样要探测，每个会话每轮停止或唤醒只探测一次。`wait` 项始终归 `fallback_role`。

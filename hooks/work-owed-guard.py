@@ -12,6 +12,7 @@ import fcntl
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import socket
@@ -277,19 +278,24 @@ CLAIM_TIME = re.compile(r"\s+[0-9]{2}:[0-9]{2}Z$")  # the stamp hand-written CLA
 
 
 def _handoff_wrote(d, line):
-    """True when line is the `to` of the last HANDOFFS.jsonl record, or that file exists but its last record cannot be read."""
+    """True when line is the `to` of any HANDOFFS.jsonl record, or that file exists but a record cannot be read.
+
+    Any record, not only the last: handoff appends the log before it rewrites CLAIMED."""
     try:
         with open(os.path.join(d, "HANDOFFS.jsonl"), encoding="utf-8") as fh:
-            last = ([l for l in fh.read().splitlines() if l.strip()] or [""])[-1]
+            recs = [l for l in fh.read().splitlines() if l.strip()]
     except FileNotFoundError:
         return False
     except (OSError, ValueError):
         return True
-    try:
-        rec = json.loads(last)
-        return not (isinstance(rec, dict) and isinstance(rec.get("to"), str)) or rec["to"].strip() == line
-    except ValueError:
-        return True
+    for l in recs:
+        try:
+            rec = json.loads(l)
+        except ValueError:
+            return True
+        if not (isinstance(rec, dict) and isinstance(rec.get("to"), str)) or rec["to"].strip() == line:
+            return True
+    return False
 
 
 def _claim(item, roles):
@@ -336,13 +342,14 @@ def owner_of(item):
     if item.get("kind") == "wait":
         return fallback
     meta = _run_meta(item)
-    key = item.get("route_key") or (meta.get("host") if item.get("kind") == "run" else "") or item.get("branch") or ""
+    hints = {} if item.get("unverified") and item.get("kind") == "run" else item  # carried-over run fields were not re-read
+    key = hints.get("route_key") or (meta.get("host") if item.get("kind") == "run" else "") or item.get("branch") or ""
     raw = meta.get("owner") if isinstance(meta.get("owner"), str) else ""
     entry = roles.get(raw)   # one registry snapshot: a registered role keeps its exact spelling (names may hold spaces), anything else is trimmed
     recorded = raw if isinstance(entry, dict) and entry.get("session") else raw.strip()
     routine = _session_of(c["routine_role"], roles) if c["routine_role"] else ""
     # A claim is the recorded hand-off and stands alone (a gone recipient takes the fallback); without one the run-meta owner is next.
-    for label in (_claim(item, roles) or recorded, item.get("owner_hint"), item.get("owner_fallback"), _route(item.get("kind"), key)):
+    for label in (_claim(item, roles) or recorded, hints.get("owner_hint"), hints.get("owner_fallback"), _route(item.get("kind"), key)):
         sid = _session_of(label, roles)
         if label and sid and sid in live and (sid != routine or _reach(sid)):
             return label
@@ -646,8 +653,9 @@ def _flights(now, deadline):
         tid = n[:-5] if n.endswith(".json") else ""  # skips _save's leftover .tmp.<pid> files
         x = _load(os.path.join(d, n), None) if tid and ENDED_ID.fullmatch(tid) else None
         try:  # a malformed record is skipped alone; _prune_markers removes it by age
+            at = float(x["at"]) if isinstance(x, dict) else math.nan
             if not (isinstance(x, dict) and x.get("tid") == tid and isinstance(x.get("refs"), list)
-                    and now - float(x["at"]) < cfg()["in_flight_max_min"] * 60):
+                    and math.isfinite(at) and 0 <= now - at < cfg()["in_flight_max_min"] * 60):
                 continue
             aid = _agent_launches(str(x.get("transcript") or ""), deadline, cache).get(tid)
             if not aid or _ended(ended, [i for i in (tid, aid) if ENDED_ID.fullmatch(i)], deadline):
