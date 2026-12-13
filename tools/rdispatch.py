@@ -470,7 +470,21 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
         design_record_text(design)
     rdr = cfg.get("require_design_record") or {}
     if rdr.get("enabled") and level >= 4:
-        hit = touches_paths(paths, list(rdr.get("paths") or []))
+        reg = read_json(os.path.join(TOOLS, "local-agents-run.repos.json"), {})
+        repo_path = ((reg if isinstance(reg, dict) else {}).get(spec.get("repo") or cfg.get("default_repo") or "") or {}).get("repo")
+        base_sha: List[str] = []
+
+        def is_dir(entry: str) -> bool:  # a tree at the base; with no readable base an entry stays a directory, so the gate stays strict
+            if not base_sha:
+                r = subprocess.run(["git", "-C", repo_path, "rev-parse", "--verify", "--quiet", "--end-of-options", spec["base"] + "^{commit}"],
+                                   capture_output=True, text=True, timeout=60) if repo_path and spec.get("base") else None
+                base_sha.append(r.stdout.strip() if r is not None and r.returncode == 0 else "")
+            if not base_sha[0]:
+                return True
+            t = subprocess.run(["git", "-C", repo_path, "cat-file", "-t", "%s:%s" % (base_sha[0], entry.rstrip("/"))],
+                               capture_output=True, text=True, timeout=60)
+            return t.returncode == 0 and t.stdout.strip() == "tree"
+        hit = touches_paths(paths, list(rdr.get("paths") or []), is_dir)
         gap = (design_record_gap(design) if design else "spec.design_record is not set") if hit else ""
         if hit and gap:
             raise Refuse("difficulty L%d touching a path of require_design_record.paths (%s) needs spec.design_record: %s" % (level, hit[0], gap))
@@ -534,7 +548,9 @@ def goal_sentences(goal: str) -> int:
 
 
 def guard_ranges(spec: Dict[str, Any], repo_path: str, base: str) -> List[Dict[str, Any]]:
-    """spec.must_not_change resolved at the base commit; a path::function entry gets the function's lines, decorators included."""
+    """spec.must_not_change resolved at the base commit; a path::function entry gets the function's lines, decorators included.
+    A def inside a try, except, else or finally block keeps the name of the function or class around it."""
+    blocks = tuple(getattr(ast, n) for n in ("Try", "TryStar") if hasattr(ast, n)) + (ast.ExceptHandler,)
     out: List[Dict[str, Any]] = []
     for entry in spec.get("must_not_change") or []:
         path, _, func = entry.partition("::")
@@ -556,6 +572,8 @@ def guard_ranges(spec: Dict[str, Any], repo_path: str, base: str) -> List[Dict[s
                         found = ch
                         break
                     stack.append((ch, name + "."))
+                elif isinstance(ch, blocks):
+                    stack.append((ch, prefix))
         if not found:
             raise Refuse("must_not_change %s: the base commit has no function %s in %s" % (entry, func, path))
         first = min([found.lineno] + [d.lineno for d in found.decorator_list])
@@ -885,11 +903,13 @@ def _may_meet(x: str, y: str) -> bool:
     return (px.startswith(py) or py.startswith(px)) and (sx.endswith(sy) or sy.endswith(sx))
 
 
-def touches_paths(allowed: List[str], patterns: List[str]) -> List[str]:
-    """Allowed entries that can change a file under patterns; a plain entry (with or without a trailing slash) stands for itself and everything below it."""
+def touches_paths(allowed: List[str], patterns: List[str], is_dir: Optional[Callable[[str], bool]] = None) -> List[str]:
+    """Allowed entries that can change a file under patterns; a plain entry stands for itself, and for everything below it
+    only when it ends with "/" or is_dir (a directory at the base) says so."""
     wild = re.compile(r"[*?\[]")
+    below = {a: a.endswith("/") or bool(is_dir and is_dir(a)) for a in dict.fromkeys(allowed) if not wild.search(a)}
     return ["%s ~ %s" % (a, p) for a in allowed for p in patterns if
-            (_may_meet(a, p) if wild.search(a) else path_allowed(a, [p]) or _may_meet(a.rstrip("/") + "/*", p))]
+            (_may_meet(a, p) if wild.search(a) else path_allowed(a, [p]) or (below[a] and _may_meet(a.rstrip("/") + "/*", p)))]
 
 
 def paths_overlap(a: List[str], b: List[str]) -> List[str]:
