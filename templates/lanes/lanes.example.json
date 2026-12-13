@@ -22,22 +22,30 @@
       "model": "opus",
       "effort": "high",
       "duties": [
-        "dispatch to executors and short-lived subagents and report to the user",
+        "decide and report to the user; routine launches, collection, pushes, lands and waits belong to the supervisor",
         "write records, rulings, redesign and gate-only task records",
         "ask the user the decisions that need them",
         "start and replace sessions only from lane-start.py"
+      ],
+      "woken_for": [
+        "design seat results",
+        "redesign and gate-only records",
+        "user questions and rulings",
+        "cross-package conflicts"
       ],
       "escalates": [
         "user decisions"
       ],
       "monitors": [],
-      "note": "arms no monitors; the supervisor owns them"
+      "note": "arms no monitors and no board tick; the supervisor owns them"
     },
     "supervisor": {
       "model": "sonnet",
       "effort": "medium",
       "duties": [
-        "own the merge-queue and work-owed-watch monitors",
+        "arm the board tick (Crons below) and own the merge-queue and work-owed-watch monitors",
+        "launch rdispatch runs from the ready queue items",
+        "own queue items whose next step is collect, push, land or wait: the dispatcher writes owner=supervisor in the queue line at dispatch, so the stop guard refuses this session while they are overdue; an item with a run another session launched moves here only by rewriting the run's CLAIMED (docs/lanes.md), since CLAIMED and the run owner come before the queue field",
         "read the report's escalation list at each tick",
         "collect, retire and route ended runs",
         "triage a batch gate failure: culprit with evidence, mark it draft, lift the pause",
@@ -45,10 +53,11 @@
         "write the verdict marker for a head whose only findings are P2/P3 with 0 unresolved threads"
       ],
       "escalates": [
+        "design seat results",
         "redesign and gate-only records",
-        "user questions",
+        "user questions and rulings",
         "design choices",
-        "cross-lane conflicts",
+        "cross-package conflicts",
         "holds and drop markers"
       ],
       "monitors": [
@@ -57,6 +66,13 @@
           "timeout_min": 30,
           "rearm": "at expiry",
           "command": "tail -n 0 -F ~/.claude/tools/work-owed-watch.log | grep -v --line-buffered '^ESCALATED ' | grep -E --line-buffered 'dispatch now|dispatch owed|could not wake|uncollected|ended|stale|Traceback|Error' | awk '{print substr($0,1,220); fflush()}'"
+        }
+      ],
+      "crons": [
+        {
+          "name": "board tick",
+          "every_min": 20,
+          "prompt": "Board tick. Load skill board-coordinator and run its tick: read the stale-work report and run status, collect ended runs, push, land, fill free slots, re-arm expired monitors. Wake the coordinator only for the classes in its brief, by one message carrying a record id. Report only changes."
         }
       ]
     },

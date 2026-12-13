@@ -16,6 +16,8 @@ LINE = re.compile(r"^\s*-?\s*(\S+)\. \[(\w+)([^\]]*)\]\s*(\{[^}]*\})?\s*(.*)$")
 NOTE_OWNER = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\dZ \(([a-z][a-z0-9-]*)\)")
 OWNER_FIELD = re.compile(r"\bowner=([a-z][a-z0-9-]*)")
 RULING = re.compile(r"\bruling:([\w.-]+)")
+REGISTRY = os.path.join(os.environ.get("RDISPATCH_TOOLS") or os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
+                        "local-agents-run.repos.json")  # the registry rdispatch and remote-dispatch-guard read
 DEFAULTS = {
     "repo": "your-account/your-repo",  # gh -R value
     "clone": "",  # local clone used for branch reads; empty means the current directory
@@ -48,6 +50,7 @@ class Source:
         self.state_dir = os.path.expanduser(cfg.get("state_dir") or "")
         self._cstart, self._cused, self._ctx = None, {}, None
         self._prs = "unread"
+        self._repo_key = None
         self._views = {}
         self.deadline = None  # set by the gate: epoch by which every call must have returned
         self.sup = []
@@ -169,6 +172,18 @@ class Source:
             if started is not None and isinstance(m.get("branch") or "", str):
                 out.append((m.get("branch") or "", n, started))
         return out
+
+    def repo_key(self):
+        """The local-agents-run registry key whose gh value is this queue's repo; "" when none or several match, or the registry is unreadable."""
+        if self._repo_key is None:
+            try:
+                with open(REGISTRY) as fh:
+                    reg = json.load(fh)
+                keys = [k for k, v in reg.items() if isinstance(v, dict) and isinstance(v.get("gh"), str) and v["gh"].lower() == self.c["repo"].lower()]
+            except (OSError, ValueError, AttributeError):
+                keys = []
+            self._repo_key = keys[0] if len(keys) == 1 else ""
+        return self._repo_key
 
     def _marked_owner(self, lines, n):
         """owner= from the braces of the open queue line carrying pr=#N, else ""."""
@@ -336,7 +351,8 @@ class Source:
             field = self._marked_owner(lines, n)
             note = next((o.group(1) for x in named if (o := NOTE_OWNER.search(x))), "")
             out.append({"id": "pr:%d" % n, "kind": "pr", "pr": n, "head": (p.get("headRefOid") or "")[:7], "draft": bool(p.get("isDraft")),
-                        "branch": p["headRefName"], "minutes": last[n][0], "last": last[n][1], "owner_hint": field or note,
+                        "branch": p["headRefName"], "repo": self.repo_key(), "cross": p.get("isCrossRepository"),
+                        "minutes": last[n][0], "last": last[n][1], "owner_hint": field or note,
                         "owner_fallback": note if field and note != field else "",
                         "next": ("%s: " % waits if waits else "") + "PR #%d has no progress (%s): start its round, push, land it or mark it ready; "
                                 "a queue note or a ledger line is no progress" % (n, last[n][1])})
