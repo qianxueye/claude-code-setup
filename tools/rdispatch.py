@@ -490,8 +490,8 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
                 return True
             t = subprocess.run(["git", "-C", repo_path, "cat-file", "-t", "%s:%s" % (base_sha[0], entry.rstrip("/"))],
                                capture_output=True, text=True, timeout=60)
-            if t.returncode:  # absent at the base: a dotless name may become a directory, a name.ext stays one file
-                return "." not in os.path.basename(entry.rstrip("/"))
+            if t.returncode:  # absent at the base: only a name.ext stays one file; a dotless or dot-led name (.github) may become a directory
+                return not os.path.splitext(os.path.basename(entry.rstrip("/")))[1]
             return t.stdout.strip() == "tree"
         hit = touches_paths(paths, list(rdr.get("paths") or []), is_dir)
         gap = (design_record_gap(design) if design else "spec.design_record is not set") if hit else ""
@@ -638,7 +638,7 @@ def change_checks(spec: Dict[str, Any], cfg: Dict[str, Any], base_sha: str) -> s
          '{ git diff --name-only --no-renames %s; git ls-files -o --exclude-standard; } > "$CC/changed" 2>/dev/null' % b]
     if cc.get("surface_test"):
         t = q(cc["surface_test"])
-        L += ['if [ -f %s ]; then { grep -oE "\\"[^\\"]+\\"|\'[^\']+\'" %s | tr -d "\\"\'"; echo %s; } > "$CC/surface"' % (t, t, t),
+        L += ['if [ -f %s ]; then { grep -oE "\\"[^\\"]+\\"|\'[^\']+\'" %s | sed \'s/^.//;s/.$//\'; echo %s; } > "$CC/surface"' % (t, t, t),
               '  if grep -qxF -f "$CC/surface" "$CC/changed"; then echo "rdispatch: the change touches a file %s pins; running it"; %s %s || exit $?; fi' % (t, cc["pytest"], t),
               'fi']
     if cc.get("mypy"):
