@@ -125,7 +125,7 @@ class Repo:
         if not isinstance(opened, list):
             raise Unreadable("gh pr list returned no list")
         self.open_branches = {p["headRefName"] for p in opened}
-        open_oids = {p["headRefOid"] for p in opened}
+        self.open_oids = open_oids = {p["headRefOid"] for p in opened}
         refs = git(self.path, "ls-remote", "origin", "refs/pull/*/head", timeout=300)[1]
         self.pr_heads = {line.split("\t", 1)[0] for line in refs.splitlines() if "\t" in line}
         self.closed_heads = self.pr_heads - open_oids
@@ -168,6 +168,11 @@ class Repo:
             return False, "directory missing (git worktree prune clears it)"
         if branch and branch in self.open_branches:
             return False, "open PR head"
+        if head in self.open_oids:  # a local branch may carry an open PR under another name
+            return False, "head is an open PR head"
+        upstream = git(self.path, "for-each-ref", "--format=%(upstream:short)", "refs/heads/" + branch)[1].strip() if branch else ""
+        if upstream.startswith("origin/") and upstream[len("origin/"):] in self.open_branches:
+            return False, "tracks an open PR branch"
         keys = {"wt:" + path, "br:" + branch if branch else ""} - {""}
         if keys & self.runs["active"]:
             return False, "run not retired or collected"
