@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.parse
 
 CONFIG_PATH = os.environ.get("ROUND_GATE_CONFIG") or os.path.expanduser("~/.claude/tools/round-gate.json")
@@ -21,6 +22,7 @@ DEFAULTS = {
     "remote": "origin",
     "pr_remote": "",  # remote that hosts the PR refs (the upstream when pushing from a fork); empty uses remote
     "main": "main",
+    "report_deadline_s": 20,  # plain configuration: seconds for the whole advisory thread read before pre-push moves on
     "max_rounds": 3,  # plain configuration: reviewed heads since the last redesign before fix rounds stop
     "review_author": "remote-codex-review[bot]",  # exact login of the review app (account type Bot); others are not counted
     "review_marker": r"<!--\s*remote-codex-review\s+head=([0-9a-f]{7,40})",  # group 1 is the reviewed head
@@ -105,8 +107,40 @@ def redesign_ok(rid: str, pr: int) -> bool:
     return fill(CFG["redesign_cite"]) in p.stdout
 
 
+def report_unanswered(repo: str, n: int) -> None:
+    """Print the PR's unresolved review threads within the report deadline; a partial read says so, another failure prints nothing; never refuses."""
+    q = ("query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){pullRequest(number:$n){reviewThreads(first:100,after:$c)"
+         "{pageInfo{hasNextPage endCursor} nodes{isResolved path line comments(first:1){nodes{author{login}}}}}}}}")
+    nodes, cursor, complete = [], None, False
+    deadline = time.monotonic() + CFG["report_deadline_s"]
+    try:
+        o, r = repo.split("/")
+        for _ in range(50):  # bounded: 5000 threads
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            args = ["gh", "api", "graphql", "-f", f"query={q}", "-f", f"o={o}", "-f", f"r={r}", "-F", f"n={n}"] + (["-f", f"c={cursor}"] if cursor else [])
+            page = json.loads(sh(*args, timeout=left))["data"]["repository"]["pullRequest"]["reviewThreads"]
+            nodes += page["nodes"]
+            if not page["pageInfo"]["hasNextPage"]:
+                complete = True
+                break
+            cursor = page["pageInfo"]["endCursor"]
+    except subprocess.TimeoutExpired:
+        pass
+    except Exception:
+        return
+    open_ = [t for t in nodes if not t["isResolved"]]
+    if not complete:
+        print(f"pre-push report: PR #{n} review thread read incomplete: {len(nodes)} thread(s) read, {len(open_)} unresolved so far", file=sys.stderr)
+        return
+    print(f"pre-push report: PR #{n} has {len(open_)} unresolved review thread(s)" + "".join(
+        f"\n  {t['path']}:{t['line'] or '-'} ({((t['comments']['nodes'] or [{}])[0].get('author') or {}).get('login', '?')})" for t in open_[:10]), file=sys.stderr)
+
+
 def check_pr(n: int, repo: str, sha: str, remote: str) -> int:
     author = CFG["review_author"]
+    report_unanswered(repo, n)
     reviews = [r for page in gh_json(f"repos/{repo}/pulls/{n}/reviews?per_page=100") for r in page]
     heads = set()
     for r in reviews:
