@@ -15,6 +15,7 @@ import json
 import os
 import re
 import socket
+import subprocess
 import sys
 import time
 
@@ -392,6 +393,86 @@ def moved(item, at):
     return kind == "pr" and _run_started_on(item, at)
 
 
+RDISPATCH_GUARD = os.path.join(HERE, "remote-dispatch-guard.py")
+_RDG = []
+
+
+def _run_records():
+    """(path, is_rdispatch) of every rdispatch state.json and every run-meta.json under runs_dir; an unreadable directory adds none."""
+    roots = [(cfg()["runs_dir"], "run-meta.json", False)]
+    try:
+        if not _RDG:
+            spec = importlib.util.spec_from_file_location("remote_dispatch_guard", RDISPATCH_GUARD)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _RDG.append(mod)
+        roots.append((os.path.join(_RDG[0].STATE, "runs"), "state.json", True))
+    except Exception as e:  # noqa: BLE001 - an unloadable rdispatch guard is no evidence
+        record_error("in-flight rdispatch state", e)
+    out = []
+    for root, name, rd in roots:
+        try:
+            out += [(os.path.join(root, n, name), rd) for n in os.listdir(root)] if root else []
+        except OSError:
+            continue
+    return out
+
+
+def _run_identity(p, rd):
+    """(repo, task, branch, pid, started) of one live-marked run record, else None: rdispatch status running, or a local run-meta not ended."""
+    doc = _load(p, None)
+    if not isinstance(doc, dict):
+        return None
+    if rd:
+        sp = doc.get("spec")
+        if doc.get("status") != "running" or not isinstance(sp, dict):
+            return None
+        repo, branch = sp.get("repo"), sp.get("branch")
+    else:
+        d = os.path.dirname(p)
+        if doc.get("host") or doc.get("ended_at") or any(os.path.exists(os.path.join(d, m)) for m in ("RETIRED", "STOPPED")):
+            return None  # a host run's pid lives on the build node and cannot be checked here
+        repo, branch = doc.get("repo"), doc.get("branch")
+    return repo, doc.get("task"), branch, doc.get("pid"), doc.get("started")
+
+
+def _alive_since(pid, started, deadline):
+    """True when ps shows pid alive with a start time no later than the recorded UTC start plus 1 s (lstart has 1 s resolution)."""
+    if type(pid) is not int or pid <= 0 or not isinstance(started, str) or time.time() >= deadline:
+        return False
+    t0 = datetime.datetime.strptime(started, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()
+    r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                       universal_newlines=True, timeout=deadline - time.time(), env=dict(os.environ, LC_ALL="C"))
+    when = " ".join(r.stdout.split())
+    return r.returncode == 0 and bool(when) and time.mktime(time.strptime(when, "%a %b %d %H:%M:%S %Y")) <= t0 + 1
+
+
+def in_flight(item, deadline):
+    """Evidence text when a stale-PR item's run is verifiably live, else ""; any unreadable input or a spent deadline is no evidence.
+
+    Rules: README "欠账 Stop 守卫"."""
+    try:
+        repo, n, branch = item.get("repo"), item.get("pr"), item.get("branch") or ""
+        if item.get("kind") != "pr" or not isinstance(repo, str) or not repo or type(n) is not int:
+            return ""
+        for p, rd in _run_records():
+            if time.time() >= deadline:
+                return ""
+            try:
+                r = _run_identity(p, rd)
+                if not r or r[0] != repo:
+                    continue
+                task, rbranch = r[1] if isinstance(r[1], str) else "", r[2] if isinstance(r[2], str) else ""
+                named = re.match(r"(?:pr)?%d-" % n, task) or (item.get("cross") is False and rbranch and rbranch == branch)
+                if named and _alive_since(r[3], r[4], deadline):
+                    return "%s %s" % ("rdispatch" if rd else "run", os.path.basename(os.path.dirname(p)))
+            except (OSError, ValueError, TypeError, OverflowError, subprocess.SubprocessError):
+                continue  # one unreadable record is skipped alone
+    except Exception as e:  # noqa: BLE001 - a failed read is no evidence, never a released stop
+        record_error("in-flight", e)
+    return ""
+
+
 def owned_items(sid, now):
     """Overdue items of a fresh report whose owner resolves to this session, have not moved since and whose head was not refused yet.
 
@@ -420,6 +501,10 @@ def owned_items(sid, now):
             unverified = True
         if time.time() >= end:  # the check itself used the budget: its answer may be an unknown from a timed-out read
             _log("verify-timeout item=%s; stop passes" % i.get("id"))
+            continue
+        ev = in_flight(i, end)
+        if ev:
+            _log("in-flight item=%s (%s); not a refusal reason" % (i.get("id"), ev))
             continue
         if _head_key(i) in (_load(item_state_path(i["id"]), {}) or {}).get("refused_heads", []):
             _count_refusal([i], sid, now, escalate=True)
