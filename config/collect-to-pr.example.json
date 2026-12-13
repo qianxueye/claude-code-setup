@@ -1,4 +1,5 @@
 {
- "*": {"pr_text_chinese": false, "tests_dir": "tests", "default_base": "main", "marker_dirs": ["targeted-ok", "preflight-ok"], "max_test_files": 40, "followup_mode": "single_stack"},
+ "*": {"pr_text_chinese": false, "tests_dir": "tests", "default_base": "main", "marker_dirs": ["targeted-ok", "preflight-ok"], "max_test_files": 40, "followup_mode": "single_stack",
+       "pr_budget": {"window_h": 24, "per_window": 12, "min_lines": 40, "exclude_prefixes": ["batch/"], "count_from": null, "hold_tag": "pr-budget-hold"}},
  "myrepo": {"queue_record": "task-my-queue"}
 }

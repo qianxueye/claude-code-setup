@@ -4,6 +4,8 @@
 --new opens a PR only where open PRs and git ancestry allow it (decide_new); --owner-ruling lifts the stacked-follow-up refusals
 only with the Owner's signature by a security key with a touch (--owner-signature, check_owner_signature).
 
+A new work PR is refused past the rolling opening budget or under the minimum size (check_pr_budget; config pr_budget); a wave PR only counts.
+
 Exit codes: 2 usage or config, 3 precondition, 4 tests failed, 5 publish failed, 6 after-publish step failed.
 """
 import argparse
@@ -16,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timedelta, timezone
 
 TOOLS = os.path.expanduser("~/.claude/tools")
 DEFAULTS = {
@@ -23,6 +26,7 @@ DEFAULTS = {
     "COLLECT_NODE_CHECK": "/usr/bin/python3 %s/node-check.py" % TOOLS,
     "COLLECT_LOCAL_AGENTS_RUN": "/usr/bin/python3 %s/local-agents-run.py" % TOOLS,
     "COLLECT_RECORDS": "/usr/bin/python3 %s/records.py" % TOOLS,
+    "COLLECT_WATCH": "/usr/bin/python3 %s/work-owed-watch.py" % TOOLS,
 }
 WAVE_TOOL = os.environ.get("WAVE_TOOL") or os.path.join(TOOLS, "wave.py")
 TEST_FILE = re.compile(r"(test_.*|.*_test)\.py$")
@@ -32,6 +36,13 @@ DRY = False
 OWNER_SIGNERS = "/etc/collect-to-pr/allowed_signers"
 OWNER_NAMESPACE = "collect-to-pr-owner-ruling"
 SSH_KEYGEN = "/usr/bin/ssh-keygen"
+BUDGET_LOG = os.environ.get("COLLECT_BUDGET_LOG") or os.path.join(TOOLS, "collect-to-pr-budget.log.json")
+BUDGET_KINDS = ("main-red", "p0", "migration-step")
+# plain configuration: fallbacks for the pr_budget block of collect-to-pr.json; hold_tag marks a budget hold in a queue note
+BUDGET_DEFAULTS = {"window_h": 24, "per_window": 12, "min_lines": 40, "exclude_prefixes": ["batch/"], "count_from": None,
+                   "hold_tag": "pr-budget-hold"}
+LIST_LIMIT = 300  # plain configuration: most PRs one budget count reads; a full page refuses
+WATCH_TIMEOUT_S = 120  # plain configuration: seconds the work-owed report refresh may run
 
 
 class Stop(Exception):
@@ -48,14 +59,14 @@ def delays():
     return [float(x) for x in os.environ.get("COLLECT_RETRY_DELAYS", "5,20,60").split(",")]
 
 
-def run(cmd, check=True, write=False, stdin=None, net=False, code=3):
+def run(cmd, check=True, write=False, stdin=None, net=False, code=3, timeout=None):
     """Run a command; a dry run prints writes instead, and net=True retries failures with bounded waits."""
     if write and DRY:
         print("[dry-run] " + " ".join(shlex.quote(c) for c in cmd))
         return ""
     waits = delays() if net else []
     for i in range(len(waits) + 1):
-        p = subprocess.run(cmd, capture_output=True, text=True, input=stdin)
+        p = subprocess.run(cmd, capture_output=True, text=True, input=stdin, timeout=timeout)
         if p.returncode == 0 or not check:
             return p.stdout
         if i < len(waits):
@@ -70,11 +81,13 @@ def git(*args, check=True, net=False):
 def load_config(key):
     path = os.environ.get("COLLECT_CONFIG") or os.path.join(TOOLS, "collect-to-pr.json")
     cfg = {"pr_text_chinese": False, "tests_dir": "tests", "default_base": "main",
-           "marker_dirs": ["targeted-ok", "preflight-ok"], "max_test_files": 40, "queue_record": None, "followup_mode": "single_stack", "test_cmd": None}
+           "marker_dirs": ["targeted-ok", "preflight-ok"], "max_test_files": 40, "queue_record": None, "followup_mode": "single_stack", "test_cmd": None,
+           "pr_budget": dict(BUDGET_DEFAULTS)}
     if os.path.exists(path):
         data = json.load(open(path, encoding="utf-8"))
         cfg.update(data.get("*", {}))
         cfg.update(data.get(key, {}))
+    cfg["pr_budget"] = {**BUDGET_DEFAULTS, **(cfg.get("pr_budget") or {})}
     return cfg
 
 
@@ -289,6 +302,82 @@ def queue_line(cfg, qid):
     raise Stop("queue line %s not found in %s" % (qid, cfg["queue_record"]))
 
 
+def diff_lines(base, head):
+    """Added plus deleted lines of base...head from git diff --shortstat."""
+    out = git("diff", "--shortstat", "%s...%s" % (base, head))
+    return sum(int(n) for n in re.findall(r"(\d+) (?:insertion|deletion)", out))
+
+
+def work_pr_count(cfg, gh):
+    """Count PRs created in the rolling window whose head branch has no excluded prefix; raise Stop(3) when unreadable."""
+    b = cfg["pr_budget"]
+    since = (datetime.now(timezone.utc) - timedelta(hours=b["window_h"])).strftime("%Y-%m-%dT%H:%M:%SZ")
+    since = max(since, b.get("count_from") or since)  # PRs opened before the budget took effect do not count
+    try:
+        prs = json.loads(run(gh + ["pr", "list", "--state", "all", "--limit", str(LIST_LIMIT), "--search", "created:>=" + since,
+                                   "--json", "number,headRefName,createdAt"], net=True))
+        if len(prs) >= LIST_LIMIT:
+            raise Stop("the PR list may be truncated at %d entries" % LIST_LIMIT)
+        return sum(1 for p in prs if p["createdAt"] >= since and not p["headRefName"].startswith(tuple(b["exclude_prefixes"])))
+    except (Stop, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise Stop("cannot read the PR count of the last %dh (%s); refusing to open a PR" % (b["window_h"], str(e).splitlines()[0]), 3)
+
+
+def hold_queue_line(cfg, qid, branch, reason):
+    """Set queue line qid to [later] with a dated coordinator note, then refresh the work-owed report."""
+    now = datetime.now(timezone.utc).strftime("%m-%d %H:%MZ")
+    note = "%s (coordinator): held for a bundle: %s; branch %s; %s" % (now, reason, branch, cfg["pr_budget"]["hold_tag"])
+    line = queue_line(cfg, qid)
+    m = re.match(r"(\S+\.\s+)\[[^\]]*\]\s*(\{[^}]*\})?\s*(.*)$", line, re.S)
+    if not m:
+        raise Stop("queue line %s has no [mark]: %s" % (qid, line))
+    new = "%s[later] %s%s | %s" % (m.group(1), m.group(2) + " " if m.group(2) else "", note, m.group(3))
+    run(tool("COLLECT_RECORDS") + ["task-update", cfg["queue_record"], "--replace", line, new], write=True)
+    if DRY:
+        return
+    try:
+        run(tool("COLLECT_WATCH") + ["--report"], timeout=WATCH_TIMEOUT_S)
+    except (Stop, OSError, subprocess.SubprocessError) as e:
+        print("collect-to-pr: warning: work-owed report refresh failed: %s" % str(e).splitlines()[0], file=sys.stderr)
+
+
+def check_pr_budget(args, cfg, gh, base, head, is_wave):
+    """Decide whether a new PR may open (count, budget, size); return (exception kind, count) when one was used, raise Stop(3) to refuse."""
+    b = cfg["pr_budget"]
+    count = work_pr_count(cfg, gh)
+    size = diff_lines(base, head)
+    kind = getattr(args, "budget_exception", None)
+    over, small = count >= b["per_window"], size < b["min_lines"]
+    reasons = []
+    if over and not is_wave:
+        reasons.append("%d PRs opened in the last %dh, budget %d" % (count, b["window_h"], b["per_window"]))
+    if small and not is_wave:
+        reasons.append("diff is %d lines, minimum %d" % (size, b["min_lines"]))
+    decision = "wave, counts only" if is_wave else "exception " + kind if kind and reasons else "refuse" if reasons else "allow"
+    print("collect-to-pr: budget: count %d/%d in %dh, size %d (min %d), decision: %s" % (count, b["per_window"], b["window_h"], size, b["min_lines"], decision))
+    if decision == "refuse":
+        why = "; ".join(reasons)
+        if args.queue:
+            hold_queue_line(cfg, args.queue, args.branch, why)
+        raise Stop("PR budget: %s. Join a wave, or merge this branch with other held branches of the same type into one bundle branch and rerun --new; "
+                   "a main-red, p0 or migration-step case may pass with --budget-exception <kind>" % why)
+    return (kind, count) if decision.startswith("exception") else None
+
+
+def log_exception(branch, kind, count):
+    """Append one JSON line for a PR opened under a budget exception."""
+    with open(BUDGET_LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "branch": branch, "kind": kind, "count": count}, ensure_ascii=False) + "\n")
+
+
+def opened_line(cfg, line, num):
+    """Queue line after its PR opens: {pr=new} becomes {pr=#N}, and a budget hold goes back to [run]."""
+    new = line.replace("pr=new", "pr=#%s" % num, 1)
+    if cfg["pr_budget"]["hold_tag"] in re.sub(r"^\S+\.\s+\[[^\]]*\]\s*(\{[^}]*\})?", "", new).split(" | ")[0]:
+        new = re.sub(r"\[[^\]]*\]", "[run]", new, count=1)
+    return new
+
+
 def main():
     global DRY
     ap = argparse.ArgumentParser(description=__doc__)
@@ -306,6 +395,7 @@ def main():
     ap.add_argument("--owner-ruling", help="record id of an Owner decision naming the PR this branch may stack on")
     ap.add_argument("--owner-signature", help="file with the Owner's ssh-keygen -Y sign signature over "
                     "'批准叠加 owner/name#N <ruling id> <branch head>' (namespace %s)" % OWNER_NAMESPACE)
+    ap.add_argument("--budget-exception", choices=BUDGET_KINDS, help="open past the PR budget and size rules for this case")
     ap.add_argument("--queue")
     ap.add_argument("--retire", action="append", default=[])
     ap.add_argument("--tests", nargs="+", default=["auto"])
@@ -378,6 +468,11 @@ def publish(args):
                 body = body.rstrip("\n") + "\n\nQueue: %s\n" % args.queue
     if body is not None and ruling:
         body = body.rstrip("\n") + "\n\nOpened under %s\n" % ruling
+    used = None
+    if args.new and not existing:
+        used = check_pr_budget(args, cfg, gh, base, head, getattr(args, "is_wave", False))
+        if used:
+            body = body.rstrip("\n") + ("\n\n开 PR 例外：%s\n" if cfg["pr_text_chinese"] else "\n\nPR budget exception: %s\n") % used[0]
     tests = ensure_tests(args, cfg, base, head)
     if args.into_pr:
         num, url = args.into_pr, "(existing PR)"
@@ -401,6 +496,8 @@ def publish(args):
             else:
                 raise Stop("could not read the PR number from gh output: %s" % out, 5)
     args.published = num
+    if used and not DRY:
+        log_exception(args.branch, used[0], used[1])
     failed = []
     for task in args.retire:
         try:
@@ -412,7 +509,7 @@ def publish(args):
         try:
             line = queue_line(cfg, args.queue)
             if "pr=new" in line:
-                run(tool("COLLECT_RECORDS") + ["task-update", cfg["queue_record"], "--replace", line, line.replace("pr=new", "pr=#%s" % num, 1)], write=True)
+                run(tool("COLLECT_RECORDS") + ["task-update", cfg["queue_record"], "--replace", line, opened_line(cfg, line, num)], write=True)
             else:
                 note = "; queue %s had no {pr=new}, left unchanged" % args.queue
                 print("note: queue line %s has no {pr=new}; left unchanged" % args.queue)
@@ -469,9 +566,11 @@ def publish_wave(args):
         body = body.rstrip("\n") + "\n\nQueue: %s\n" % ", ".join(items)
     sub = argparse.Namespace(repo=args.repo, branch=branch, into_pr=w.get("pr"), new=not w.get("pr"), draft=bool(spec.get("draft")),
                              title=spec.get("title"), body_file=None, body_text=body, base=None, queue=None,
-                             retire=[m["task"] for m in plan if m["task"]], tests=["auto"], dry_run=args.dry_run, owner_ruling=None)
+                             retire=[m["task"] for m in plan if m["task"]], tests=["auto"], dry_run=args.dry_run, owner_ruling=None, is_wave=True)
     print("wave %s: one PR from %s at %s (%d members; member branches are not pushed)" % (args.wave, branch, head[:10], len(plan)))
     if DRY:
+        count = work_pr_count(cfg, tool("COLLECT_GH"))
+        print("collect-to-pr: budget: count %d/%d in %dh, decision: wave, counts only" % (count, cfg["pr_budget"]["per_window"], cfg["pr_budget"]["window_h"]))
         return 0
     wt, temp = wv.worktree_of(branch), ""
     if not wt:
@@ -497,7 +596,7 @@ def publish_wave(args):
         try:
             line = queue_line(cfg, qid)
             if "pr=new" in line:
-                run(tool("COLLECT_RECORDS") + ["task-update", cfg["queue_record"], "--replace", line, line.replace("pr=new", "pr=#%s" % num, 1)], write=True)
+                run(tool("COLLECT_RECORDS") + ["task-update", cfg["queue_record"], "--replace", line, opened_line(cfg, line, num)], write=True)
         except Stop as e:
             failed.append("queue %s: %s" % (qid, e))
     for f in failed:
