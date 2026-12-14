@@ -113,6 +113,7 @@ STEP_RE = r'^\{"type":"item\.completed","item":\{"id":"[^"]*","type":"(command_e
 SPEC_KEYS = {"repo", "task", "difficulty", "difficulty_reason", "review_round", "design_record", "provider", "provider_reason", "fallback_provider", "red_test", "must_not_change", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
              "base", "branch", "context", "rulings", "max_diff_lines", "repair_rounds", "max_rungs", "apply", "kind", "wave", "seed_dispatch",
              "item", "dest", "package", "artifacts", "allow_duplicate", "run_checks", "review_round_budget", "test_approval", "verify_path_reason"}
+CWD_CHANGE = re.compile(r"(?:^|[\s;&|(])(?:cd|pushd)(?:\s|$)|\s(?:-C|--rootdir)(?:[\s=]|$)")  # verify_cmd paths may be relative to another directory
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$")
 # The red-test check's files on the node, below the run directory; $TMPDIR is the run's tmp directory there.
 RED_DIR = "tmp/rdispatch-red"
@@ -658,9 +659,10 @@ def verify_script(spec: Dict[str, Any], cfg: Dict[str, Any], base_sha: str) -> s
         first = ('C="$TMPDIR/rdispatch-cheap.log"; ( %s ) > "$C" 2>&1 || { echo "cheap phase failed: %s"; tail -n 40 "$C"; exit 1; }\n'
                  % (cv["cmd"], cv["cmd"].replace('"', "'")))
     ext = change_checks(spec, cfg, base_sha)
-    # The run's $TMPDIR is too deep for a Unix socket below it (AF_UNIX path cap ~103 bytes), so verify_cmd gets a short one.
-    # On macOS new dirs under /tmp take group wheel, where chmod g+s fails, so the dir takes the user's group.
-    vc = '(\nT=$(mktemp -d /tmp/rdv.XXXXXX) && { chgrp "$(id -g)" "$T"; export TMPDIR="$T"; trap \'rm -rf "$T"\' EXIT; }\n%s\n)' % spec["verify_cmd"]
+    # The run's $TMPDIR is too deep for a Unix socket (AF_UNIX cap ~103 bytes), so verify_cmd gets a short one in the user's group (macOS /tmp gives wheel).
+    # The trap path is expanded when set and verify_cmd runs in a nested subshell, so its own variables never reach the cleanup.
+    vc = ('(\n_rdv_tmp=$(mktemp -d /tmp/rdv.XXXXXX) && { chgrp "$(id -g)" "$_rdv_tmp"; export TMPDIR="$_rdv_tmp"; '
+          'trap "rm -rf \'$_rdv_tmp\'" EXIT; }\n(\n%s\n)\n)') % spec["verify_cmd"]
     # a subshell keeps verify_cmd's cd, exec or exit 0 from skipping the change checks, which run from the checkout root
     body = '(\n%s%s\n)\nrc=$?; [ "$rc" = 0 ] || exit "$rc"\n%s' % (first, vc, ext) if ext else first + vc
     if not spec.get("red_test"):
@@ -2293,7 +2295,7 @@ def resolver(cfg: Dict[str, Any]) -> Callable[[Dict[str, Any]], Tuple[str, str, 
             sha = tip
         spec["verify_path_notes"] = verify_path_gap(spec, path, sha)  # shown in the receipt
         absent = [n for n in spec["verify_path_notes"] if "absent on base" in n]
-        if absent and not spec.get("verify_path_reason"):
+        if absent and not spec.get("verify_path_reason") and not CWD_CHANGE.search(spec["verify_cmd"]):  # paths after a cd stay advisory
             raise Refuse("; ".join(absent) + "; fix the path, or pass verify_path_reason when the run itself creates it")
         return sha, path, context_section(spec, path, sha, cfg["limits"]["context_lines"])
     return resolve
