@@ -670,10 +670,10 @@ def _post(sock, text):
 
 
 def global_notices(rep=None):
-    """({key: text}, held) for conditions that concern every session: HOLD, weekly usage, the source's notices.
+    """({key: text}, held, cleared) for conditions that concern every session: HOLD, weekly usage, the source's notices.
 
     held(key) is True for a sent key whose condition was not read this pass: "week" without a numeric reading, a source key with no
-    fresh report, or one of a kind the report lists in notices_unknown unless notices_cleared names it (an open claim clears it)."""
+    fresh report, or one of a kind the report lists in notices_unknown; cleared holds the keys the report's notices_cleared confirms gone."""
     c, out = cfg(), {}
     if os.path.exists(path("HOLD")):
         out["hold"] = "stop file %s is present: start no new work" % path("HOLD")
@@ -693,8 +693,8 @@ def global_notices(rep=None):
     def held(k):
         if k == "week":
             return week_unread
-        return k.startswith("src:") and (rep is None or (k.startswith(kinds) and k not in cleared))
-    return out, held
+        return k.startswith("src:") and (rep is None or k.startswith(kinds))
+    return out, held, cleared
 
 
 def wake(now=None):
@@ -723,7 +723,9 @@ def _wake(now, ws):
         return ok
 
     rep, _at = _fresh_report(now)
-    (notices, held), gseen = global_notices(rep), ws.setdefault("global_woken", {})
+    (notices, held, cleared), gseen = global_notices(rep), ws.setdefault("global_woken", {})
+    for sid in gseen:  # a confirmed clear drops the key whichever session it was sent to, fallback or not
+        gseen[sid] = [k for k in gseen[sid] or [] if k not in cleared]
     fb = _session_of(c["fallback_role"], _roles())
     if fb:
         # A notice that clears is sent again when it returns; a sent key whose condition was not read is kept, and none of its kind is sent.

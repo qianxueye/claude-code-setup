@@ -448,30 +448,31 @@ class Source:
     def scheduled_red(self, now, lines):
         """Notice fields for the latest completed scheduled run of scheduled_workflow; never raises.
 
-        An open queue line naming a run's id claims it in every state; with the run state unread the kind is unknown and the claimed keys are listed."""
+        An open queue line naming a run's id claims it in every state, and the claimed keys are always listed; an unread run state is unknown."""
         if not self.c["scheduled_workflow"]:
             return {}
         claimed = {d for x in lines if (m := LINE.match(x)) and m.group(2) != "done" for d in re.findall(r"\d+", x)}  # also a run URL's id
+        out = {"notices_cleared": sorted(SCHEDULED + d for d in claimed)}
         try:
             known, row = self._scheduled_row(now)
             if known:
                 alert = self.c["scheduled_alert_conclusions"]
                 alert = {alert} if isinstance(alert, str) else {a for a in alert if isinstance(a, str)}
-                if not isinstance(row, dict) or row.get("conclusion") not in alert or row.get("databaseId") is None or str(row["databaseId"]) in claimed:
-                    return {}
+                if row is None or row["conclusion"] not in alert or str(row["databaseId"]) in claimed:
+                    return out
                 run = str(row["databaseId"])
-                return {"notices": [{"key": SCHEDULED + run,
+                return dict(out, notices=[{"key": SCHEDULED + run,
                                      "text": "scheduled run %s of %s on %s %s (%s) ended %s and no queue line names it: route it in a queue line"
                                      % (run, self.c["scheduled_workflow"], self.c["scheduled_branch"], str(row.get("headSha") or "")[:10],
-                                        row.get("createdAt") or "", row["conclusion"])}]}
+                                        row.get("createdAt") or "", row["conclusion"])}])
         except Exception:  # noqa: BLE001 - report-only; an unread state is unknown, never a clear
             pass
-        return {"notices_unknown": [SCHEDULED], "notices_cleared": sorted(SCHEDULED + d for d in claimed)}
+        return dict(out, notices_unknown=[SCHEDULED])
 
     def _scheduled_row(self, now):
         """(known, raw row of the latest completed scheduled run or None): a fresh cache, else gh, else a stale cache; unknown when none answers.
 
-        The cache counts only when it is this watch's (repo, workflow, branch) in this shape; the row is classified by the caller each pass."""
+        A cache or gh row counts only in this shape (null, or a dict with conclusion and a databaseId); the cache also only for this watch's ident."""
         ident = "%s/%s@%s" % (self.c["repo"], self.c["scheduled_workflow"], self.c["scheduled_branch"])
         cache = os.path.join(self.state_dir, "scheduled-run.json") if self.state_dir else ""
         try:
@@ -480,7 +481,7 @@ class Source:
         except (OSError, ValueError):
             prev = None
         if not (isinstance(prev, dict) and prev.get("ident") == ident and isinstance(prev.get("checked"), (int, float))
-                and "row" in prev and (prev["row"] is None or isinstance(prev["row"], dict))):
+                and "row" in prev and self._row_ok(prev["row"])):
             prev = None
         if prev and now.timestamp() - prev["checked"] < self.c["scheduled_requery_min"] * 60:
             return True, prev["row"]
@@ -491,7 +492,7 @@ class Source:
             rows = json.loads(r.stdout) if r is not None and r.returncode == 0 else None
         except ValueError:
             rows = None
-        if not isinstance(rows, list) or (rows and not isinstance(rows[0], dict)):
+        if not isinstance(rows, list) or (rows and not self._row_ok(rows[0])):
             return (True, prev["row"]) if prev else (False, None)  # a failed query keeps the last answer
         row = rows[0] if rows else None
         if cache:
@@ -503,6 +504,12 @@ class Source:
             except OSError:
                 pass
         return True, row
+
+    @staticmethod
+    def _row_ok(row):
+        """A readable run row: null (no completed run) or a dict naming its conclusion and run id."""
+        return row is None or (isinstance(row, dict) and isinstance(row.get("conclusion"), str) and isinstance(row.get("databaseId"), (int, str))
+                               and not isinstance(row["databaseId"], bool) and str(row["databaseId"]) != "")
 
     def coordinator_waits(self, lines):
         """[ask] lines: queue items that wait on a coordinator answer until the line is marked done or changes mark."""
