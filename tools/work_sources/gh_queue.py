@@ -475,7 +475,8 @@ class Source:
                         os.replace(cache + ".tmp", cache)
                     except OSError:
                         pass
-        if not red or any(_names(x, [str(red["run"])]) for x in lines if (m := LINE.match(x)) and m.group(2) != "done"):
+        rid = re.compile(r"(?<!\d)%s(?!\d)" % re.escape(str(red["run"]))) if red else None  # also inside a run URL
+        if not red or any(rid.search(x) for x in lines if (m := LINE.match(x)) and m.group(2) != "done"):
             return []
         return [{"key": "scheduled-red-%s" % red["run"], "text": "scheduled run %s of %s on %s %s (%s) failed and no queue line names it: route it in a queue line"
                  % (red["run"], wf, self.c["scheduled_branch"], red["sha"][:10], red["created"])}]
