@@ -90,6 +90,8 @@ def load_config(key):
         cfg.update(data.get("*", {}))
         cfg.update(data.get(key, {}))
     cfg["pr_budget"] = {**BUDGET_DEFAULTS, **(cfg.get("pr_budget") or {})}
+    if "push_checks" in cfg:  # never ignored silently: a configured check would look enforced
+        raise Stop("push_checks is not supported: push checks were withdrawn pending a redesign and nothing would run them; remove the key", 2)
     _check_test_config(cfg)
     return cfg
 
@@ -350,7 +352,7 @@ def scan_tests(cfg):
     if DRY:
         print("[dry-run] scan step, %d file(s)" % len(files))
         return ""
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    p = subprocess.run(cmd, capture_output=True, text=True, cwd=top)  # the files are relative to the worktree root
     if p.returncode:
         raise Stop("scan tests failed:\n" + (p.stdout + p.stderr)[-1500:], 4)
     return "; scan step passed, %d file(s)" % len(files)
@@ -410,17 +412,17 @@ def hold_queue_line(cfg, qid, branch, reason):
 def check_pr_budget(args, cfg, gh, base, head, is_wave):
     """Decide whether a new PR may open (count, budget, size); return (exception kind, count) when one was used, raise Stop(3) to refuse."""
     b = cfg["pr_budget"]
-    count = work_pr_count(cfg, gh) if b["per_window"] is not None else None  # null per_window: no rolling count cap
+    count = work_pr_count(cfg, gh)
     size = diff_lines(base, head)
     kind = getattr(args, "budget_exception", None)
-    over, small = count is not None and count >= b["per_window"], size < b["min_lines"]
+    over, small = count >= b["per_window"], size < b["min_lines"]
     reasons = []
     if over and not is_wave:
         reasons.append("%d PRs opened in the last %dh, budget %d" % (count, b["window_h"], b["per_window"]))
     if small and not is_wave:
         reasons.append("diff is %d lines, minimum %d" % (size, b["min_lines"]))
     decision = "wave, counts only" if is_wave else "exception " + kind if kind and reasons else "refuse" if reasons else "allow"
-    print("collect-to-pr: budget: count %s/%s in %dh, size %d (min %d), decision: %s" % (count, b["per_window"], b["window_h"], size, b["min_lines"], decision))
+    print("collect-to-pr: budget: count %d/%d in %dh, size %d (min %d), decision: %s" % (count, b["per_window"], b["window_h"], size, b["min_lines"], decision))
     if decision == "refuse":
         why = "; ".join(reasons)
         if args.queue:
@@ -639,8 +641,8 @@ def publish_wave(args):
                              retire=[m["task"] for m in plan if m["task"]], tests=["auto"], dry_run=args.dry_run, owner_ruling=None, is_wave=True)
     print("wave %s: one PR from %s at %s (%d members; member branches are not pushed)" % (args.wave, branch, head[:10], len(plan)))
     if DRY:
-        count = work_pr_count(cfg, tool("COLLECT_GH")) if cfg["pr_budget"]["per_window"] is not None else None
-        print("collect-to-pr: budget: count %s/%s in %dh, decision: wave, counts only" % (count, cfg["pr_budget"]["per_window"], cfg["pr_budget"]["window_h"]))
+        count = work_pr_count(cfg, tool("COLLECT_GH"))
+        print("collect-to-pr: budget: count %d/%d in %dh, decision: wave, counts only" % (count, cfg["pr_budget"]["per_window"], cfg["pr_budget"]["window_h"]))
         return 0
     wt, temp = wv.worktree_of(branch), ""
     if not wt:
