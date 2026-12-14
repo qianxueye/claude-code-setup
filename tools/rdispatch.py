@@ -112,7 +112,7 @@ IDLE_PY = "import os,sys,time;m=[os.path.getmtime(p) for p in sys.argv[1:] if os
 STEP_RE = r'^\{"type":"item\.completed","item":\{"id":"[^"]*","type":"(command_execution|file_change|mcp_tool_call|web_search)"'
 SPEC_KEYS = {"repo", "task", "difficulty", "difficulty_reason", "review_round", "design_record", "provider", "provider_reason", "fallback_provider", "red_test", "must_not_change", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
              "base", "branch", "context", "rulings", "max_diff_lines", "repair_rounds", "max_rungs", "apply", "kind", "wave", "seed_dispatch",
-             "item", "dest", "package", "artifacts", "allow_duplicate", "run_checks", "review_round_budget", "test_approval"}
+             "item", "dest", "package", "artifacts", "allow_duplicate", "run_checks", "review_round_budget", "test_approval", "verify_path_reason"}
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$")
 # The red-test check's files on the node, below the run directory; $TMPDIR is the run's tmp directory there.
 RED_DIR = "tmp/rdispatch-red"
@@ -658,8 +658,10 @@ def verify_script(spec: Dict[str, Any], cfg: Dict[str, Any], base_sha: str) -> s
         first = ('C="$TMPDIR/rdispatch-cheap.log"; ( %s ) > "$C" 2>&1 || { echo "cheap phase failed: %s"; tail -n 40 "$C"; exit 1; }\n'
                  % (cv["cmd"], cv["cmd"].replace('"', "'")))
     ext = change_checks(spec, cfg, base_sha)
+    # The run's $TMPDIR is too deep for a Unix socket below it (AF_UNIX path cap ~103 bytes), so verify_cmd gets a short one.
+    vc = '(\nT=$(mktemp -d /tmp/rdv.XXXXXX) && { export TMPDIR="$T"; trap \'rm -rf "$T"\' EXIT; }\n%s\n)' % spec["verify_cmd"]
     # a subshell keeps verify_cmd's cd, exec or exit 0 from skipping the change checks, which run from the checkout root
-    body = '(\n%s%s\n)\nrc=$?; [ "$rc" = 0 ] || exit "$rc"\n%s' % (first, spec["verify_cmd"], ext) if ext else first + spec["verify_cmd"]
+    body = '(\n%s%s\n)\nrc=$?; [ "$rc" = 0 ] || exit "$rc"\n%s' % (first, vc, ext) if ext else first + vc
     if not spec.get("red_test"):
         return body
     q = shlex.quote
@@ -1762,6 +1764,7 @@ class Dispatcher:
                 context: List[str], start: float, seed0: Optional[bytes] = None) -> Dict[str, Any]:
         did = st["id"]
         hint, n, rungs, checks = "", 0, 0, 0
+        hints: Dict[str, str] = {}  # newest refusal per reason; all of them reach the next attempt
         reuse: Optional[str] = None  # task name whose launch started no run; its record is reused, not left open
         i = 0
         last: Dict[str, Any] = {}
@@ -1834,7 +1837,8 @@ class Dispatcher:
                         repairs += 1
                         seed, error, kind = res["patch_bytes"], res["error"], "verify"
                         continue
-                hint = negative_hint(rung["model"], res["reason"], res.get("detail", ""), self.lim["hint_chars"])
+                hints[res["reason"]] = negative_hint(rung["model"], res["reason"], res.get("detail", ""), self.lim["error_chars"])
+                hint = "\n".join(hints.values())
                 break
             if not lateral:
                 i = self.next_level(ladder, i)
@@ -2287,6 +2291,9 @@ def resolver(cfg: Dict[str, Any]) -> Callable[[Dict[str, Any]], Tuple[str, str, 
                 raise Refuse("worktree %s of branch %s is not clean; commit or discard its changes first" % (wt, spec["branch"]))
             sha = tip
         spec["verify_path_notes"] = verify_path_gap(spec, path, sha)  # shown in the receipt
+        absent = [n for n in spec["verify_path_notes"] if "absent on base" in n]
+        if absent and not spec.get("verify_path_reason"):
+            raise Refuse("; ".join(absent) + "; fix the path, or pass verify_path_reason when the run itself creates it")
         return sha, path, context_section(spec, path, sha, cfg["limits"]["context_lines"])
     return resolve
 
