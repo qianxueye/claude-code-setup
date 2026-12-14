@@ -659,7 +659,8 @@ def verify_script(spec: Dict[str, Any], cfg: Dict[str, Any], base_sha: str) -> s
                  % (cv["cmd"], cv["cmd"].replace('"', "'")))
     ext = change_checks(spec, cfg, base_sha)
     # The run's $TMPDIR is too deep for a Unix socket below it (AF_UNIX path cap ~103 bytes), so verify_cmd gets a short one.
-    vc = '(\nT=$(mktemp -d /tmp/rdv.XXXXXX) && { export TMPDIR="$T"; trap \'rm -rf "$T"\' EXIT; }\n%s\n)' % spec["verify_cmd"]
+    # On macOS new dirs under /tmp take group wheel, where chmod g+s fails, so the dir takes the user's group.
+    vc = '(\nT=$(mktemp -d /tmp/rdv.XXXXXX) && { chgrp "$(id -g)" "$T"; export TMPDIR="$T"; trap \'rm -rf "$T"\' EXIT; }\n%s\n)' % spec["verify_cmd"]
     # a subshell keeps verify_cmd's cd, exec or exit 0 from skipping the change checks, which run from the checkout root
     body = '(\n%s%s\n)\nrc=$?; [ "$rc" = 0 ] || exit "$rc"\n%s' % (first, vc, ext) if ext else first + vc
     if not spec.get("red_test"):
