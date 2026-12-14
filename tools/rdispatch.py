@@ -92,6 +92,8 @@ DEFAULT_CONFIG = {
     "cheap_verify_first": {"enabled": False, "repos": [], "max_seconds": 300, "cmd": ""},
     "refuse_added_tests": {"enabled": False},
     "env_verify": [],
+    # Plain configuration: signs that a failed verify selected no test, an exit code or a regex searched per log line; the dispatch hands back at once.
+    "verify_no_tests": [5, r"^collected 0 items\s*$", r"^=* ?no tests ran in [\d.]+s", r"^\s*No test files found"],
     "packages": {"refactor": {"min_difficulty": 4, "require_steps": True}, "slim": {"min_difficulty": 3, "require_steps": True}},
     "providers": {"codex": {"nodes": []}, "deepseek": {"enabled": False, "peak_utc": {"weekdays": [0, 1, 2, 3, 4],
                                                                                         "ranges": ["01:00-04:00", "06:00-10:00"]}}},
@@ -112,8 +114,10 @@ IDLE_PY = "import os,sys,time;m=[os.path.getmtime(p) for p in sys.argv[1:] if os
 STEP_RE = r'^\{"type":"item\.completed","item":\{"id":"[^"]*","type":"(command_execution|file_change|mcp_tool_call|web_search)"'
 SPEC_KEYS = {"repo", "task", "difficulty", "difficulty_reason", "review_round", "design_record", "provider", "provider_reason", "fallback_provider", "red_test", "must_not_change", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
              "base", "branch", "context", "rulings", "max_diff_lines", "repair_rounds", "max_rungs", "apply", "kind", "wave", "seed_dispatch",
-             "item", "dest", "package", "artifacts", "allow_duplicate", "run_checks", "review_round_budget", "test_approval", "verify_path_reason"}
+             "item", "dest", "package", "artifacts", "allow_duplicate", "run_checks", "review_round_budget", "test_approval"}
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$")
+# A verify_cmd that changes directory (also inside sh -c '...') may name paths relative to it, so its absent paths stay advisory.
+DIR_CHANGE = re.compile(r"""(?:^|[\s;&|()'"])(?:cd|pushd|-C|--rootdir|--root|--dir|--directory|--cwd|--prefix)(?=[\s=;&|()'"]|$)""")
 # The red-test check's files on the node, below the run directory; $TMPDIR is the run's tmp directory there.
 RED_DIR = "tmp/rdispatch-red"
 RED_FILES = ("verify.rc", "green.xml", "red.xml", "green.log", "red.log", "base.log")
@@ -154,6 +158,9 @@ def load_config(path: str = CONFIG_PATH) -> Dict[str, Any]:
         else:
             cfg[k] = v
     cfg["limits"] = dict(LIMITS, **(cfg.get("limits") or {}))
+    signs = cfg["verify_no_tests"]
+    if not isinstance(signs, list) or not all(isinstance(x, int) and not isinstance(x, bool) or isinstance(x, str) and valid_regex(x) for x in signs):
+        raise ValueError("rdispatch.json verify_no_tests: a list of exit codes and regex strings")
     cfg["state_dir"] = os.path.expanduser(cfg["state_dir"])
     if not os.path.isabs(cfg["state_dir"]):
         cfg["state_dir"] = os.path.join(os.path.dirname(os.path.abspath(path)), cfg["state_dir"])
@@ -938,6 +945,26 @@ def paths_overlap(a: List[str], b: List[str]) -> List[str]:
 
 ERR_RE = re.compile(r"(FAILED|ERROR|Error|error:|AssertionError|assert |Traceback|^E\s{2,}|failed|Exception)")
 PYTEST_FINAL_RE = re.compile(r"^=* ?\d+ (failed|passed|errors?|skipped|deselected|xfailed|xpassed|warnings?)\b.* in [\d.]+s\b")
+
+
+def valid_regex(rx: str) -> bool:
+    try:
+        re.compile(rx)
+        return True
+    except re.error:
+        return False
+
+
+def no_tests_sign(signs: List[Any], rc: int, log: str) -> str:
+    """The first verify_no_tests sign a failed verify shows (its exit code or matching log line), else ""."""
+    for x in signs:
+        if isinstance(x, str):
+            m = re.search(x, log, re.M)
+            if m:
+                return log[log.rfind("\n", 0, m.start()) + 1:].split("\n", 1)[0].strip()[:200]
+        elif rc == x:
+            return "exit code %d" % rc
+    return ""
 
 
 def env_failure(log: str, rules: List[Dict[str, str]]) -> str:
@@ -1798,6 +1825,8 @@ class Dispatcher:
                 last = res
                 if res["outcome"] == "infra" and res["reason"] == "verify_env":  # another node or model meets the same environment
                     return self.final(st, "handback", "verify_env: %s" % res["detail"], start, res)
+                if res.get("reason") == "verify_no_tests":  # a spec fault: no repair or other model makes verify select a test
+                    return self.final(st, "handback", "verify selected no tests (spec fault): %s" % res["detail"], start, res)
                 if res["outcome"] == "infra":
                     infra += 1
                     n_left = self.lim["infra_retries"] - infra
@@ -1978,6 +2007,10 @@ class Dispatcher:
                 raise InfraError("gate", res["node"], "verify did not run (gate missed or verify-rc unreadable); patch kept in unverified.patch")
             red = self.red_check(prov, h, spec, res) if spec.get("red_test") else None
             if rc != 0 and not (red and red["verify_rc"] == "0"):
+                sign = no_tests_sign(self.cfg.get("verify_no_tests") or [], rc, vlog)
+                if sign:
+                    res.update(outcome="fail", reason="verify_no_tests", detail=sign, error=compress_error(vlog, self.lim["error_chars"]))
+                    return self.close_fail(prov, h, res, patch, logdir, t0)
                 rules = self.cfg.get("env_verify") or []
                 env = env_failure(vlog, rules) if rc == 1 and not set(check["files"]) & {r["file"] for r in rules} else ""
                 if env:
@@ -2235,13 +2268,14 @@ def receipt(st: Dict[str, Any], res: Optional[Dict[str, Any]], lim: Dict[str, An
 
 # ---------------------------------------------------------------- CLI
 
-def verify_path_gap(spec: Dict[str, Any], path: str, sha: str) -> List[str]:
-    """Advisory notes for verify_cmd tokens that look like repo files absent on the base and outside the write paths; never refuses.
+def verify_path_gap(spec: Dict[str, Any], path: str, sha: str) -> Tuple[List[str], List[str]]:
+    """(notes, refusals) for verify_cmd tokens that look like repo files absent on the base and outside the write paths.
 
-    Each note also goes to stderr, so stdout stays receipt-only; the token-to-file match is a guess."""
+    Only a command that changes no directory is refused, as its paths are root-relative; notes also go to stderr, so stdout stays receipt-only."""
     if not isinstance(spec.get("verify_cmd"), str):
-        return []
-    allowed, out, tree = spec.get("allowed_write_paths") or [], [], None
+        return [], []
+    allowed, out, bad = spec.get("allowed_write_paths") or [], [], []
+    moved = bool(DIR_CHANGE.search(spec["verify_cmd"]))
     try:
         for tok in re.split(r"[\s;&|<>()=]+", spec["verify_cmd"]):
             tok = tok.strip("'\"").split("::", 1)[0]
@@ -2252,18 +2286,17 @@ def verify_path_gap(spec: Dict[str, Any], path: str, sha: str) -> List[str]:
             if subprocess.run(["git", "-C", path, "cat-file", "-e", "%s:%s" % (sha, tok)], capture_output=True, timeout=60).returncode == 0:
                 continue
             if subprocess.run(["git", "-C", path, "cat-file", "-e", sha + "^{commit}"], capture_output=True, timeout=60).returncode:
-                out = ["verify_cmd path check skipped: base %s unreadable" % sha[:12]]
+                out, bad = ["verify_cmd path check skipped: base %s unreadable" % sha[:12]], []
                 break
-            if tree is None:
-                tree = subprocess.run(["git", "-C", path, "ls-tree", "-r", "-z", "--name-only", sha], capture_output=True, text=True, timeout=60).stdout.split("\0")
-            below = next((f for f in tree if f.endswith("/" + tok)), "")  # relative to a directory the command may cd into: advisory only
-            out.append("verify_cmd names %s, not at the root of base %s but present as %s; check the working directory" % (tok, sha[:12], below) if below else
-                       "verify_cmd names %s, absent on base %s and outside allowed_write_paths; check the spec" % (tok, sha[:12]))
+            if moved:
+                out.append("verify_cmd names %s, absent at the root of base %s; the command changes directory, so it is not refused" % (tok, sha[:12]))
+            else:
+                bad.append("verify_cmd names %s, absent on base %s and outside allowed_write_paths, so the run cannot create it" % (tok, sha[:12]))
     except (OSError, subprocess.SubprocessError):
-        out.append("verify_cmd path check skipped: git lookup failed")
+        out, bad = out + ["verify_cmd path check skipped: git lookup failed"], []
     for n in out:
         print("rdispatch: " + n, file=sys.stderr)
-    return out
+    return out, bad
 
 
 def resolver(cfg: Dict[str, Any]) -> Callable[[Dict[str, Any]], Tuple[str, str, List[str]]]:
@@ -2296,10 +2329,9 @@ def resolver(cfg: Dict[str, Any]) -> Callable[[Dict[str, Any]], Tuple[str, str, 
             if wt and subprocess.run(["git", "-C", wt, "status", "--porcelain"], capture_output=True, text=True, timeout=60).stdout.strip():
                 raise Refuse("worktree %s of branch %s is not clean; commit or discard its changes first" % (wt, spec["branch"]))
             sha = tip
-        spec["verify_path_notes"] = verify_path_gap(spec, path, sha)  # shown in the receipt
-        absent = [n for n in spec["verify_path_notes"] if "absent on base" in n]
-        if absent and not spec.get("verify_path_reason"):
-            raise Refuse("; ".join(absent) + "; fix the path, or pass verify_path_reason when the run itself creates it")
+        spec["verify_path_notes"], bad = verify_path_gap(spec, path, sha)  # notes are shown in the receipt
+        if bad:
+            raise Refuse("; ".join(bad) + "; fix the path in verify_cmd")
         return sha, path, context_section(spec, path, sha, cfg["limits"]["context_lines"])
     return resolve
 
