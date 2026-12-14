@@ -113,7 +113,6 @@ STEP_RE = r'^\{"type":"item\.completed","item":\{"id":"[^"]*","type":"(command_e
 SPEC_KEYS = {"repo", "task", "difficulty", "difficulty_reason", "review_round", "design_record", "provider", "provider_reason", "fallback_provider", "red_test", "must_not_change", "goal", "steps", "allowed_write_paths", "verify_cmd", "timeout_sec", "max_turns",
              "base", "branch", "context", "rulings", "max_diff_lines", "repair_rounds", "max_rungs", "apply", "kind", "wave", "seed_dispatch",
              "item", "dest", "package", "artifacts", "allow_duplicate", "run_checks", "review_round_budget", "test_approval", "verify_path_reason"}
-CWD_CHANGE = re.compile(r"(?:^|[\s;&|(])(?:cd|pushd)(?:\s|$)|\s(?:-C|--rootdir)(?:[\s=]|$)")  # verify_cmd paths may be relative to another directory
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$")
 # The red-test check's files on the node, below the run directory; $TMPDIR is the run's tmp directory there.
 RED_DIR = "tmp/rdispatch-red"
@@ -2242,7 +2241,7 @@ def verify_path_gap(spec: Dict[str, Any], path: str, sha: str) -> List[str]:
     Each note also goes to stderr, so stdout stays receipt-only; the token-to-file match is a guess."""
     if not isinstance(spec.get("verify_cmd"), str):
         return []
-    allowed, out = spec.get("allowed_write_paths") or [], []
+    allowed, out, tree = spec.get("allowed_write_paths") or [], [], None
     try:
         for tok in re.split(r"[\s;&|<>()=]+", spec["verify_cmd"]):
             tok = tok.strip("'\"").split("::", 1)[0]
@@ -2255,7 +2254,11 @@ def verify_path_gap(spec: Dict[str, Any], path: str, sha: str) -> List[str]:
             if subprocess.run(["git", "-C", path, "cat-file", "-e", sha + "^{commit}"], capture_output=True, timeout=60).returncode:
                 out = ["verify_cmd path check skipped: base %s unreadable" % sha[:12]]
                 break
-            out.append("verify_cmd names %s, absent on base %s and outside allowed_write_paths; check the spec" % (tok, sha[:12]))
+            if tree is None:
+                tree = subprocess.run(["git", "-C", path, "ls-tree", "-r", "-z", "--name-only", sha], capture_output=True, text=True, timeout=60).stdout.split("\0")
+            below = next((f for f in tree if f.endswith("/" + tok)), "")  # relative to a directory the command may cd into: advisory only
+            out.append("verify_cmd names %s, not at the root of base %s but present as %s; check the working directory" % (tok, sha[:12], below) if below else
+                       "verify_cmd names %s, absent on base %s and outside allowed_write_paths; check the spec" % (tok, sha[:12]))
     except (OSError, subprocess.SubprocessError):
         out.append("verify_cmd path check skipped: git lookup failed")
     for n in out:
@@ -2295,7 +2298,7 @@ def resolver(cfg: Dict[str, Any]) -> Callable[[Dict[str, Any]], Tuple[str, str, 
             sha = tip
         spec["verify_path_notes"] = verify_path_gap(spec, path, sha)  # shown in the receipt
         absent = [n for n in spec["verify_path_notes"] if "absent on base" in n]
-        if absent and not spec.get("verify_path_reason") and not CWD_CHANGE.search(spec["verify_cmd"]):  # paths after a cd stay advisory
+        if absent and not spec.get("verify_path_reason"):
             raise Refuse("; ".join(absent) + "; fix the path, or pass verify_path_reason when the run itself creates it")
         return sha, path, context_section(spec, path, sha, cfg["limits"]["context_lines"])
     return resolve
