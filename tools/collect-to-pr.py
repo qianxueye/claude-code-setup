@@ -236,7 +236,7 @@ def decide_new(args, cfg, gh, head):
     raise Stop(problem)
 
 
-def source_tests(base, branch, tests_dir, cap=40):
+def source_tests(base, branch, tests_dir, cap=40, src_roots=()):
     """Changed test files, direct importers of changed modules and neighbours of changed test helpers; over the cap, in that order."""
     changed = git("diff", "--name-only", "%s...%s" % (base, branch)).splitlines()
     edited, neighbours = set(), set()
@@ -252,7 +252,8 @@ def source_tests(base, branch, tests_dir, cap=40):
     for f in changed:
         if not f.endswith(".py") or f.startswith(tests_dir + "/") or not os.path.exists(f):
             continue
-        mod = f[:-3].replace("/", ".")
+        rel = next((f[len(r) + 1:] for r in src_roots if f.startswith(r + "/")), f)  # tests import app.x, not src.app.x
+        mod = rel[:-3].replace("/", ".")
         if mod.endswith(".__init__"):
             mod = mod[: -len(".__init__")]
         pkg, _, name = mod.rpartition(".")
@@ -271,27 +272,88 @@ def source_tests(base, branch, tests_dir, cap=40):
     return chosen
 
 
+def push_checks(cfg, base, head):
+    """Run the cheap repository checks the merge queue's member precheck refuses on (plain configuration: push_checks).
+    The precheck tests the head merged with the base, so a failure whose problem lines name only files this branch did not change passes."""
+    top = git("rev-parse", "--show-toplevel")
+    changed = git("diff", "--name-only", "%s...%s" % (base, head)).splitlines()
+    for c in cfg.get("push_checks") or []:
+        if DRY:
+            print("[dry-run] " + c)
+            continue
+        p = subprocess.run(shlex.split(c), capture_output=True, text=True, cwd=top)
+        if p.returncode:
+            lines = [l for l in (p.stdout + p.stderr).splitlines() if "notice:" not in l]
+            problems = [l for l in lines if l.startswith("  ")]  # a check prints one indented line per problem, naming its file
+            mine = [l for l in problems if any(f in l for f in changed)]
+            if problems and not mine:
+                print("collect-to-pr: push check %s: %d problem(s) only in files this branch did not change; not refused"
+                      % (c.split()[-1], len(problems)))
+                continue
+            raise Stop("push check failed: %s\n%s" % (c, "\n".join(lines)[-1200:]), 4)
+
+
+def _test_cmd(cfg):
+    """The pytest command prefix: test_cmd runs tests here with the repository's own command, otherwise node-check on a build node."""
+    local = cfg.get("test_cmd")
+    return (shlex.split(local) if isinstance(local, str) else list(local)) if local else tool("COLLECT_NODE_CHECK") + ["test", "--clean", "pytest"]
+
+
 def ensure_tests(args, cfg, base, head):
     common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
     for kind in cfg["marker_dirs"]:
         if os.path.exists(os.path.join(common, kind, head)):
-            return "skipped, %s marker exists for %s" % (kind, head[:7])
+            return "skipped, %s marker exists for %s%s" % (kind, head[:7], scan_tests(cfg))  # a targeted marker never covers the scan step
+    web = []
     if args.tests == ["auto"]:
-        files = source_tests(base, args.branch, cfg["tests_dir"], cfg["max_test_files"])
-        if not files:
+        files = source_tests(base, args.branch, cfg["tests_dir"], cfg["max_test_files"], cfg.get("src_roots") or ())
+        wd = cfg.get("web_dir")
+        web = [f for f in git("diff", "--name-only", "%s...%s" % (base, args.branch)).splitlines()
+               if wd and f.startswith(wd + "/") and os.path.exists(f)]
+        if not files and not web:
             raise Stop("no test file maps to the changed files; pass --tests <files...> explicitly")
     else:
         files = args.tests
-    # test_cmd: a repository whose tests run here with its own command instead of on a build node through node-check
-    local = cfg.get("test_cmd")
-    cmd = (shlex.split(local) if isinstance(local, str) else list(local)) + files if local else tool("COLLECT_NODE_CHECK") + ["test", "--clean", "pytest"] + files
+        top = git("rev-parse", "--show-toplevel")
+        absent = [f for f in files if not os.path.exists(os.path.join(top, f.split("::")[0]))]
+        if absent:
+            raise Stop("--tests names path(s) absent in the worktree: %s" % " ".join(absent), 2)
+    if web:
+        wcmd = tool("COLLECT_NODE_CHECK") + ["web", "--files"] + web
+        if DRY:
+            print("[dry-run] " + " ".join(shlex.quote(c) for c in wcmd))
+        else:
+            w = subprocess.run(wcmd, capture_output=True, text=True)
+            if w.returncode:
+                raise Stop("web tests failed:\n" + (w.stdout + w.stderr)[-1500:], 4)
+        if not files:
+            return "web passed, %d changed file(s)%s" % (len(web), scan_tests(cfg))
+    cmd = _test_cmd(cfg) + files
     if DRY:
         print("[dry-run] " + " ".join(shlex.quote(c) for c in cmd))
-        return "dry run, %d file(s)" % len(files)
+        return "dry run, %d file(s)%s" % (len(files), scan_tests(cfg))
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode:
         raise Stop("tests failed:\n" + (p.stdout + p.stderr)[-1500:], 4)
-    return "passed, %d file(s)" % len(files)
+    return "passed, %d file(s)%s" % (len(files), scan_tests(cfg))
+
+
+def scan_tests(cfg):
+    """Run the member precheck's whole-tree scan step (plain configuration: scan_tests), which targeted selection never picks."""
+    sc = cfg.get("scan_tests")
+    if not sc:
+        return ""
+    top = git("rev-parse", "--show-toplevel")
+    files = sorted(os.path.relpath(os.path.join(d, f), top) for d, _, fs in os.walk(os.path.join(top, cfg["tests_dir"]))
+                   for f in fs if TEST_FILE.match(f) and sc["marker"] in open(os.path.join(d, f), encoding="utf-8", errors="replace").read())
+    cmd = _test_cmd(cfg) + list(sc.get("args") or []) + files
+    if DRY:
+        print("[dry-run] scan step, %d file(s)" % len(files))
+        return ""
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode:
+        raise Stop("scan tests failed:\n" + (p.stdout + p.stderr)[-1500:], 4)
+    return "; scan step passed, %d file(s)" % len(files)
 
 
 def queue_line(cfg, qid):
@@ -348,17 +410,17 @@ def hold_queue_line(cfg, qid, branch, reason):
 def check_pr_budget(args, cfg, gh, base, head, is_wave):
     """Decide whether a new PR may open (count, budget, size); return (exception kind, count) when one was used, raise Stop(3) to refuse."""
     b = cfg["pr_budget"]
-    count = work_pr_count(cfg, gh)
+    count = work_pr_count(cfg, gh) if b["per_window"] is not None else None  # null per_window: no rolling count cap
     size = diff_lines(base, head)
     kind = getattr(args, "budget_exception", None)
-    over, small = count >= b["per_window"], size < b["min_lines"]
+    over, small = count is not None and count >= b["per_window"], size < b["min_lines"]
     reasons = []
     if over and not is_wave:
         reasons.append("%d PRs opened in the last %dh, budget %d" % (count, b["window_h"], b["per_window"]))
     if small and not is_wave:
         reasons.append("diff is %d lines, minimum %d" % (size, b["min_lines"]))
     decision = "wave, counts only" if is_wave else "exception " + kind if kind and reasons else "refuse" if reasons else "allow"
-    print("collect-to-pr: budget: count %d/%d in %dh, size %d (min %d), decision: %s" % (count, b["per_window"], b["window_h"], size, b["min_lines"], decision))
+    print("collect-to-pr: budget: count %s/%s in %dh, size %d (min %d), decision: %s" % (count, b["per_window"], b["window_h"], size, b["min_lines"], decision))
     if decision == "refuse":
         why = "; ".join(reasons)
         if args.queue:
@@ -477,6 +539,7 @@ def publish(args):
         used = check_pr_budget(args, cfg, gh, base, head, getattr(args, "is_wave", False))
         if used:
             body = body.rstrip("\n") + ("\n\n开 PR 例外：%s\n" if cfg["pr_text_chinese"] else "\n\nPR budget exception: %s\n") % used[0]
+    push_checks(cfg, base, head)
     tests = ensure_tests(args, cfg, base, head)
     if args.into_pr:
         num, url = args.into_pr, "(existing PR)"
@@ -573,8 +636,8 @@ def publish_wave(args):
                              retire=[m["task"] for m in plan if m["task"]], tests=["auto"], dry_run=args.dry_run, owner_ruling=None, is_wave=True)
     print("wave %s: one PR from %s at %s (%d members; member branches are not pushed)" % (args.wave, branch, head[:10], len(plan)))
     if DRY:
-        count = work_pr_count(cfg, tool("COLLECT_GH"))
-        print("collect-to-pr: budget: count %d/%d in %dh, decision: wave, counts only" % (count, cfg["pr_budget"]["per_window"], cfg["pr_budget"]["window_h"]))
+        count = work_pr_count(cfg, tool("COLLECT_GH")) if cfg["pr_budget"]["per_window"] is not None else None
+        print("collect-to-pr: budget: count %s/%s in %dh, decision: wave, counts only" % (count, cfg["pr_budget"]["per_window"], cfg["pr_budget"]["window_h"]))
         return 0
     wt, temp = wv.worktree_of(branch), ""
     if not wt:
