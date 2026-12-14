@@ -11,11 +11,11 @@ Exit codes: 2 usage or config, 3 precondition, 4 tests failed, 5 publish failed,
 import argparse
 import base64
 import contextlib
-import hashlib
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -308,13 +308,18 @@ def changed_paths(base, head):
 def check_tree(cfg, head):
     """Yield (dir, label) for the push checks and scan step: head merged with origin/<default_base> as the member precheck builds it.
 
-    A conflict, or a merge that cannot be checked out, yields this worktree's head with the reason printed."""
+    No such branch on origin, a conflict, or a merge that cannot be checked out yields this worktree's head with the reason printed."""
     top = git("rev-parse", "--show-toplevel")
     main = "origin/" + cfg["default_base"]
     alone = (top, "head %s" % head[:7])
     if not (cfg["push_checks"] or cfg["scan_tests"]):
         yield alone
         return
+    if not git("ls-remote", "origin", "refs/heads/" + cfg["default_base"], net=True):
+        print("collect-to-pr: check tree: head %s alone; origin has no branch %s" % (head[:7], cfg["default_base"]))
+        yield (top, "head %s alone (origin has no branch %s)" % (head[:7], cfg["default_base"]))
+        return
+    git("fetch", "origin", cfg["default_base"], net=True)
     m = subprocess.run(["git", "merge-tree", "--write-tree", main, head], capture_output=True, text=True)
     tree = m.stdout.split("\n", 1)[0].strip()
     if m.returncode or not tree:
@@ -336,14 +341,13 @@ def check_tree(cfg, head):
              "GIT_COMMITTER_NAME": "collect-to-pr", "GIT_COMMITTER_EMAIL": "collect-to-pr@localhost"}
     c = subprocess.run(["git", "-c", "commit.gpgsign=false", "commit-tree", tree, "-p", main_sha, "-p", head, "-m", "collect-to-pr check merge"],
                        capture_output=True, text=True, env=dict(os.environ, **ident))
-    # A stable path per source worktree keeps one build-node work dir per worktree; the remove clears a killed run's leftover.
-    path = os.path.join(tempfile.gettempdir(), "collect-to-pr-check-" + hashlib.sha1(top.encode()).hexdigest()[:12])
-    subprocess.run(["git", "worktree", "remove", "--force", path], capture_output=True)
+    path = tempfile.mkdtemp(prefix="collect-to-pr-check-")  # one per run, so concurrent publishes never share a checkout
     add = None if c.returncode else subprocess.run(["git", "worktree", "add", "-q", "--detach", path, c.stdout.strip()], capture_output=True, text=True)
     if add is None or add.returncode:
         err = (c.stderr if add is None else add.stderr).strip().splitlines()
         why = "checking out the merge with %s failed: %s" % (main, err[-1] if err else "?")
         print("collect-to-pr: check tree: head %s alone; %s" % (head[:7], why))
+        shutil.rmtree(path, ignore_errors=True)
         yield (top, "head %s alone (%s)" % (head[:7], why))
         return
     print("collect-to-pr: check tree: %s (%s)" % (label, path))
@@ -351,6 +355,7 @@ def check_tree(cfg, head):
         yield (path, label)
     finally:
         subprocess.run(["git", "worktree", "remove", "--force", path], capture_output=True)
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def push_checks(cfg, checked):
@@ -573,7 +578,7 @@ def publish(args):
             owner = (info.get("headRepositoryOwner") or {}).get("login", "unknown")
             raise Stop("PR #%d head lives in another repository (%s); publish to it directly" % (args.into_pr, owner))
         pr_branch, base_name = info["headRefName"], info["baseRefName"]
-        git("fetch", "origin", *dict.fromkeys([pr_branch, base_name, cfg["default_base"]]), net=True)
+        git("fetch", "origin", pr_branch, base_name, net=True)
         pr_head = git("rev-parse", "origin/" + pr_branch)
     else:
         base_name = args.base or cfg["default_base"]
