@@ -92,22 +92,31 @@ def load_config(key):
         cfg.update(data.get("*", {}))
         cfg.update(data.get(key, {}))
     cfg["pr_budget"] = {**BUDGET_DEFAULTS, **(cfg.get("pr_budget") or {})}
-    _check_push_checks(cfg)
+    _check_test_config(cfg)
     return cfg
 
 
-def _check_push_checks(cfg):
-    """Exit 2 unless push_checks is a list of command strings that each split into a non-empty argument list."""
-    pc = cfg.get("push_checks", [])
-    if not isinstance(pc, list):
-        raise Stop("push_checks must be a list of command strings", 2)
-    for c in pc:
+def _check_test_config(cfg):
+    """Exit 2 on a present but malformed push_checks, src_roots, web_dir or scan_tests; an absent key takes its documented default.
+
+    Presence and type are checked apart, so a falsy value of the wrong type (scan_tests: {}, web_dir: false) is an error, never "off"."""
+    def argv(c):
         try:
-            ok = isinstance(c, str) and bool(shlex.split(c))
+            return isinstance(c, str) and bool(shlex.split(c))
         except ValueError:
-            ok = False
-        if not ok:
-            raise Stop("push_checks entry %r: a non-empty command string that shlex can split" % (c,), 2)
+            return False
+    rules = {"push_checks": ([], lambda v: isinstance(v, list) and all(argv(c) for c in v), "a list of non-empty command strings"),
+             "src_roots": ([], lambda v: isinstance(v, list) and all(isinstance(r, str) and r for r in v), "a list of directory names"),
+             "web_dir": (None, lambda v: v is None or v == WEB_RUNNER_DIR,
+                         "null or %s (node-check.py web tests only %s/)" % (WEB_RUNNER_DIR, WEB_RUNNER_DIR)),
+             "scan_tests": (None, lambda v: v is None or (isinstance(v, dict) and set(v) == {"marker", "args"} and isinstance(v["marker"], str)
+                                                          and bool(v["marker"]) and isinstance(v["args"], list) and all(isinstance(a, str) for a in v["args"])),
+                            'null or {"marker": text, "args": [strings]}')}
+    for key, (default, ok, want) in rules.items():
+        if key not in cfg:
+            cfg[key] = default
+        elif not ok(cfg[key]):
+            raise Stop("%s is %s; it must be %s" % (key, json.dumps(cfg[key]), want), 2)
 
 
 def is_ancestor(a, b):
@@ -303,7 +312,7 @@ def check_tree(cfg, head):
     top = git("rev-parse", "--show-toplevel")
     main = "origin/" + cfg["default_base"]
     alone = (top, "head %s" % head[:7])
-    if not (cfg.get("push_checks") or cfg.get("scan_tests")):
+    if not (cfg["push_checks"] or cfg["scan_tests"]):
         yield alone
         return
     m = subprocess.run(["git", "merge-tree", "--write-tree", main, head], capture_output=True, text=True)
@@ -347,7 +356,7 @@ def check_tree(cfg, head):
 def push_checks(cfg, checked):
     """Run the cheap checks the merge queue's member precheck refuses on (plain configuration: push_checks) in check_tree's dir; any failure refuses."""
     top, label = checked
-    for c in cfg.get("push_checks") or []:
+    for c in cfg["push_checks"]:
         if DRY:
             print("[dry-run] %s  (on %s)" % (c, label))
             continue
@@ -365,33 +374,16 @@ def _test_cmd(cfg):
     return (shlex.split(local) if isinstance(local, str) else list(local)) if local else tool("COLLECT_NODE_CHECK") + ["test", "--clean", "pytest"]
 
 
-def _check_test_config(args, cfg, top):
-    """Exit 2 before any run on an absent explicit test path or a malformed src_roots, web_dir or scan_tests."""
-    if args.tests != ["auto"]:
-        absent = [f for f in args.tests if not os.path.exists(os.path.join(top, f.split("::")[0]))]
-        if absent:
-            raise Stop("--tests names path(s) absent in the worktree: %s" % " ".join(absent), 2)
-    roots, wd, sc = cfg.get("src_roots") or [], cfg.get("web_dir"), cfg.get("scan_tests")
-    if not (isinstance(roots, list) and all(isinstance(r, str) and r for r in roots)):
-        raise Stop("src_roots must be a list of directory names", 2)
-    if wd and wd != WEB_RUNNER_DIR:
-        raise Stop("web_dir %s: node-check.py web tests only %s/; unset web_dir or set it to %s" % (wd, WEB_RUNNER_DIR, WEB_RUNNER_DIR), 2)
-    if sc and not (isinstance(sc, dict) and isinstance(sc.get("marker"), str) and sc["marker"]
-                   and isinstance(sc.get("args", []), list) and all(isinstance(a, str) for a in sc.get("args", []))):
-        raise Stop("scan_tests must be {\"marker\": text, \"args\": [strings]}", 2)
-
-
 def ensure_tests(args, cfg, base, head, checked):
     """Targeted pytest (skipped by a pass marker), the web check on changed web files and the scan step on check_tree's dir; a marker skips pytest only."""
     top = git("rev-parse", "--show-toplevel")
-    _check_test_config(args, cfg, top)
     common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
     marked = next((k for k in cfg["marker_dirs"] if os.path.exists(os.path.join(common, k, head))), None)  # read before any run writes one
-    wd = cfg.get("web_dir")
+    wd = cfg["web_dir"]
     web = [f for f in changed_paths(base, args.branch) if wd and f.startswith(wd + "/") and os.path.exists(os.path.join(top, f))]
     files = []
     if not marked:
-        files = source_tests(base, args.branch, cfg["tests_dir"], cfg["max_test_files"], cfg.get("src_roots") or ()) if args.tests == ["auto"] else args.tests
+        files = source_tests(base, args.branch, cfg["tests_dir"], cfg["max_test_files"], cfg["src_roots"]) if args.tests == ["auto"] else args.tests
         if not files and not web:
             raise Stop("no test file maps to the changed files; pass --tests <files...> explicitly")
     parts = ["skipped pytest, %s marker exists for %s" % (marked, head[:7])] if marked else []
@@ -418,15 +410,15 @@ def ensure_tests(args, cfg, base, head, checked):
 
 def scan_tests(cfg, checked):
     """Run the member precheck's whole-tree scan step (plain configuration: scan_tests), which targeted selection never picks, in check_tree's dir."""
-    sc = cfg.get("scan_tests")
-    if not sc:
+    sc = cfg["scan_tests"]
+    if sc is None:
         return ""
     top, label = checked
     files = sorted(os.path.relpath(os.path.join(d, f), top) for d, _, fs in os.walk(os.path.join(top, cfg["tests_dir"]))
                    for f in fs if TEST_FILE.match(f) and sc["marker"] in open(os.path.join(d, f), encoding="utf-8", errors="replace").read())
     if not files:  # pytest with no file would collect the whole suite, or exit 5 under -m
         return "; scan step: no test file carries %s" % sc["marker"]
-    cmd = _test_cmd(cfg) + list(sc.get("args") or []) + files
+    cmd = _test_cmd(cfg) + sc["args"] + files
     if DRY:
         print("[dry-run] scan step, %d file(s) (on %s)" % (len(files), label))
         return ""
@@ -619,6 +611,10 @@ def publish(args):
         used = check_pr_budget(args, cfg, gh, base, head, getattr(args, "is_wave", False))
         if used:
             body = body.rstrip("\n") + ("\n\n开 PR 例外：%s\n" if cfg["pr_text_chinese"] else "\n\nPR budget exception: %s\n") % used[0]
+    top = git("rev-parse", "--show-toplevel")
+    absent = [] if args.tests == ["auto"] else [f for f in args.tests if not os.path.exists(os.path.join(top, f.split("::")[0]))]
+    if absent:
+        raise Stop("--tests names path(s) absent in the worktree: %s" % " ".join(absent), 2)
     with check_tree(cfg, head) as checked:
         push_checks(cfg, checked)
         tests = ensure_tests(args, cfg, base, head, checked)
