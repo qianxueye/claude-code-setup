@@ -446,21 +446,23 @@ class Source:
         return out
 
     def scheduled_red(self, now, lines):
-        """Notices for the latest completed scheduled run of scheduled_workflow when its conclusion alerts and no open queue line names its run id.
-        Never raises: an unknown state repeats the last report's notice for this watch, and every candidate meets the current queue."""
+        """(notices, unknown) for the latest completed scheduled run of scheduled_workflow: a notice when its conclusion alerts and no open
+        queue line names its run id; unknown (never raises) when neither the cache nor gh answers, so the waker keeps its last state."""
         wf = self.c["scheduled_workflow"]
         if not wf:
-            return []
+            return [], False
         ident = "%s/%s@%s" % (self.c["repo"], wf, self.c["scheduled_branch"])
         try:
             cands = self._scheduled_candidates(now, ident)
         except Exception:  # noqa: BLE001 - report-only; an unreadable state is unknown, never a clear
-            cands = self.last_scheduled_notices(ident)
+            cands = None
+        if cands is None:
+            return [], True
         live = [x for x in lines if isinstance(x, str) and (m := LINE.match(x)) and m.group(2) != "done"]
-        return [n for n in cands if not any(re.search(r"(?<!\d)%s(?!\d)" % re.escape(n["run"]), x) for x in live)]  # also inside a run URL
+        return [n for n in cands if not any(re.search(r"(?<!\d)%s(?!\d)" % re.escape(n["run"]), x) for x in live)], False  # also inside a run URL
 
     def _scheduled_candidates(self, now, ident):
-        """The alerting notice for the newest fresh or cached raw run row of this watch, classified now; [] when none alerts."""
+        """The alerting notice for the newest fresh or cached raw run row of this watch, classified now; [] when none alerts, None when unknown."""
         cache = os.path.join(self.state_dir, "scheduled-run.json") if self.state_dir else ""
         try:
             with open(cache) as fh:
@@ -488,26 +490,16 @@ class Source:
                     except OSError:
                         pass
         if not known:
-            return self.last_scheduled_notices(ident)
+            return None
         alert = self.c["scheduled_alert_conclusions"]
         alert = {alert} if isinstance(alert, str) else {a for a in alert if isinstance(a, str)}
         if not isinstance(row, dict) or row.get("conclusion") not in alert or row.get("databaseId") is None:
             return []
         run = str(row["databaseId"])
-        return [{"key": "scheduled-red-%s" % run, "watch": ident, "run": run,
+        return [{"key": "scheduled-red-%s" % run, "run": run,
                  "text": "scheduled run %s of %s on %s %s (%s) ended %s and no queue line names it: route it in a queue line"
                  % (run, self.c["scheduled_workflow"], self.c["scheduled_branch"], str(row.get("headSha") or "")[:10], row.get("createdAt") or "",
                     row["conclusion"])}]
-
-    def last_scheduled_notices(self, ident):
-        """The scheduled-run notices of this watch in the last written report; [] when it is unreadable."""
-        try:
-            with open(self.report) as fh:
-                doc = json.load(fh)
-            return [n for n in doc.get("notices") or [] if isinstance(n, dict) and n.get("watch") == ident and isinstance(n.get("run"), str)
-                    and str(n.get("key", "")).startswith("scheduled-red-")]
-        except Exception:  # noqa: BLE001 - an unreadable report is no notice
-            return []
 
     def coordinator_waits(self, lines):
         """[ask] lines: queue items that wait on a coordinator answer until the line is marked done or changes mark."""
@@ -537,4 +529,5 @@ class Source:
             except Exception as e:
                 failed.append("%s: %s" % (name, str(e)[:100]))
         self.save_contained_cache()
-        return {"items": items, "suppressed": self.sup, "failed": failed, "notices": self.scheduled_red(now, lines)}
+        notices, unknown = self.scheduled_red(now, lines)
+        return {"items": items, "suppressed": self.sup, "failed": failed, "notices": notices, "notices_unknown": ["scheduled-red-"] if unknown else []}

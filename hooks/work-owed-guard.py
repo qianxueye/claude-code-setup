@@ -672,7 +672,7 @@ def _post(sock, text):
 def global_notices(rep=None):
     """({key: text}, unknown keys) for conditions that concern every session: HOLD, weekly usage, the source's notices.
 
-    "week" is unknown when rate_limits_file is set but holds no numeric reading."""
+    "week" is unknown when rate_limits_file is set but holds no numeric reading; "src:<prefix>*" when the source could not read that kind."""
     c, out, unknown = cfg(), {}, set()
     if os.path.exists(path("HOLD")):
         out["hold"] = "stop file %s is present: start no new work" % path("HOLD")
@@ -684,6 +684,7 @@ def global_notices(rep=None):
         out["week"] = "weekly usage %s%%: bring work in hand to a coherent stop and halt" % pct
     elif c["rate_limits_file"] and not isinstance(pct, (int, float)):
         unknown.add("week")
+    unknown |= {"src:%s*" % p for p in (rep or {}).get("notices_unknown") or [] if isinstance(p, str) and p}
     for n in (rep or {}).get("notices") or []:
         if isinstance(n, dict) and n.get("key") and n.get("text"):
             out["src:%s" % n["key"]] = str(n["text"])
@@ -720,8 +721,9 @@ def _wake(now, ws):
     fb = _session_of(c["fallback_role"], _roles())
     if fb:
         # A notice that clears is sent again when it returns; an unreadable input (or no fresh report) keeps its key.
-        done = [k for k in gseen.get(fb) or [] if k in notices or k in unknown or (rep is None and k.startswith("src:"))]
-        new = [k for k in sorted(notices) if k not in done]
+        unread = lambda k: k in unknown or any(u.endswith("*") and k.startswith(u[:-1]) for u in unknown)  # noqa: E731
+        done = [k for k in gseen.get(fb) or [] if k in notices or unread(k) or (rep is None and k.startswith("src:"))]
+        new = [k for k in sorted(notices) if k not in done and not unread(k)]  # nothing is sent while its kind is unknown
         if new and send(fb, ",".join(new), "; ".join(notices[k] for k in new), "-global"):
             done += new
         gseen[fb] = done

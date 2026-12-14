@@ -149,6 +149,7 @@ def run(now, source, forget=True):
     doc = {"at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "items": items, "escalations": escalations(st, items, healthy=not failed),
            "suppressed": list(_SUP) + [{"rule": "collector failed: its items are missing this pass", "item": f} for f in failed]}
     doc["notices"] = [n for n in got.get("notices") or [] if isinstance(n, dict)]
+    doc["notices_unknown"] = [p for p in got.get("notices_unknown") or [] if isinstance(p, str) and p]  # key prefixes the source could not read
     g._save(g.cfg()["report"], doc)
     if forget:
         g._save(g.path("watch-state.json"), st)
