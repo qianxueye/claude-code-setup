@@ -29,6 +29,7 @@ DEFAULTS = {
     "COLLECT_WATCH": "/usr/bin/python3 %s/work-owed-watch.py" % TOOLS,
 }
 WAVE_TOOL = os.environ.get("WAVE_TOOL") or os.path.join(TOOLS, "wave.py")
+PROBLEM_PATH = re.compile(r"^\s+(\S(?:.*?\S)?):(?:\d+:)*\s")
 TEST_FILE = re.compile(r"(test_.*|.*_test)\.py$")
 CJK = re.compile("[一-鿿]")
 DRY = False
@@ -42,6 +43,7 @@ BUDGET_KINDS = ("main-red", "p0", "migration-step")
 # hold_ruling (when set) is cited as ruling:<id> so the work source honours the [later] line
 BUDGET_DEFAULTS = {"window_h": 24, "per_window": 12, "min_lines": 40, "exclude_prefixes": ["batch/"], "count_from": None,
                    "hold_tag": "pr-budget-hold", "hold_ruling": ""}
+WEB_RUNNER_DIR = "webadmin"  # the one directory node-check.py web builds and tests
 LIST_LIMIT = 300  # plain configuration: most PRs one budget count reads; a full page refuses
 WATCH_TIMEOUT_S = 120  # plain configuration: seconds the work-owed report refresh may run
 
@@ -276,7 +278,8 @@ def push_checks(cfg, base, head):
     """Run the cheap repository checks the merge queue's member precheck refuses on (plain configuration: push_checks).
     The precheck tests the head merged with the base, so a failure whose problem lines name only files this branch did not change passes."""
     top = git("rev-parse", "--show-toplevel")
-    changed = git("diff", "--name-only", "%s...%s" % (base, head)).splitlines()
+    changed = set(git("diff", "-z", "--name-only", "%s...%s" % (base, head)).split("\0")) - {""}
+    tracked = set(git("ls-files", "-z").split("\0")) - {""}
     for c in cfg.get("push_checks") or []:
         if DRY:
             print("[dry-run] " + c)
@@ -284,9 +287,9 @@ def push_checks(cfg, base, head):
         p = subprocess.run(shlex.split(c), capture_output=True, text=True, cwd=top)
         if p.returncode:
             lines = [l for l in (p.stdout + p.stderr).splitlines() if "notice:" not in l]
-            problems = [l for l in lines if l.startswith("  ")]  # a check prints one indented line per problem, naming its file
-            mine = [l for l in problems if any(f in l for f in changed)]
-            if problems and not mine:
+            problems = [l for l in lines if l.startswith("  ")]  # a check prints one indented "  <path>:<line>: ..." line per problem
+            paths = [m.group(1) if (m := PROBLEM_PATH.match(l)) else None for l in problems]
+            if problems and all(x in tracked and x not in changed for x in paths):  # an unparsed line (a traceback, say) refuses
                 print("collect-to-pr: push check %s: %d problem(s) only in files this branch did not change; not refused"
                       % (c.split()[-1], len(problems)))
                 continue
@@ -300,24 +303,26 @@ def _test_cmd(cfg):
 
 
 def ensure_tests(args, cfg, base, head):
+    if args.tests != ["auto"]:
+        top = git("rev-parse", "--show-toplevel")
+        absent = [f for f in args.tests if not os.path.exists(os.path.join(top, f.split("::")[0]))]
+        if absent:
+            raise Stop("--tests names path(s) absent in the worktree: %s" % " ".join(absent), 2)
     common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
     for kind in cfg["marker_dirs"]:
         if os.path.exists(os.path.join(common, kind, head)):
             return "skipped, %s marker exists for %s%s" % (kind, head[:7], scan_tests(cfg))  # a targeted marker never covers the scan step
-    web = []
+    wd = cfg.get("web_dir")
+    if wd and wd != WEB_RUNNER_DIR:
+        raise Stop("web_dir %s: node-check.py web tests only %s/; unset web_dir or set it to %s" % (wd, WEB_RUNNER_DIR, WEB_RUNNER_DIR), 2)
+    web = [f for f in git("diff", "--name-only", "%s...%s" % (base, args.branch)).splitlines()
+           if wd and f.startswith(wd + "/") and os.path.exists(f)]
     if args.tests == ["auto"]:
         files = source_tests(base, args.branch, cfg["tests_dir"], cfg["max_test_files"], cfg.get("src_roots") or ())
-        wd = cfg.get("web_dir")
-        web = [f for f in git("diff", "--name-only", "%s...%s" % (base, args.branch)).splitlines()
-               if wd and f.startswith(wd + "/") and os.path.exists(f)]
         if not files and not web:
             raise Stop("no test file maps to the changed files; pass --tests <files...> explicitly")
     else:
         files = args.tests
-        top = git("rev-parse", "--show-toplevel")
-        absent = [f for f in files if not os.path.exists(os.path.join(top, f.split("::")[0]))]
-        if absent:
-            raise Stop("--tests names path(s) absent in the worktree: %s" % " ".join(absent), 2)
     if web:
         wcmd = tool("COLLECT_NODE_CHECK") + ["web", "--files"] + web
         if DRY:
@@ -346,6 +351,8 @@ def scan_tests(cfg):
     top = git("rev-parse", "--show-toplevel")
     files = sorted(os.path.relpath(os.path.join(d, f), top) for d, _, fs in os.walk(os.path.join(top, cfg["tests_dir"]))
                    for f in fs if TEST_FILE.match(f) and sc["marker"] in open(os.path.join(d, f), encoding="utf-8", errors="replace").read())
+    if not files:  # pytest with no file would collect the whole suite, or exit 5 under -m
+        return "; scan step: no test file carries %s" % sc["marker"]
     cmd = _test_cmd(cfg) + list(sc.get("args") or []) + files
     if DRY:
         print("[dry-run] scan step, %d file(s)" % len(files))
