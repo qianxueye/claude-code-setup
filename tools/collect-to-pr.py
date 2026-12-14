@@ -10,6 +10,8 @@ Exit codes: 2 usage or config, 3 precondition, 4 tests failed, 5 publish failed,
 """
 import argparse
 import base64
+import contextlib
+import hashlib
 import json
 import os
 import re
@@ -90,7 +92,22 @@ def load_config(key):
         cfg.update(data.get("*", {}))
         cfg.update(data.get(key, {}))
     cfg["pr_budget"] = {**BUDGET_DEFAULTS, **(cfg.get("pr_budget") or {})}
+    _check_push_checks(cfg)
     return cfg
+
+
+def _check_push_checks(cfg):
+    """Exit 2 unless push_checks is a list of command strings that each split into a non-empty argument list."""
+    pc = cfg.get("push_checks", [])
+    if not isinstance(pc, list):
+        raise Stop("push_checks must be a list of command strings", 2)
+    for c in pc:
+        try:
+            ok = isinstance(c, str) and bool(shlex.split(c))
+        except ValueError:
+            ok = False
+        if not ok:
+            raise Stop("push_checks entry %r: a non-empty command string that shlex can split" % (c,), 2)
 
 
 def is_ancestor(a, b):
@@ -278,48 +295,68 @@ def changed_paths(base, head):
     return [f for f in git("diff", "-z", "--name-only", "%s...%s" % (base, head)).split("\0") if f]
 
 
-def _push_check_specs(cfg):
-    """push_checks entries as (cmd, problem regex or None, ignore regex or None); a malformed entry or regex exits 2."""
-    out = []
-    for e in cfg.get("push_checks") or []:
-        if isinstance(e, str):
-            out.append((e, None, None))
-            continue
-        if not (isinstance(e, dict) and isinstance(e.get("cmd"), str) and isinstance(e.get("problem"), str)
-                and isinstance(e.get("ignore", ""), str)):
-            raise Stop("push_checks entry %r: a command string, or {cmd, problem, ignore} with string values" % (e,), 2)
-        try:
-            prob, ign = re.compile(e["problem"]), re.compile(e["ignore"]) if e.get("ignore") else None
-        except re.error as err:
-            raise Stop("push_checks entry %r: bad regex: %s" % (e["cmd"], err), 2)
-        if "path" not in prob.groupindex:
-            raise Stop("push_checks entry %r: problem regex needs a (?P<path>...) group" % e["cmd"], 2)
-        out.append((e["cmd"], prob, ign))
-    return out
+@contextlib.contextmanager
+def check_tree(cfg, head):
+    """Yield (dir, label) for the push checks and scan step: head merged with origin/<default_base> as the member precheck builds it.
 
-
-def push_checks(cfg, base, head):
-    """Run the cheap repository checks the merge queue's member precheck refuses on (plain configuration: push_checks).
-    The precheck tests the head merged with the base, so a failure is waived only when its whole output is declared and names unchanged files."""
-    specs = _push_check_specs(cfg)
+    A conflict, or a merge that cannot be checked out, yields this worktree's head with the reason printed."""
     top = git("rev-parse", "--show-toplevel")
-    changed = set(changed_paths(base, head))
-    tracked = set(git("ls-files", "-z").split("\0")) - {""}
-    for c, prob, ign in specs:
+    main = "origin/" + cfg["default_base"]
+    alone = (top, "head %s" % head[:7])
+    if not (cfg.get("push_checks") or cfg.get("scan_tests")):
+        yield alone
+        return
+    m = subprocess.run(["git", "merge-tree", "--write-tree", main, head], capture_output=True, text=True)
+    tree = m.stdout.split("\n", 1)[0].strip()
+    if m.returncode or not tree:
+        why = "conflicts with %s" % main if m.returncode == 1 else "git merge-tree failed (exit %d)" % m.returncode
+        print("collect-to-pr: check tree: head %s alone; the merge %s" % (head[:7], why))
+        yield (top, "head %s alone (the merge %s)" % (head[:7], why))
+        return
+    main_sha = git("rev-parse", main)
+    if tree == git("rev-parse", head + "^{tree}"):
+        print("collect-to-pr: check tree: head %s; its merge with %s %s changes nothing" % (head[:7], main, main_sha[:9]))
+        yield alone
+        return
+    label = "head %s merged with %s %s" % (head[:7], main, main_sha[:9])
+    if DRY:
+        print("collect-to-pr: check tree: %s (tree %s; dry run, not checked out)" % (label, tree[:9]))
+        yield (top, label)
+        return
+    ident = {"GIT_AUTHOR_NAME": "collect-to-pr", "GIT_AUTHOR_EMAIL": "collect-to-pr@localhost",
+             "GIT_COMMITTER_NAME": "collect-to-pr", "GIT_COMMITTER_EMAIL": "collect-to-pr@localhost"}
+    c = subprocess.run(["git", "-c", "commit.gpgsign=false", "commit-tree", tree, "-p", main_sha, "-p", head, "-m", "collect-to-pr check merge"],
+                       capture_output=True, text=True, env=dict(os.environ, **ident))
+    # A stable path per source worktree keeps one build-node work dir per worktree; the remove clears a killed run's leftover.
+    path = os.path.join(tempfile.gettempdir(), "collect-to-pr-check-" + hashlib.sha1(top.encode()).hexdigest()[:12])
+    subprocess.run(["git", "worktree", "remove", "--force", path], capture_output=True)
+    add = None if c.returncode else subprocess.run(["git", "worktree", "add", "-q", "--detach", path, c.stdout.strip()], capture_output=True, text=True)
+    if add is None or add.returncode:
+        err = (c.stderr if add is None else add.stderr).strip().splitlines()
+        why = "checking out the merge with %s failed: %s" % (main, err[-1] if err else "?")
+        print("collect-to-pr: check tree: head %s alone; %s" % (head[:7], why))
+        yield (top, "head %s alone (%s)" % (head[:7], why))
+        return
+    print("collect-to-pr: check tree: %s (%s)" % (label, path))
+    try:
+        yield (path, label)
+    finally:
+        subprocess.run(["git", "worktree", "remove", "--force", path], capture_output=True)
+
+
+def push_checks(cfg, checked):
+    """Run the cheap checks the merge queue's member precheck refuses on (plain configuration: push_checks) in check_tree's dir; any failure refuses."""
+    top, label = checked
+    for c in cfg.get("push_checks") or []:
         if DRY:
-            print("[dry-run] " + c)
+            print("[dry-run] %s  (on %s)" % (c, label))
             continue
-        p = subprocess.run(shlex.split(c), capture_output=True, text=True, cwd=top)
-        if not p.returncode:
-            continue
-        lines = [l for l in (p.stdout + p.stderr).splitlines() if l.strip()]
-        hits = [m for l in lines if prob and (m := prob.fullmatch(l))]
-        declared = prob and len(hits) + sum(1 for l in lines if ign and ign.fullmatch(l) and not prob.fullmatch(l)) == len(lines)
-        paths = [os.path.normpath(m.group("path")) for m in hits]
-        if declared and paths and all(x in tracked and x not in changed for x in paths):
-            print("collect-to-pr: push check %s: %d problem(s) only in files this branch did not change; not refused" % (c, len(paths)))
-            continue
-        raise Stop("push check failed: %s\n%s" % (c, "\n".join(lines)[-1200:]), 4)
+        try:
+            p = subprocess.run(shlex.split(c), capture_output=True, text=True, cwd=top)
+        except OSError as e:
+            raise Stop("push check could not run on %s: %s: %s" % (label, c, e), 4)
+        if p.returncode:
+            raise Stop("push check failed on %s: %s\n%s" % (label, c, (p.stdout + p.stderr)[-1200:]), 4)
 
 
 def _test_cmd(cfg):
@@ -344,8 +381,8 @@ def _check_test_config(args, cfg, top):
         raise Stop("scan_tests must be {\"marker\": text, \"args\": [strings]}", 2)
 
 
-def ensure_tests(args, cfg, base, head):
-    """Targeted pytest (skipped by a pass marker), the web check on changed web files and the scan step; a marker skips pytest only."""
+def ensure_tests(args, cfg, base, head, checked):
+    """Targeted pytest (skipped by a pass marker), the web check on changed web files and the scan step on check_tree's dir; a marker skips pytest only."""
     top = git("rev-parse", "--show-toplevel")
     _check_test_config(args, cfg, top)
     common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
@@ -376,27 +413,27 @@ def ensure_tests(args, cfg, base, head):
             if p.returncode:
                 raise Stop("tests failed:\n" + (p.stdout + p.stderr)[-1500:], 4)
         parts.append("%s, %d file(s)" % ("dry run" if DRY else "passed", len(files)))
-    return "; ".join(parts) + scan_tests(cfg)
+    return "; ".join(parts) + scan_tests(cfg, checked)
 
 
-def scan_tests(cfg):
-    """Run the member precheck's whole-tree scan step (plain configuration: scan_tests), which targeted selection never picks."""
+def scan_tests(cfg, checked):
+    """Run the member precheck's whole-tree scan step (plain configuration: scan_tests), which targeted selection never picks, in check_tree's dir."""
     sc = cfg.get("scan_tests")
     if not sc:
         return ""
-    top = git("rev-parse", "--show-toplevel")
+    top, label = checked
     files = sorted(os.path.relpath(os.path.join(d, f), top) for d, _, fs in os.walk(os.path.join(top, cfg["tests_dir"]))
                    for f in fs if TEST_FILE.match(f) and sc["marker"] in open(os.path.join(d, f), encoding="utf-8", errors="replace").read())
     if not files:  # pytest with no file would collect the whole suite, or exit 5 under -m
         return "; scan step: no test file carries %s" % sc["marker"]
     cmd = _test_cmd(cfg) + list(sc.get("args") or []) + files
     if DRY:
-        print("[dry-run] scan step, %d file(s)" % len(files))
+        print("[dry-run] scan step, %d file(s) (on %s)" % (len(files), label))
         return ""
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    p = subprocess.run(cmd, capture_output=True, text=True, cwd=top)  # node-check takes its worktree from the cwd
     if p.returncode:
-        raise Stop("scan tests failed:\n" + (p.stdout + p.stderr)[-1500:], 4)
-    return "; scan step passed, %d file(s)" % len(files)
+        raise Stop("scan tests failed on %s:\n%s" % (label, (p.stdout + p.stderr)[-1500:]), 4)
+    return "; scan step passed on %s, %d file(s)" % (label, len(files))
 
 
 def queue_line(cfg, qid):
@@ -544,7 +581,7 @@ def publish(args):
             owner = (info.get("headRepositoryOwner") or {}).get("login", "unknown")
             raise Stop("PR #%d head lives in another repository (%s); publish to it directly" % (args.into_pr, owner))
         pr_branch, base_name = info["headRefName"], info["baseRefName"]
-        git("fetch", "origin", pr_branch, base_name, net=True)
+        git("fetch", "origin", *dict.fromkeys([pr_branch, base_name, cfg["default_base"]]), net=True)
         pr_head = git("rev-parse", "origin/" + pr_branch)
     else:
         base_name = args.base or cfg["default_base"]
@@ -582,8 +619,9 @@ def publish(args):
         used = check_pr_budget(args, cfg, gh, base, head, getattr(args, "is_wave", False))
         if used:
             body = body.rstrip("\n") + ("\n\n开 PR 例外：%s\n" if cfg["pr_text_chinese"] else "\n\nPR budget exception: %s\n") % used[0]
-    push_checks(cfg, base, head)
-    tests = ensure_tests(args, cfg, base, head)
+    with check_tree(cfg, head) as checked:
+        push_checks(cfg, checked)
+        tests = ensure_tests(args, cfg, base, head, checked)
     if args.into_pr:
         num, url = args.into_pr, "(existing PR)"
         if not pushed:
