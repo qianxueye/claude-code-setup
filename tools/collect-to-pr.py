@@ -29,7 +29,6 @@ DEFAULTS = {
     "COLLECT_WATCH": "/usr/bin/python3 %s/work-owed-watch.py" % TOOLS,
 }
 WAVE_TOOL = os.environ.get("WAVE_TOOL") or os.path.join(TOOLS, "wave.py")
-PROBLEM_PATH = re.compile(r"^\s+(\S(?:.*?\S)?):(?:\d+:)*\s")
 TEST_FILE = re.compile(r"(test_.*|.*_test)\.py$")
 CJK = re.compile("[一-鿿]")
 DRY = False
@@ -274,26 +273,53 @@ def source_tests(base, branch, tests_dir, cap=40, src_roots=()):
     return chosen
 
 
+def changed_paths(base, head):
+    """Paths changed in base...head, read NUL-delimited so quoted (non-ASCII) names stay exact."""
+    return [f for f in git("diff", "-z", "--name-only", "%s...%s" % (base, head)).split("\0") if f]
+
+
+def _push_check_specs(cfg):
+    """push_checks entries as (cmd, problem regex or None, ignore regex or None); a malformed entry or regex exits 2."""
+    out = []
+    for e in cfg.get("push_checks") or []:
+        if isinstance(e, str):
+            out.append((e, None, None))
+            continue
+        if not (isinstance(e, dict) and isinstance(e.get("cmd"), str) and isinstance(e.get("problem"), str)
+                and isinstance(e.get("ignore", ""), str)):
+            raise Stop("push_checks entry %r: a command string, or {cmd, problem, ignore} with string values" % (e,), 2)
+        try:
+            prob, ign = re.compile(e["problem"]), re.compile(e["ignore"]) if e.get("ignore") else None
+        except re.error as err:
+            raise Stop("push_checks entry %r: bad regex: %s" % (e["cmd"], err), 2)
+        if "path" not in prob.groupindex:
+            raise Stop("push_checks entry %r: problem regex needs a (?P<path>...) group" % e["cmd"], 2)
+        out.append((e["cmd"], prob, ign))
+    return out
+
+
 def push_checks(cfg, base, head):
     """Run the cheap repository checks the merge queue's member precheck refuses on (plain configuration: push_checks).
-    The precheck tests the head merged with the base, so a failure whose problem lines name only files this branch did not change passes."""
+    The precheck tests the head merged with the base, so a failure is waived only when its whole output is declared and names unchanged files."""
+    specs = _push_check_specs(cfg)
     top = git("rev-parse", "--show-toplevel")
-    changed = set(git("diff", "-z", "--name-only", "%s...%s" % (base, head)).split("\0")) - {""}
+    changed = set(changed_paths(base, head))
     tracked = set(git("ls-files", "-z").split("\0")) - {""}
-    for c in cfg.get("push_checks") or []:
+    for c, prob, ign in specs:
         if DRY:
             print("[dry-run] " + c)
             continue
         p = subprocess.run(shlex.split(c), capture_output=True, text=True, cwd=top)
-        if p.returncode:
-            lines = [l for l in (p.stdout + p.stderr).splitlines() if "notice:" not in l]
-            problems = [l for l in lines if l.startswith("  ")]  # a check prints one indented "  <path>:<line>: ..." line per problem
-            paths = [m.group(1) if (m := PROBLEM_PATH.match(l)) else None for l in problems]
-            if problems and all(x in tracked and x not in changed for x in paths):  # an unparsed line (a traceback, say) refuses
-                print("collect-to-pr: push check %s: %d problem(s) only in files this branch did not change; not refused"
-                      % (c.split()[-1], len(problems)))
-                continue
-            raise Stop("push check failed: %s\n%s" % (c, "\n".join(lines)[-1200:]), 4)
+        if not p.returncode:
+            continue
+        lines = [l for l in (p.stdout + p.stderr).splitlines() if l.strip()]
+        hits = [m for l in lines if prob and (m := prob.fullmatch(l))]
+        declared = prob and len(hits) + sum(1 for l in lines if ign and ign.fullmatch(l) and not prob.fullmatch(l)) == len(lines)
+        paths = [os.path.normpath(m.group("path")) for m in hits]
+        if declared and paths and all(x in tracked and x not in changed for x in paths):
+            print("collect-to-pr: push check %s: %d problem(s) only in files this branch did not change; not refused" % (c, len(paths)))
+            continue
+        raise Stop("push check failed: %s\n%s" % (c, "\n".join(lines)[-1200:]), 4)
 
 
 def _test_cmd(cfg):
@@ -302,27 +328,36 @@ def _test_cmd(cfg):
     return (shlex.split(local) if isinstance(local, str) else list(local)) if local else tool("COLLECT_NODE_CHECK") + ["test", "--clean", "pytest"]
 
 
-def ensure_tests(args, cfg, base, head):
+def _check_test_config(args, cfg, top):
+    """Exit 2 before any run on an absent explicit test path or a malformed src_roots, web_dir or scan_tests."""
     if args.tests != ["auto"]:
-        top = git("rev-parse", "--show-toplevel")
         absent = [f for f in args.tests if not os.path.exists(os.path.join(top, f.split("::")[0]))]
         if absent:
             raise Stop("--tests names path(s) absent in the worktree: %s" % " ".join(absent), 2)
-    common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
-    for kind in cfg["marker_dirs"]:
-        if os.path.exists(os.path.join(common, kind, head)):
-            return "skipped, %s marker exists for %s%s" % (kind, head[:7], scan_tests(cfg))  # a targeted marker never covers the scan step
-    wd = cfg.get("web_dir")
+    roots, wd, sc = cfg.get("src_roots") or [], cfg.get("web_dir"), cfg.get("scan_tests")
+    if not (isinstance(roots, list) and all(isinstance(r, str) and r for r in roots)):
+        raise Stop("src_roots must be a list of directory names", 2)
     if wd and wd != WEB_RUNNER_DIR:
         raise Stop("web_dir %s: node-check.py web tests only %s/; unset web_dir or set it to %s" % (wd, WEB_RUNNER_DIR, WEB_RUNNER_DIR), 2)
-    web = [f for f in git("diff", "--name-only", "%s...%s" % (base, args.branch)).splitlines()
-           if wd and f.startswith(wd + "/") and os.path.exists(f)]
-    if args.tests == ["auto"]:
-        files = source_tests(base, args.branch, cfg["tests_dir"], cfg["max_test_files"], cfg.get("src_roots") or ())
+    if sc and not (isinstance(sc, dict) and isinstance(sc.get("marker"), str) and sc["marker"]
+                   and isinstance(sc.get("args", []), list) and all(isinstance(a, str) for a in sc.get("args", []))):
+        raise Stop("scan_tests must be {\"marker\": text, \"args\": [strings]}", 2)
+
+
+def ensure_tests(args, cfg, base, head):
+    """Targeted pytest (skipped by a pass marker), the web check on changed web files and the scan step; a marker skips pytest only."""
+    top = git("rev-parse", "--show-toplevel")
+    _check_test_config(args, cfg, top)
+    common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    marked = next((k for k in cfg["marker_dirs"] if os.path.exists(os.path.join(common, k, head))), None)  # read before any run writes one
+    wd = cfg.get("web_dir")
+    web = [f for f in changed_paths(base, args.branch) if wd and f.startswith(wd + "/") and os.path.exists(os.path.join(top, f))]
+    files = []
+    if not marked:
+        files = source_tests(base, args.branch, cfg["tests_dir"], cfg["max_test_files"], cfg.get("src_roots") or ()) if args.tests == ["auto"] else args.tests
         if not files and not web:
             raise Stop("no test file maps to the changed files; pass --tests <files...> explicitly")
-    else:
-        files = args.tests
+    parts = ["skipped pytest, %s marker exists for %s" % (marked, head[:7])] if marked else []
     if web:
         wcmd = tool("COLLECT_NODE_CHECK") + ["web", "--files"] + web
         if DRY:
@@ -331,16 +366,17 @@ def ensure_tests(args, cfg, base, head):
             w = subprocess.run(wcmd, capture_output=True, text=True)
             if w.returncode:
                 raise Stop("web tests failed:\n" + (w.stdout + w.stderr)[-1500:], 4)
-        if not files:
-            return "web passed, %d changed file(s)%s" % (len(web), scan_tests(cfg))
-    cmd = _test_cmd(cfg) + files
-    if DRY:
-        print("[dry-run] " + " ".join(shlex.quote(c) for c in cmd))
-        return "dry run, %d file(s)%s" % (len(files), scan_tests(cfg))
-    p = subprocess.run(cmd, capture_output=True, text=True)
-    if p.returncode:
-        raise Stop("tests failed:\n" + (p.stdout + p.stderr)[-1500:], 4)
-    return "passed, %d file(s)%s" % (len(files), scan_tests(cfg))
+        parts.append("web %s, %d changed file(s)" % ("dry run" if DRY else "passed", len(web)))
+    if files:
+        cmd = _test_cmd(cfg) + files
+        if DRY:
+            print("[dry-run] " + " ".join(shlex.quote(c) for c in cmd))
+        else:
+            p = subprocess.run(cmd, capture_output=True, text=True)
+            if p.returncode:
+                raise Stop("tests failed:\n" + (p.stdout + p.stderr)[-1500:], 4)
+        parts.append("%s, %d file(s)" % ("dry run" if DRY else "passed", len(files)))
+    return "; ".join(parts) + scan_tests(cfg)
 
 
 def scan_tests(cfg):
