@@ -34,6 +34,9 @@ DEFAULTS = {
     "contained_budget_s": 60,  # seconds one pass may spend on patch comparison; branches not checked in time stay owed
     "base_ref": "origin/main",  # ref whose commits (and open PR heads) can contain a local branch's work
     "skip_prefixes": ["batch/", "backup/", "verify/"],
+    "scheduled_workflow": "",  # workflow file whose scheduled runs on scheduled_branch are watched; empty: off
+    "scheduled_branch": "main",
+    "scheduled_requery_min": 60,  # minutes between gh queries of the latest scheduled run; a failed query keeps the last answer
 }
 
 
@@ -440,6 +443,43 @@ class Source:
                             "next": "collect run %s (%s): review the diff and commit, or hand it off by writing the new owner into %s/CLAIMED" % (job, br, job)})
         return out
 
+    def scheduled_red(self, now, lines):
+        """Notices for the latest completed scheduled run of scheduled_workflow when it failed and no queue line names its run id.
+        A failed scheduled run pauses nothing, so without this notice it has no owner."""
+        wf = self.c["scheduled_workflow"]
+        if not wf:
+            return []
+        cache = os.path.join(self.state_dir, "scheduled-run.json") if self.state_dir else ""
+        try:
+            with open(cache) as fh:
+                prev = json.load(fh)
+        except (OSError, ValueError):
+            prev = {}
+        prev = prev if isinstance(prev, dict) else {}
+        red = prev.get("red")
+        if now.timestamp() - (prev.get("checked") or 0) >= self.c["scheduled_requery_min"] * 60:
+            r = self._run(["gh", "run", "list", "-R", self.c["repo"], "--workflow", wf, "--event", "schedule", "--branch", self.c["scheduled_branch"],
+                           "--status", "completed", "--limit", "1", "--json", "databaseId,conclusion,headSha,createdAt"], self.c["gh_budget_s"])
+            try:
+                rows = json.loads(r.stdout) if r is not None and r.returncode == 0 else None
+            except ValueError:
+                rows = None
+            if isinstance(rows, list):
+                row = rows[0] if rows else {}
+                red = None if not row or row.get("conclusion") == "success" else {"run": row.get("databaseId"), "sha": row.get("headSha") or "", "created": row.get("createdAt") or ""}
+                if cache:
+                    try:
+                        os.makedirs(self.state_dir, exist_ok=True)
+                        with open(cache + ".tmp", "w") as fh:
+                            json.dump({"checked": now.timestamp(), "red": red}, fh)
+                        os.replace(cache + ".tmp", cache)
+                    except OSError:
+                        pass
+        if not red or any(_names(x, [str(red["run"])]) for x in lines if (m := LINE.match(x)) and m.group(2) != "done"):
+            return []
+        return [{"key": "scheduled-red-%s" % red["run"], "text": "scheduled run %s of %s on %s %s (%s) failed and no queue line names it: route it in a queue line"
+                 % (red["run"], wf, self.c["scheduled_branch"], red["sha"][:10], red["created"])}]
+
     def coordinator_waits(self, lines):
         """[ask] lines: queue items that wait on a coordinator answer until the line is marked done or changes mark."""
         return [{"id": "wait:" + m.group(1), "kind": "wait", "branch": "", "minutes": None,
@@ -468,4 +508,8 @@ class Source:
             except Exception as e:
                 failed.append("%s: %s" % (name, str(e)[:100]))
         self.save_contained_cache()
-        return {"items": items, "suppressed": self.sup, "failed": failed}
+        try:
+            notices = self.scheduled_red(now, lines)
+        except Exception:  # noqa: BLE001 - a notice is report-only; its failure never changes the items or the failed list
+            notices = []
+        return {"items": items, "suppressed": self.sup, "failed": failed, "notices": notices}
