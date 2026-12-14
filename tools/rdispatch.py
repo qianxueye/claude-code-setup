@@ -92,7 +92,7 @@ DEFAULT_CONFIG = {
     "cheap_verify_first": {"enabled": False, "repos": [], "max_seconds": 300, "cmd": ""},
     "refuse_added_tests": {"enabled": False},
     "env_verify": [],
-    # Plain configuration: signs that a failed verify selected no test, an exit code or a regex searched per log line; the dispatch hands back at once.
+    # Plain configuration: signs that a failed verify selected no test, an exit code or a regex matched from the start of each log line.
     "verify_no_tests": [5, r"^collected 0 items\s*$", r"^=* ?no tests ran in [\d.]+s", r"^\s*No test files found"],
     "packages": {"refactor": {"min_difficulty": 4, "require_steps": True}, "slim": {"min_difficulty": 3, "require_steps": True}},
     "providers": {"codex": {"nodes": []}, "deepseek": {"enabled": False, "peak_utc": {"weekdays": [0, 1, 2, 3, 4],
@@ -116,8 +116,6 @@ SPEC_KEYS = {"repo", "task", "difficulty", "difficulty_reason", "review_round", 
              "base", "branch", "context", "rulings", "max_diff_lines", "repair_rounds", "max_rungs", "apply", "kind", "wave", "seed_dispatch",
              "item", "dest", "package", "artifacts", "allow_duplicate", "run_checks", "review_round_budget", "test_approval"}
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$")
-# A verify_cmd that changes directory (also inside sh -c '...') may name paths relative to it, so its absent paths stay advisory.
-DIR_CHANGE = re.compile(r"""(?:^|[\s;&|()'"])(?:cd|pushd|-C|--rootdir|--root|--dir|--directory|--cwd|--prefix)(?=[\s=;&|()'"]|$)""")
 # The red-test check's files on the node, below the run directory; $TMPDIR is the run's tmp directory there.
 RED_DIR = "tmp/rdispatch-red"
 RED_FILES = ("verify.rc", "green.xml", "red.xml", "green.log", "red.log", "base.log")
@@ -956,14 +954,12 @@ def valid_regex(rx: str) -> bool:
 
 
 def no_tests_sign(signs: List[Any], rc: int, log: str) -> str:
-    """The first verify_no_tests sign a failed verify shows (its exit code or matching log line), else ""."""
+    """The first verify_no_tests sign a failed verify shows (its exit code or the log line a regex matches from its start), else ""."""
+    lines = log.splitlines()
     for x in signs:
-        if isinstance(x, str):
-            m = re.search(x, log, re.M)
-            if m:
-                return log[log.rfind("\n", 0, m.start()) + 1:].split("\n", 1)[0].strip()[:200]
-        elif rc == x:
-            return "exit code %d" % rc
+        hit = next((ln.strip()[:200] or x for ln in lines if re.match(x, ln)), "") if isinstance(x, str) else "exit code %d" % rc if rc == x else ""
+        if hit:
+            return hit
     return ""
 
 
@@ -2268,14 +2264,13 @@ def receipt(st: Dict[str, Any], res: Optional[Dict[str, Any]], lim: Dict[str, An
 
 # ---------------------------------------------------------------- CLI
 
-def verify_path_gap(spec: Dict[str, Any], path: str, sha: str) -> Tuple[List[str], List[str]]:
-    """(notes, refusals) for verify_cmd tokens that look like repo files absent on the base and outside the write paths.
+def verify_path_gap(spec: Dict[str, Any], path: str, sha: str) -> List[str]:
+    """Advisory notes for verify_cmd tokens that look like repo files absent on the base and outside the write paths; never refuses.
 
-    Only a command that changes no directory is refused, as its paths are root-relative; notes also go to stderr, so stdout stays receipt-only."""
+    Each note also goes to stderr, so stdout stays receipt-only; the token-to-file match is a guess."""
     if not isinstance(spec.get("verify_cmd"), str):
-        return [], []
-    allowed, out, bad = spec.get("allowed_write_paths") or [], [], []
-    moved = bool(DIR_CHANGE.search(spec["verify_cmd"]))
+        return []
+    allowed, out = spec.get("allowed_write_paths") or [], []
     try:
         for tok in re.split(r"[\s;&|<>()=]+", spec["verify_cmd"]):
             tok = tok.strip("'\"").split("::", 1)[0]
@@ -2286,17 +2281,14 @@ def verify_path_gap(spec: Dict[str, Any], path: str, sha: str) -> Tuple[List[str
             if subprocess.run(["git", "-C", path, "cat-file", "-e", "%s:%s" % (sha, tok)], capture_output=True, timeout=60).returncode == 0:
                 continue
             if subprocess.run(["git", "-C", path, "cat-file", "-e", sha + "^{commit}"], capture_output=True, timeout=60).returncode:
-                out, bad = ["verify_cmd path check skipped: base %s unreadable" % sha[:12]], []
+                out = ["verify_cmd path check skipped: base %s unreadable" % sha[:12]]
                 break
-            if moved:
-                out.append("verify_cmd names %s, absent at the root of base %s; the command changes directory, so it is not refused" % (tok, sha[:12]))
-            else:
-                bad.append("verify_cmd names %s, absent on base %s and outside allowed_write_paths, so the run cannot create it" % (tok, sha[:12]))
+            out.append("verify_cmd names %s, absent on base %s and outside allowed_write_paths; check the spec" % (tok, sha[:12]))
     except (OSError, subprocess.SubprocessError):
-        out, bad = out + ["verify_cmd path check skipped: git lookup failed"], []
+        out.append("verify_cmd path check skipped: git lookup failed")
     for n in out:
         print("rdispatch: " + n, file=sys.stderr)
-    return out, bad
+    return out
 
 
 def resolver(cfg: Dict[str, Any]) -> Callable[[Dict[str, Any]], Tuple[str, str, List[str]]]:
@@ -2329,9 +2321,7 @@ def resolver(cfg: Dict[str, Any]) -> Callable[[Dict[str, Any]], Tuple[str, str, 
             if wt and subprocess.run(["git", "-C", wt, "status", "--porcelain"], capture_output=True, text=True, timeout=60).stdout.strip():
                 raise Refuse("worktree %s of branch %s is not clean; commit or discard its changes first" % (wt, spec["branch"]))
             sha = tip
-        spec["verify_path_notes"], bad = verify_path_gap(spec, path, sha)  # notes are shown in the receipt
-        if bad:
-            raise Refuse("; ".join(bad) + "; fix the path in verify_cmd")
+        spec["verify_path_notes"] = verify_path_gap(spec, path, sha)  # shown in the receipt
         return sha, path, context_section(spec, path, sha, cfg["limits"]["context_lines"])
     return resolve
 
