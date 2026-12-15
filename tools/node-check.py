@@ -68,9 +68,9 @@ def secs(t):
     for x in t.split(":"):
         n = n * 60 + float(x)
     return n + (86400 * int(d) if d else 0)
-def tree_cpu(root):
+def tree_cpu(root, limit):
     try:
-        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,time="], capture_output=True, text=True, timeout=10).stdout
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,time="], capture_output=True, text=True, timeout=limit).stdout
     except Exception:
         return None
     kids, cpu = {}, {}
@@ -89,23 +89,33 @@ def tree_cpu(root):
             seen.add(n)
             todo.extend(kids.get(n, []))
     return sum(cpu.get(n, 0.0) for n in seen)
+def group_gone(secs):
+    end = time.monotonic() + secs
+    while True:
+        p.poll()  # reap the leader so a zombie does not keep the group alive
+        try:
+            os.killpg(p.pid, 0)
+        except OSError:
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.1)
 def stop(code):
+    # the whole process group goes, also members that outlive the shell or ignore SIGTERM
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(p.pid, sig)
         except OSError:
             pass
-        try:
-            p.wait(5)
+        if group_gone(5):
             break
-        except subprocess.TimeoutExpired:
-            pass
     sys.exit(code)
 out = p.stdout.fileno()
 last_act, last_cpu, next_ps = time.monotonic(), None, 0
+deadline = began + wall if wall else None
 while True:
     fds = [0, out] if out is not None else [0]
-    r, _, _ = select.select(fds, [], [], 1)
+    r, _, _ = select.select(fds, [], [], 1 if deadline is None else max(0.0, min(1.0, deadline - time.monotonic())))
     if 0 in r and os.read(0, 1) == b"":
         print("\nNC-RUNNER lost-stdin", flush=True)
         stop(143)
@@ -117,26 +127,22 @@ while True:
             last_act = time.monotonic()
         else:
             out = None
-    if out is None and p.poll() is not None:
-        break
-    if p.poll() is not None and not r:
-        break
     now = time.monotonic()
-    if now >= next_ps:
+    code = p.poll()
+    if code is not None and (out is None or not r):
+        break
+    if deadline is not None and code is None and now >= deadline:  # alive at the deadline: withdrawn; an earlier exit is a result
+        print("\nnode-check: withdrawn: wall time over %d s\nNC-RUNNER withdrawn" % wall, flush=True)
+        stop(79)
+    if now >= next_ps and (deadline is None or deadline - now > 1):
         next_ps = now + max(1, min(5, stall / 4.0))
-        cpu = tree_cpu(p.pid)
+        cpu = tree_cpu(p.pid, 10 if deadline is None else min(10, deadline - now - 0.5))
         if cpu is not None and cpu != last_cpu:
             last_act = now
         last_cpu = cpu
     if now - last_act > stall:
         print("\nnode-check: stalled: no output and no CPU for %d s\nNC-RUNNER stalled" % stall, flush=True)
         stop(124)
-    if wall and now - began > wall:
-        print("\nnode-check: withdrawn: wall time over %d s\nNC-RUNNER withdrawn" % wall, flush=True)
-        stop(79)
-if wall and time.monotonic() - began > wall:  # an exit seen after the deadline is not a result
-    print("\nnode-check: withdrawn: wall time over %d s\nNC-RUNNER withdrawn" % wall, flush=True)
-    stop(79)
 code = p.wait()
 code = code if code >= 0 else 128 - code
 print("\nNC-RUNNER exit %d" % code, flush=True)

@@ -160,18 +160,29 @@ def load_config(path: str = CONFIG_PATH) -> Dict[str, Any]:
     return cfg
 
 
+MERGE_BASE_SUB = re.compile(r"\$\(git merge-base(?: [\w./@^~-]+){1,3}\)")  # the one substitution a static verify_cmd may hold
+
+
 def static_verify_refusal(cfg: Dict[str, Any], repo: Any, cmd: str) -> Optional[str]:
     """Why a review_first verify_cmd is not the repository's configured static acceptance, or None; repos.<repo>.static_verify_cmds lists the allowed command prefixes."""
-    prefixes = tuple(((cfg.get("repos") or {}).get(repo) or {}).get("static_verify_cmds") or ())
+    prefixes = ((cfg.get("repos") or {}).get(repo) or {}).get("static_verify_cmds")
     if not prefixes:
         return "rdispatch.json repos.%s.static_verify_cmds lists no static acceptance command" % repo
-    cmd = re.sub(r"\$\(git merge-base [^()]*\)", "", cmd)
-    if re.search(r"[;|`\n]|\$\(|(?<!&)&(?!&)", cmd):
-        return "it chains commands with ; | & a pipe, a newline or a substitution"
-    for seg in (s.strip().lstrip("(").rstrip(")").strip() for s in cmd.split("&&")):
-        if seg and not seg.startswith("cd ") and not seg.startswith(prefixes):
+    if not isinstance(prefixes, list) or not all(isinstance(x, str) and x.strip() for x in prefixes):
+        return "rdispatch.json repos.%s.static_verify_cmds must be a JSON list of non-empty command prefixes" % repo
+    if re.search(r"py\.?test", cmd):
+        return "it runs pytest"
+    flat = MERGE_BASE_SUB.sub("MERGE_BASE", cmd)
+    if re.search(r"[;|`\n<>]|\$[({]|(?<!&)&(?!&)", flat):
+        return "it chains commands with ; | &, a newline, a redirection or a substitution other than $(git merge-base A B)"
+    static = 0
+    for seg in (s.strip().lstrip("(").rstrip(")").strip() for s in flat.split("&&")):
+        if not seg or re.fullmatch(r"cd\s+\S+", seg):
+            continue
+        if not any(seg == p.strip() or seg.startswith(p if p.endswith(("/", " ")) else p + " ") for p in prefixes):
             return "`%s` is not one of the configured static commands" % seg[:80]
-    return None
+        static += 1
+    return None if static else "it runs no configured static command"
 
 
 def review_first(cfg: Dict[str, Any], repo: Any) -> bool:

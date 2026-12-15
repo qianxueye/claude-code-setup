@@ -904,6 +904,11 @@ def cmd_run(a: argparse.Namespace) -> None:
     if not getattr(a, "host", None) and (getattr(a, "verify_file", None) or getattr(a, "seed_patch", None)):
         die("--verify-file and --seed-patch need --host; next: pick a build node")
     if getattr(a, "host", None):
+        local = node_unreadable_paths(cfg, a.task, text) if a.repo == "webapp" else []
+        if local:
+            die("%s names local path(s) build node %s cannot read: %s; next: copy what the run reads into %s, name outputs under %s, "
+                "or run without --host" % (rid, a.host, ", ".join(local[:5]), os.path.join(os.path.realpath(cfg["home"]), a.task + "-inputs"),
+                                           os.path.join(os.path.realpath(cfg["home"]), a.task)))
         return cmd_run_host(a, cfg, tdir, rec_mod, rec, con, text, disk, tfile, rid, warns, kind, triage)
     lock = contextlib.nullcontext() if a.dry_run else slot_lock()
     with lock:
@@ -1702,24 +1707,35 @@ def _write_verified(path: str, data: bytes, rdir: str) -> bool:
     return True
 
 
+NODE_RUN_FILES = frozenset(("run.sh", "task.md", "prompt.txt", "events.jsonl", "last-message.md", "exit-status", "stderr.log", "sync.log",
+                            "pg.log", "structure-rules.log"))  # a run's own node-files/ never overwrites these
+
+
 def keep_node_files(h: Cfg, rdir: str, tdir: str) -> bool:
-    """Copy the top-level files of a node run directory into tdir/node-files before it is deleted.
+    """Copy the top-level files of a node run directory, and those of its node-files/, into tdir/node-files before it is deleted.
 
     Any failure to list, copy or verify a file returns False, which defers the deletion.
     """
-    cmd = "set -o pipefail; cd %s && find . -maxdepth 1 -type f ! -name pid -size -20000k -print0 | tar --null -T - -cf -" % shlex.quote(rdir)
+    cmd = ("set -o pipefail; cd %s && { find . -maxdepth 1 -type f ! -name pid -size -20000k -print0; "
+           "[ ! -d node-files ] || find node-files -maxdepth 1 -type f -size -20000k -print0; } | tar --null -T - -cf -" % shlex.quote(rdir))
     got = ssh_run(h, "bash -c %s" % shlex.quote(cmd), timeout=120)
     if got.returncode or not isinstance(got.stdout, bytes) or not got.stdout:
         print("cleanup deferred: node files of %s not copied: %s" % (rdir, ssh_err(got) if got.returncode else "empty archive"), file=sys.stderr)
         return False
     dest = os.path.join(tdir, "node-files")
+    kept = set()
     try:
         with tarfile.open(fileobj=io.BytesIO(got.stdout)) as tf:
             for m in tf.getmembers():
                 name = m.name[2:] if m.name.startswith("./") else m.name
+                sub = name.startswith("node-files/")
+                name = name[len("node-files/"):] if sub else name
                 src = tf.extractfile(m) if m.isfile() else None
                 if src is None or not name or "/" in name or name in (".", ".."):
                     raise tarfile.TarError("unexpected archive member %r" % m.name)
+                if sub and (name in NODE_RUN_FILES or name in kept):
+                    continue
+                kept.add(name)
                 data = src.read()
                 if len(data) != m.size or not _write_verified(os.path.join(dest, name), data, rdir):
                     return False
@@ -2952,9 +2968,7 @@ def exit_of_line(line: str) -> Tuple[Optional[int], Optional[int], Optional[int]
 HOST_PREAMBLE = (
     "Node override: this run is on build node {host}, not on the Mac. Your checkout is {src}; sibling repositories the task "
     "names are next to it in {parent} and are read-only reference. Paths under /Volumes in the rules above do not exist here, "
-    "and the records store is not available: list new deferred findings in your final message. On this node `swift build`, "
-    "`swift test`, `xcodebuild` for a simulator destination with CODE_SIGNING_ALLOWED=NO, `cargo` and `go` are allowed and "
-    "expected for the changed package and its red proof; this replaces the rule that limits checks to light local runs. "
+    "and the records store is not available: list new deferred findings in your final message. {checks}"
     "Still forbidden: booting a simulator, installing or launching an app, any hardware, and anything under ~/actions-runner "
     "or ~/demo-tests.\n")
 
@@ -2963,11 +2977,18 @@ WEB_HOST_PREAMBLE = (
     "Node override: this run is on build node {host}, not on the Mac. Your checkout is {src}. Paths under /Volumes and "
     "$HOME in the rules above do not exist here, and the records store is not available: the records-store rules "
     "are replaced by the files in {rdir}/inputs (the task text names them), and new deferred findings go in your final message. "
-    "`origin/main` in your checkout is this run's base commit; use it for any prove-on-origin/main step. The Python environment "
-    "is ready (.venv/bin is first on PATH): run tests with `python -m pytest -q -o addopts= <paths>`. A PostgreSQL server is running "
-    "and TEST_PG_DSN points to it (TEST_PG_REQUIRED=1), so PostgreSQL tests are expected to run, not skip. GitHub is not reachable. "
+    "`origin/main` in your checkout is this run's base commit; use it for any prove-on-origin/main step. {checks}GitHub is not reachable. "
     "No browser runs here: leave Playwright and other browser checks to the check after collection. "
     "Still forbidden: anything under ~/actions-runner or ~/demo-tests.\n")
+HOST_CHECKS = ("On this node `swift build`, `swift test`, `xcodebuild` for a simulator destination with CODE_SIGNING_ALLOWED=NO, `cargo` "
+               "and `go` are allowed and expected for the changed package and its red proof; this replaces the rule that limits checks to light local runs. ")
+HOST_CHECKS_REVIEW_FIRST = ("On this node `swift build`, `xcodebuild` builds for a simulator destination with CODE_SIGNING_ALLOWED=NO, `cargo build` "
+                            "and `go build` are allowed for the changed package; run no test suite (`swift test`, `cargo test`, `go test` or any other): "
+                            "tests run only after the pushed head's review passes. ")
+WEB_HOST_CHECKS = ("The Python environment is ready (.venv/bin is first on PATH): run tests with `python -m pytest -q -o addopts= <paths>`. "
+                   "A PostgreSQL server is running and TEST_PG_DSN points to it (TEST_PG_REQUIRED=1), so PostgreSQL tests are expected to run, not skip. ")
+WEB_HOST_CHECKS_REVIEW_FIRST = ("The Python environment is ready (.venv/bin is first on PATH). Run no pytest or other test suite: tests run only "
+                                "after the pushed head's review passes; check with `mypy --strict` on the changed files and the repository's static checks. ")
 WEB_NC_ROOTS = ("~/node-check/cache",)
 WEB_PY_SYNC = "uv sync --frozen --extra dev --extra structure --extra charts"
 WEB_SYNC_FAIL_EXIT = 70
@@ -2979,7 +3000,7 @@ MERGE_CLAUSE = ("\nMerge dispatch: this run was launched with --merge-ref, the e
                 "Git metadata stays read-only, so run no git add or commit; never push.\n")
 
 
-def host_prompt(cfg: Cfg, host: str, rdir: str, repo_dir: str, webapp: bool = False, merge: bool = False) -> str:
+def host_prompt(cfg: Cfg, host: str, rdir: str, repo_dir: str, webapp: bool = False, merge: bool = False, review_first: bool = False) -> str:
     pre = os.path.join(cfg["home"], "preamble.txt")
     try:
         with open(pre, encoding="utf-8") as f:
@@ -2989,8 +3010,10 @@ def host_prompt(cfg: Cfg, host: str, rdir: str, repo_dir: str, webapp: bool = Fa
     src = "%s/src/%s" % (rdir, repo_dir)
     tail = MERGE_CLAUSE.format(rdir=rdir) if merge else ""
     if webapp:
-        return text.rstrip("\n") + "\n\n" + WEB_HOST_PREAMBLE.format(host=host, src=src, rdir=rdir) + tail
-    return text.rstrip("\n") + "\n\n" + HOST_PREAMBLE.format(host=host, src=src, parent=rdir + "/src") + tail
+        checks = WEB_HOST_CHECKS_REVIEW_FIRST if review_first else WEB_HOST_CHECKS
+        return text.rstrip("\n") + "\n\n" + WEB_HOST_PREAMBLE.format(host=host, src=src, rdir=rdir, checks=checks) + tail
+    checks = HOST_CHECKS_REVIEW_FIRST if review_first else HOST_CHECKS
+    return text.rstrip("\n") + "\n\n" + HOST_PREAMBLE.format(host=host, src=src, parent=rdir + "/src", checks=checks) + tail
 
 
 def webapp_env_lines(task: str, src: str) -> List[str]:
@@ -3151,20 +3174,33 @@ def tar_bytes(files: List[Tuple[str, bytes, int]]) -> bytes:
     return buf.getvalue()
 
 
+def node_path_forms(cfg: Cfg, task: str, rdir: str) -> List[Tuple[str, str]]:
+    """Local inputs and output directories of a host run mapped to their node paths, longest local form first."""
+    forms = {os.path.join(home, task + suffix): rdir + node for home in {cfg["home"], os.path.realpath(cfg["home"])}
+             for suffix, node in (("-inputs", "/inputs"), ("", "/node-files"))}
+    return sorted(forms.items(), key=lambda kv: -len(kv[0]))
+
+
 def ship_inputs(cfg: Cfg, task: str, text: str, rdir: str) -> Tuple[str, List[Tuple[str, bytes, int]]]:
-    """The task text with its inputs directory rewritten to the node path, and the inputs files to ship."""
+    """The task text with its inputs and output directories rewritten to the node paths, and the inputs files to ship."""
     real = os.path.join(os.path.realpath(cfg["home"]), task + "-inputs")
     files: List[Tuple[str, bytes, int]] = []
-    if not os.path.isdir(real):
-        return text, files
     for root, _, names in os.walk(real):
         for n in sorted(names):
             p = os.path.join(root, n)
             with open(p, "rb") as f:
                 files.append(("inputs/" + os.path.relpath(p, real).replace(os.sep, "/"), f.read(), 0o644))
-    for form in {real, os.path.join(cfg["home"], task + "-inputs")}:
-        text = text.replace(form, rdir + "/inputs")
+    for form, node in node_path_forms(cfg, task, rdir):
+        text = text.replace(form, node)
     return text, files
+
+
+def node_unreadable_paths(cfg: Cfg, task: str, text: str) -> List[str]:
+    """Paths under the local codex-local directory a host run's task text still names after the node rewrite; a node cannot read them."""
+    shipped, _ = ship_inputs(cfg, task, text, "")
+    homes = {cfg["home"].rstrip("/"), os.path.realpath(cfg["home"])}
+    rx = re.compile(r"(?:%s)/[^\s`'\"<>)]*" % "|".join(re.escape(h) for h in sorted(homes, key=len, reverse=True)))
+    return sorted(set(rx.findall(shipped)))
 
 
 HOST_LOAD_WAIT_S = int(os.environ.get("CODEX_HOST_LOAD_WAIT_S") or 900)  # plain configuration: how long run --host waits for load or a slot
@@ -3323,7 +3359,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
         with open(os.path.join(tdir, "refs-before.txt"), "w", encoding="utf-8") as f:
             f.write("".join("%s %s\n" % (k, v) for k, v in sorted(hs.items())))
         webapp = a.repo == "webapp"
-        preamble = host_prompt(cfg, a.host, rdir, repo_dir, webapp, bool(merge_sha))
+        preamble = host_prompt(cfg, a.host, rdir, repo_dir, webapp, bool(merge_sha), repo_review_first(a.repo))
         gate = assemble_run_prompt(cfg, base_sha, tdir, rdir, preamble)
         prompt = gate[1] if gate else preamble
         dmeta = dispatch_meta(a)

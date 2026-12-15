@@ -10,6 +10,8 @@ Exit codes: 2 usage or config, 3 precondition, 4 tests failed, 5 publish failed,
 """
 import argparse
 import base64
+import contextlib
+import hashlib
 import json
 import os
 import re
@@ -44,6 +46,9 @@ BUDGET_DEFAULTS = {"window_h": 24, "per_window": 12, "min_lines": 40, "exclude_p
                    "hold_tag": "pr-budget-hold", "hold_ruling": ""}
 LIST_LIMIT = 300  # plain configuration: most PRs one budget count reads; a full page refuses
 STATIC_MARKER = "static-ok"  # the pre-push hook accepts static-ok/<sha> like targeted-ok/<sha>
+SYNC_CMD = "uv sync --frozen --all-extras"  # plain configuration: collect-to-pr.json sync_cmd overrides
+SYNC_STAMP = ".collect-sync-stamp"  # in .venv: hash of uv.lock, pyproject.toml and the sync command of the last good sync
+SYNC_TIMEOUT_S = 600  # plain configuration: seconds one worktree sync may run
 WATCH_TIMEOUT_S = 120  # plain configuration: seconds the work-owed report refresh may run
 
 
@@ -362,26 +367,31 @@ def hold_queue_line(cfg, qid, branch, reason):
 def static_checks(cfg, base, head):
     """Under review_first: mypy --strict on the changed src_roots Python files instead of any test, then static-ok/<head>.
 
-    mypy comes from the first .venv (this worktree's, then the main checkout's) that has it and checks against this
-    worktree's packages; a worktree with a uv.lock but no .venv gets `uv sync --frozen` first, so a stale main checkout never decides."""
+    The marker records head, merge base and src_roots and is reused only for the same three; mypy runs against this
+    worktree's .venv, synced with sync_cmd when uv.lock or pyproject.toml changed since its stamp."""
     note = "review first: tests wait for a clean verdict"
     common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
     mark = os.path.join(common, STATIC_MARKER, head)
+    raw = cfg.get("src_roots")
+    if not (isinstance(raw, list) and raw and all(isinstance(r, str) and r == r.strip() and r.strip("/") and not r.startswith("/")
+                                                  and not {".", ".."} & set(r.split("/")) for r in raw)):
+        raise Stop("review_first needs src_roots as a non-empty list of repo-relative directories such as [\"src\"], got %r; no %s marker"
+                   % (raw, STATIC_MARKER), 4)
+    roots = tuple(sorted({r.strip("/") + "/" for r in raw}))
+    key = "head=%s base=%s roots=%s" % (head, git("merge-base", base, head), ",".join(roots))
     if os.path.exists(mark):
-        return "%s; %s marker exists for %s" % (note, STATIC_MARKER, head[:7])
+        with open(mark, encoding="utf-8", errors="replace") as f:
+            if f.readline().strip() == key:
+                return "%s; %s marker exists for %s" % (note, STATIC_MARKER, head[:7])
+        os.unlink(mark)  # made for another base or src_roots: the pre-push hook must not accept it while this check runs
     top = git("rev-parse", "--show-toplevel")
     label = top
-    roots = tuple(r.rstrip("/") + "/" for r in cfg.get("src_roots") or ())
-    if not roots:
-        raise Stop("review_first needs src_roots in the repo's collect-to-pr config; no %s marker" % STATIC_MARKER, 4)
     files = [f for f in git("diff", "-z", "--name-only", "%s...%s" % (base, head)).split("\0")
              if f.endswith(".py") and f.startswith(roots) and os.path.exists(os.path.join(top, f))]
     wt = git("rev-parse", "--show-toplevel")
     venvs = [os.path.join(d, ".venv", "bin", "python") for d in (wt, os.path.dirname(common))]
-    if files and not DRY and not os.path.exists(venvs[0]) and os.path.exists(os.path.join(wt, "uv.lock")):
-        sync = subprocess.run(["uv", "sync", "--frozen"], capture_output=True, text=True, cwd=wt, timeout=600)
-        if sync.returncode:
-            raise Stop("uv sync --frozen failed in %s:\n%s" % (wt, (sync.stdout + sync.stderr)[-800:]), 4)
+    if files and not DRY and os.path.exists(os.path.join(wt, "uv.lock")):
+        sync_venv(cfg, wt)
     py = next((v for v in venvs if os.path.exists(v)
                and subprocess.run([v, "-c", "import mypy"], capture_output=True).returncode == 0), None)
     target = next((v for v in venvs if os.path.exists(v)), py)
@@ -403,8 +413,36 @@ def static_checks(cfg, base, head):
         return "%s; dry run, %s" % (note, done)
     os.makedirs(os.path.dirname(mark), exist_ok=True)
     with open(mark, "w") as f:
-        f.write("%s on %s\n" % (done, label))
+        f.write("%s\n%s on %s\n" % (key, done, label))
     return "%s; %s" % (note, done)
+
+
+def sync_venv(cfg, wt):
+    """Run sync_cmd into wt/.venv unless its stamp matches uv.lock, pyproject.toml and the command; raise Stop(4) on any failure."""
+    cmd = cfg.get("sync_cmd") or SYNC_CMD
+    argv = shlex.split(cmd) if isinstance(cmd, str) else list(cmd)
+    venv = os.path.join(wt, ".venv")
+    h = hashlib.sha256(" ".join(argv).encode())
+    for name in ("uv.lock", "pyproject.toml"):
+        with contextlib.suppress(OSError), open(os.path.join(wt, name), "rb") as f:
+            h.update(f.read())
+    stamp, want = os.path.join(venv, SYNC_STAMP), h.hexdigest()[:16]
+    with contextlib.suppress(OSError), open(stamp, encoding="utf-8") as f:
+        if f.read().strip() == want and os.path.exists(os.path.join(venv, "bin", "python")):
+            return
+    env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
+    env["UV_PROJECT_ENVIRONMENT"] = venv
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, cwd=wt, env=env, timeout=SYNC_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Stop("%s could not finish in %s: %s; next: install uv or sync the worktree by hand; no %s marker"
+                   % (" ".join(argv), wt, e, STATIC_MARKER), 4)
+    if p.returncode:
+        raise Stop("%s failed in %s:\n%s" % (" ".join(argv), wt, (p.stdout + p.stderr)[-800:]), 4)
+    if not os.path.exists(os.path.join(venv, "bin", "python")):
+        raise Stop("%s left no %s/bin/python; no %s marker" % (" ".join(argv), venv, STATIC_MARKER), 4)
+    with open(stamp, "w", encoding="utf-8") as f:
+        f.write(want + "\n")
 
 
 def check_pr_budget(args, cfg, gh, base, head, is_wave):
