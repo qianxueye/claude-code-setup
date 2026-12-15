@@ -60,7 +60,7 @@ RUNNER = r'''import os, select, signal, subprocess, sys, time
 stall, cmd, wall = int(sys.argv[1]), sys.argv[2:], 0
 if cmd[:1] == ["--wall"]:
     wall, cmd = int(cmd[1]), cmd[2:]
-began = time.time()
+began = time.monotonic()
 p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
 def secs(t):
     d, _, t = t.rpartition("-")
@@ -102,7 +102,7 @@ def stop(code):
             pass
     sys.exit(code)
 out = p.stdout.fileno()
-last_act, last_cpu, next_ps = time.time(), None, 0
+last_act, last_cpu, next_ps = time.monotonic(), None, 0
 while True:
     fds = [0, out] if out is not None else [0]
     r, _, _ = select.select(fds, [], [], 1)
@@ -114,14 +114,14 @@ while True:
         if data:
             sys.stdout.buffer.write(data)
             sys.stdout.buffer.flush()
-            last_act = time.time()
+            last_act = time.monotonic()
         else:
             out = None
     if out is None and p.poll() is not None:
         break
     if p.poll() is not None and not r:
         break
-    now = time.time()
+    now = time.monotonic()
     if now >= next_ps:
         next_ps = now + max(1, min(5, stall / 4.0))
         cpu = tree_cpu(p.pid)
@@ -134,6 +134,9 @@ while True:
     if wall and now - began > wall:
         print("\nnode-check: withdrawn: wall time over %d s\nNC-RUNNER withdrawn" % wall, flush=True)
         stop(79)
+if wall and time.monotonic() - began > wall:  # an exit seen after the deadline is not a result
+    print("\nnode-check: withdrawn: wall time over %d s\nNC-RUNNER withdrawn" % wall, flush=True)
+    stop(79)
 code = p.wait()
 code = code if code >= 0 else 128 - code
 print("\nNC-RUNNER exit %d" % code, flush=True)

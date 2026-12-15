@@ -366,7 +366,10 @@ def static_checks(cfg, base, head):
     py = next((v for v in venvs if os.path.exists(v)
                and subprocess.run([v, "-c", "import mypy"], capture_output=True).returncode == 0), None)
     target = next((v for v in venvs if os.path.exists(v)), py)
-    if files and py:
+    if files and not py:
+        raise Stop("mypy not found: no .venv with mypy in %s; %d changed source file(s) unchecked, no %s marker"
+                   % (" or ".join(venvs), len(files), STATIC_MARKER), 4)
+    if files:
         cmd = [py, "-m", "mypy", "--strict"] + (["--python-executable", target] if target != py else []) + files
         if DRY:
             print("[dry-run] %s  (on %s)" % (" ".join(shlex.quote(c) for c in cmd), label))
@@ -376,7 +379,7 @@ def static_checks(cfg, base, head):
             raise Stop("mypy --strict failed on %s:\n%s" % (label, (p.stdout + p.stderr)[-1500:]), 4)
         done = "mypy --strict passed on %d file(s)" % len(files)
     else:
-        done = "mypy skipped: no .venv with mypy in %s" % " or ".join(venvs) if files else "no changed source Python file for mypy"
+        done = "no changed source Python file for mypy"
     if DRY:
         return "%s; dry run, %s" % (note, done)
     os.makedirs(os.path.dirname(mark), exist_ok=True)
