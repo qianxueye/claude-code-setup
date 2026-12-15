@@ -362,7 +362,8 @@ def hold_queue_line(cfg, qid, branch, reason):
 def static_checks(cfg, base, head):
     """Under review_first: mypy --strict on the changed src_roots Python files instead of any test, then static-ok/<head>.
 
-    mypy comes from the first .venv (this worktree's, then the main checkout's) that has it and checks against the first .venv's packages."""
+    mypy comes from the first .venv (this worktree's, then the main checkout's) that has it and checks against this
+    worktree's packages; a worktree with a uv.lock but no .venv gets `uv sync --frozen` first, so a stale main checkout never decides."""
     note = "review first: tests wait for a clean verdict"
     common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
     mark = os.path.join(common, STATIC_MARKER, head)
@@ -371,9 +372,16 @@ def static_checks(cfg, base, head):
     top = git("rev-parse", "--show-toplevel")
     label = top
     roots = tuple(r.rstrip("/") + "/" for r in cfg.get("src_roots") or ())
+    if not roots:
+        raise Stop("review_first needs src_roots in the repo's collect-to-pr config; no %s marker" % STATIC_MARKER, 4)
     files = [f for f in git("diff", "-z", "--name-only", "%s...%s" % (base, head)).split("\0")
              if f.endswith(".py") and f.startswith(roots) and os.path.exists(os.path.join(top, f))]
-    venvs = [os.path.join(d, ".venv", "bin", "python") for d in (git("rev-parse", "--show-toplevel"), os.path.dirname(common))]
+    wt = git("rev-parse", "--show-toplevel")
+    venvs = [os.path.join(d, ".venv", "bin", "python") for d in (wt, os.path.dirname(common))]
+    if files and not DRY and not os.path.exists(venvs[0]) and os.path.exists(os.path.join(wt, "uv.lock")):
+        sync = subprocess.run(["uv", "sync", "--frozen"], capture_output=True, text=True, cwd=wt, timeout=600)
+        if sync.returncode:
+            raise Stop("uv sync --frozen failed in %s:\n%s" % (wt, (sync.stdout + sync.stderr)[-800:]), 4)
     py = next((v for v in venvs if os.path.exists(v)
                and subprocess.run([v, "-c", "import mypy"], capture_output=True).returncode == 0), None)
     target = next((v for v in venvs if os.path.exists(v)), py)
