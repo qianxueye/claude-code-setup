@@ -1,0 +1,4 @@
+{
+  "max_test_seconds": 600,
+  "_classes": {"max_test_seconds": "plain configuration: wall seconds a node-check test run may take before it is withdrawn (exit 79, not retried); null: no cap"}
+}
