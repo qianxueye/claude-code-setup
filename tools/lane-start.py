@@ -43,6 +43,10 @@ def main(argv):
     elif args != ["package", "--registered"] and not (len(args) == 1 and args[0] in doc["roles"] and args[0] != "package"):
         print("usage: lane-start.py <role> | package <name>; roles: " + ", ".join(doc["roles"]), file=sys.stderr)
         return 2
+    ref = doc["roles"][args[0]].get("refuse")
+    if ref:
+        print("lane-start.py %s refused (%s): the role is switched off in lanes.json." % (args[0], ref), file=sys.stderr)
+        return 1
     print(brief(args[0], doc, name))
     return 0
 

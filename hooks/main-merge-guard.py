@@ -57,6 +57,10 @@ def segments(command):
             yield cur
 
 
+# plain configuration: commands that run git subcommands, including the signing wrapper
+GIT_COMMANDS = ("git", "git-signed")
+
+
 def split_env(tokens):
     env = {}
     i = 0
@@ -69,7 +73,7 @@ def split_env(tokens):
 
 def parse_git(tokens):
     """Return (dir, subcommand, args) for a git command, else None."""
-    if not tokens or os.path.basename(tokens[0]) != "git":
+    if not tokens or os.path.basename(tokens[0]) not in GIT_COMMANDS:
         return None
     i, cdir = 1, None
     while i < len(tokens) and tokens[i].startswith("-"):

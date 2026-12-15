@@ -15,6 +15,9 @@ STASH_REFUSAL = ("已拒绝：用户规定不运行任何 `git stash` 命令（�
 
 OPTS_WITH_ARG = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"}
 
+BYPASS_REFUSAL = ("已拒绝：不得跳过签名或钩子（--no-gpg-sign、--no-verify、-c commit.gpgsign=false、core.hooksPath）。"
+                  "请通过项目的签名包装器提交，并修复钩子拒绝的原因，而不是绕过它。")
+
 
 def substitutions(cmd):
     quote = None
@@ -187,7 +190,7 @@ def invocations(cmd, cwd=None):
                     where = os.path.join(where or os.getcwd(), os.path.expanduser(toks[j + 1]))
                 j += 2 if toks[j] in OPTS_WITH_ARG else 1
             if j < len(toks):
-                yield {"sub": toks[j], "args": toks[j + 1:], "dir": where}
+                yield {"sub": toks[j], "args": toks[j + 1:], "dir": where, "globals": toks[i + 1:j]}
             break
 
 
@@ -217,6 +220,15 @@ def modifier_hits(cmd):
     return hits
 
 
+BYPASS_ARGS = {"--no-gpg-sign", "--no-verify"}
+BYPASS_CONFIG = re.compile(r"^(commit|tag)\.gpg[sS]ign=(false|no|off|0)$|^core\.hooks[pP]ath=")
+
+
+def bypasses(inv):
+    """A git call that skips signing or hooks, by option or by -c configuration."""
+    return bool(BYPASS_ARGS.intersection(inv["args"])) or any(BYPASS_CONFIG.match(t) for t in inv.get("globals", []))
+
+
 def is_copy(inv):
     sub, args = inv["sub"], inv["args"]
     if sub in RECOVERY:
@@ -241,6 +253,9 @@ def main() -> None:
         sys.exit(2)
     if any(is_copy(inv) for inv in invs):
         print(COPY_REFUSAL, file=sys.stderr)
+        sys.exit(2)
+    if any(bypasses(inv) for inv in invs):
+        print(BYPASS_REFUSAL, file=sys.stderr)
         sys.exit(2)
     for hit, name, rest in modifier_hits(cmd):
         if any("$%s:%s" % (name, rest[0]) in arg for inv in invs for arg in inv["args"]):
