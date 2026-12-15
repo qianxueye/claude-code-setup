@@ -460,7 +460,8 @@ You may also change any test file, and a source file the fix strictly needs (the
    - Regression test: `<<FILL: test id>>` asserts <<FILL: the exact value>>.{red}
 
 ## Checks
-- `<<FILL: red proof on the unchanged code, then the added or changed tests by node id; for a held or draft PR also select_related_tests.py --base origin/main --head HEAD --run once at the end; never whole directories>>`
+- Repository with `review_first` in its rdispatch.json: do not run pytest or any test suite; check with `mypy --strict` on the changed files and the repository's static checks. Tests run only after the pushed head's review passes.
+- Other repositories: `<<FILL: red proof on the unchanged code, then the added or changed tests by node id; for a held or draft PR also select_related_tests.py --base origin/main --head HEAD --run once at the end; never whole directories>>`
 - Run only the tests this task adds or changes and the test files named above. Do not sweep every importer of a changed module (no `rg -l ... | xargs pytest` over a core module); the land step runs that selection in parallel on the build nodes.
 - Hash pins (sha256 fingerprints, prompt byte hashes, identity pins, generated manifests): do not compute, recompute or edit them, and do not rerun pin tests to read new values. Leave those tests red and list them in the final message under `pins to re-record`; the land step re-records each pin once, after the last code change and the last main merge.
 

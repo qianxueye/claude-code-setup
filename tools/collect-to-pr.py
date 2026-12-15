@@ -43,6 +43,7 @@ BUDGET_KINDS = ("main-red", "p0", "migration-step")
 BUDGET_DEFAULTS = {"window_h": 24, "per_window": 12, "min_lines": 40, "exclude_prefixes": ["batch/"], "count_from": None,
                    "hold_tag": "pr-budget-hold", "hold_ruling": ""}
 LIST_LIMIT = 300  # plain configuration: most PRs one budget count reads; a full page refuses
+STATIC_MARKER = "static-ok"  # the pre-push hook accepts static-ok/<sha> like targeted-ok/<sha>
 WATCH_TIMEOUT_S = 120  # plain configuration: seconds the work-owed report refresh may run
 
 
@@ -272,6 +273,8 @@ def source_tests(base, branch, tests_dir, cap=40):
 
 
 def ensure_tests(args, cfg, base, head):
+    if cfg.get("review_first"):
+        return static_checks(cfg, base, head)
     common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
     for kind in cfg["marker_dirs"]:
         if os.path.exists(os.path.join(common, kind, head)):
@@ -343,6 +346,43 @@ def hold_queue_line(cfg, qid, branch, reason):
         run(tool("COLLECT_WATCH") + ["--report"], timeout=WATCH_TIMEOUT_S)
     except (Stop, OSError, subprocess.SubprocessError) as e:
         print("collect-to-pr: warning: work-owed report refresh failed: %s" % str(e).splitlines()[0], file=sys.stderr)
+
+
+def static_checks(cfg, base, head):
+    """Under review_first: mypy --strict on the changed src_roots Python files instead of any test, then static-ok/<head>.
+
+    mypy comes from the first .venv (this worktree's, then the main checkout's) that has it and checks against the first .venv's packages."""
+    note = "review first: tests wait for a clean verdict"
+    common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    mark = os.path.join(common, STATIC_MARKER, head)
+    if os.path.exists(mark):
+        return "%s; %s marker exists for %s" % (note, STATIC_MARKER, head[:7])
+    top = git("rev-parse", "--show-toplevel")
+    label = top
+    roots = tuple(r.rstrip("/") + "/" for r in cfg.get("src_roots") or ())
+    files = [f for f in git("diff", "-z", "--name-only", "%s...%s" % (base, head)).split("\0")
+             if f.endswith(".py") and f.startswith(roots) and os.path.exists(os.path.join(top, f))]
+    venvs = [os.path.join(d, ".venv", "bin", "python") for d in (git("rev-parse", "--show-toplevel"), os.path.dirname(common))]
+    py = next((v for v in venvs if os.path.exists(v)
+               and subprocess.run([v, "-c", "import mypy"], capture_output=True).returncode == 0), None)
+    target = next((v for v in venvs if os.path.exists(v)), py)
+    if files and py:
+        cmd = [py, "-m", "mypy", "--strict"] + (["--python-executable", target] if target != py else []) + files
+        if DRY:
+            print("[dry-run] %s  (on %s)" % (" ".join(shlex.quote(c) for c in cmd), label))
+            return "%s; dry run, mypy --strict on %d file(s)" % (note, len(files))
+        p = subprocess.run(cmd, capture_output=True, text=True, cwd=top)
+        if p.returncode:
+            raise Stop("mypy --strict failed on %s:\n%s" % (label, (p.stdout + p.stderr)[-1500:]), 4)
+        done = "mypy --strict passed on %d file(s)" % len(files)
+    else:
+        done = "mypy skipped: no .venv with mypy in %s" % " or ".join(venvs) if files else "no changed source Python file for mypy"
+    if DRY:
+        return "%s; dry run, %s" % (note, done)
+    os.makedirs(os.path.dirname(mark), exist_ok=True)
+    with open(mark, "w") as f:
+        f.write("%s on %s\n" % (done, label))
+    return "%s; %s" % (note, done)
 
 
 def check_pr_budget(args, cfg, gh, base, head, is_wave):

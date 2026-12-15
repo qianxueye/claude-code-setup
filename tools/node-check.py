@@ -25,9 +25,12 @@ MAX_LOAD = {LOCAL_NODE: float(os.cpu_count() or 1)}
 SLOTS = {LOCAL_NODE: 1}
 REMOTE_SLOTS = 3
 BUSY_RC = 75
+WITHDRAWN_RC = 79  # a test run past max_test_seconds; callers do not retry it
+CONFIG_PATH = os.path.join(TOOLS, "node-check.json")
+MAX_TEST_SECONDS = 600  # plain configuration: node-check.json max_test_seconds (null: no cap)
 WT_IDLE_HOURS = 12
 WT_MIN_FREE_GB = 100
-RUNNER_MARK_RE = re.compile(r"NC-RUNNER (exit|stalled|lost-stdin)(?: (\d+))?\s*$")
+RUNNER_MARK_RE = re.compile(r"NC-RUNNER (exit|stalled|lost-stdin|withdrawn)(?: (\d+))?\s*$")
 JUNIT_MARK_RE = re.compile(r"NC-PYTEST tests=(\d+) failures=(\d+) errors=(\d+) skipped=(\d+)\s*$")
 JUNIT_SUM = r'''import sys, xml.etree.ElementTree as E
 try:
@@ -54,7 +57,10 @@ pfail = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pfail)
 
 RUNNER = r'''import os, select, signal, subprocess, sys, time
-stall, cmd = int(sys.argv[1]), sys.argv[2:]
+stall, cmd, wall = int(sys.argv[1]), sys.argv[2:], 0
+if cmd[:1] == ["--wall"]:
+    wall, cmd = int(cmd[1]), cmd[2:]
+began = time.time()
 p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
 def secs(t):
     d, _, t = t.rpartition("-")
@@ -125,6 +131,9 @@ while True:
     if now - last_act > stall:
         print("\nnode-check: stalled: no output and no CPU for %d s\nNC-RUNNER stalled" % stall, flush=True)
         stop(124)
+    if wall and now - began > wall:
+        print("\nnode-check: withdrawn: wall time over %d s\nNC-RUNNER withdrawn" % wall, flush=True)
+        stop(79)
 code = p.wait()
 code = code if code >= 0 else 128 - code
 print("\nNC-RUNNER exit %d" % code, flush=True)
@@ -665,14 +674,26 @@ def script_test(kind, args):
             "npx playwright test %s\n" % strip)
 
 
-def run_remote(host, home, wdir, body, stall_sec, log, label):
+def max_test_seconds():
+    """Wall-time cap of a test run from node-check.json (MAX_TEST_SECONDS when absent); 0 means no cap."""
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            v = json.load(f).get("max_test_seconds", MAX_TEST_SECONDS)
+    except FileNotFoundError:
+        v = MAX_TEST_SECONDS
+    if v is not None and (not isinstance(v, int) or isinstance(v, bool) or v <= 0):
+        fail("%s: max_test_seconds must be a positive integer or null" % CONFIG_PATH, 2)
+    return v or 0
+
+
+def run_remote(host, home, wdir, body, stall_sec, log, label, wall_sec=0):
     rid = "%s-%d" % (time.strftime("%H%M%S"), os.getpid())
     rdir = "%s/%s/run/%s" % (home, nc_name(host), rid)
     files = [("run.sh", (prelude(host, home, wdir) + body).encode(), 0o755), ("nc_run.py", RUNNER.encode(), 0o644)]
     r = run(host, "mkdir -p %s && tar -xf - -C %s" % ((shlex.quote(rdir),) * 2), cl.tar_bytes(files), timeout=60)
     if r.returncode:
         fail("cannot ship the run script: " + cl.ssh_err(r), 3)
-    cmd = "python3 %s/nc_run.py %d bash %s/run.sh; rc=$?; rm -rf %s; exit $rc" % (rdir, stall_sec, rdir, shlex.quote(rdir))
+    cmd = "python3 %s/nc_run.py %d --wall %d bash %s/run.sh; rc=$?; rm -rf %s; exit $rc" % (rdir, stall_sec, wall_sec, rdir, shlex.quote(rdir))
     p = subprocess.Popen(argv(host, cmd), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     tail, info = [], {"marker": None, "summary": None, "junit": None}
     try:
@@ -701,7 +722,7 @@ def run_remote(host, home, wdir, body, stall_sec, log, label):
             pass
         rc = p.wait()
     info["ssh_rc"] = rc
-    info["stall_sec"] = stall_sec
+    info["stall_sec"], info["wall_sec"] = stall_sec, wall_sec
     return rc, tail, info
 
 
@@ -740,6 +761,8 @@ def verdict(kind, info):
         return "STALLED", "stalled: no output and no CPU for %d s" % info.get("stall_sec", 0)
     if what == "lost-stdin":
         return "ERROR", "runner lost its control connection and stopped the check"
+    if what == "withdrawn":
+        return "WITHDRAWN", "wall time over %d s; withdrawn, not retried" % info.get("wall_sec", 0)
     summary = info["summary"]
     junit, ends = info.get("junit"), info.get("pg_ends")
     if kind == "pytest" and code == 1 and junit and info.get("harness_fix") and junit[1] + junit[2] == len(ends or []) and harness_only(ends):
@@ -828,6 +851,8 @@ def record_targeted(common_dir, sha, key, status, summary):
     fdir = os.path.join(common_dir, "targeted-fail", sha)
     fpath = os.path.join(fdir, key)
     # A run stopped with no failure in its summary is unverified, not red.
+    if status == "WITHDRAWN":
+        return ["targeted-pass: not recorded for %s, group %s withdrawn past the wall-time cap (unverified, not red)" % (sha, key)]
     if status in ("STALLED", "TIMEOUT") and not re.search(r"\b\d+ (failed|errors?)\b", summary or ""):
         return ["targeted-pass: not recorded for %s, group %s %s with no failure (unverified, not red)"
                 % (sha, key, "stalled" if status == "STALLED" else "timed out")]
@@ -858,11 +883,11 @@ def main():
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--worktree", default=os.getcwd())
     common.add_argument("--node", help="force one node")
-    common.add_argument("--timeout", type=int, default=None, help="refused: no check is stopped by elapsed time")
+    common.add_argument("--timeout", type=int, default=None, help="refused: the only elapsed-time stop is max_test_seconds in node-check.json")
     common.add_argument("--stall-sec", type=int, default=1800, help="stop a check only after this many seconds with no output and no CPU in its process tree")
     common.add_argument("--wait", type=int, default=900, help="seconds to wait for a free node")
     common.add_argument("--log", help="log file on this Mac")
-    ap = argparse.ArgumentParser(description=__doc__, epilog="No check is stopped by elapsed time; one is stopped only after --stall-sec (default 1800) seconds with no output and no CPU in its process tree.")
+    ap = argparse.ArgumentParser(description=__doc__, epilog="A test run is withdrawn after max_test_seconds (node-check.json, default 600) of wall time; any check is stopped after --stall-sec (default 1800) seconds with no output and no CPU in its process tree.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     pf = sub.add_parser("preflight", parents=[common], help="push-phase preflight (cheap phase on branches without it) on a clean committed HEAD; writes the preflight-ok marker on pass")
     pf.add_argument("--post-merge", choices=("auto", "on", "off"), default="off",
@@ -887,7 +912,7 @@ def main():
             argv_in += ["--project", "chromium"]
     args = ap.parse_args(argv_in)
     if args.cmd in ("preflight", "web", "test") and args.timeout is not None:
-        fail("--timeout is refused: no check is stopped by elapsed time; next: drop it, a stuck check is stopped by --stall-sec", 2)
+        fail("--timeout is refused; the only elapsed-time stop is max_test_seconds in node-check.json; next: drop it, a stuck check is stopped by --stall-sec", 2)
     if args.cmd in ("preflight", "web", "test") and args.stall_sec <= 0:
         fail("--stall-sec must be positive", 2)
     hosts = load_all_hosts()
@@ -931,6 +956,7 @@ def main():
         rest = [a for a in args.args if a != "--"] if args.args[:1] == ["--"] else args.args
         body, dirty = script_test(args.kind, rest), not args.clean
 
+    wall = max_test_seconds() if args.cmd == "test" else 0
     os.makedirs(LOG_DIR, exist_ok=True)
     log_path = args.log or os.path.join(LOG_DIR, "%s-%s-%s.log" % (time.strftime("%Y%m%d-%H%M%S"), args.cmd, key))
     start = time.time()
@@ -945,7 +971,7 @@ def main():
             log.write("node-check %s on %s worktree %s head %s\n" % (args.cmd, name, top, sha))
             prune_wt(host, name, slot_key(key, slot), log)
             wdir = node_sync(host, home, top, repo, key, dirty, log, slot)
-            rc, tail, info = run_remote(host, home, wdir, body, args.stall_sec, log, args.cmd)
+            rc, tail, info = run_remote(host, home, wdir, body, args.stall_sec, log, args.cmd, wall)
             log.write("[exit %d after %ds]\n" % (rc, time.time() - start))
     finally:
         try:
@@ -992,7 +1018,7 @@ def main():
         print(n)
     sys.stdout.write("".join(shown))
     RUN.save(summary="; ".join([status + (" (%s)" % why if why else "")] + (["pytest: " + info["summary"]] if info["summary"] else [])))
-    return {"PASS": 0, "FAIL": 1, "ERROR": 2, "ENV": 2, "STALLED": 124}[status]
+    return {"PASS": 0, "FAIL": 1, "ERROR": 2, "ENV": 2, "STALLED": 124, "WITHDRAWN": WITHDRAWN_RC}[status]
 
 def entry():
     """Run main() and close the run record with the exit code, also on sys.exit and Ctrl-C."""
