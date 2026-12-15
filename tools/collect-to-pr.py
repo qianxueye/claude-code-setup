@@ -6,7 +6,7 @@ only with the Owner's signature by a security key with a touch (--owner-signatur
 
 A new work PR is refused past the rolling opening budget or under the minimum size (check_pr_budget; config pr_budget); a wave PR only counts.
 
-Exit codes: 2 usage or config, 3 precondition, 4 tests failed, 5 publish failed, 6 after-publish step failed.
+Exit codes: 2 usage or config, 3 precondition, 4 tests failed, 5 publish failed, 6 after-publish step failed, 79 test run withdrawn by node-check (deferred to the gate; nothing published, not retried).
 """
 import argparse
 import base64
@@ -51,6 +51,17 @@ class Stop(Exception):
     def __init__(self, msg, code=3):
         super().__init__(msg)
         self.code = code
+
+
+WITHDRAWN_RC = 79  # node-check.py: a test run withdrawn at max_test_seconds
+
+
+def tests_stop(what, p, node_check=True):
+    """The Stop for a failed test command; node-check's withdrawal is its own code, never a failure or a retry."""
+    tail = (p.stdout + p.stderr)[-1500:]
+    if node_check and p.returncode == WITHDRAWN_RC:
+        return Stop("%s withdrawn by node-check at its time limit: not verified here, deferred to the gate, not retried; nothing published\n%s" % (what, tail), WITHDRAWN_RC)
+    return Stop("%s failed:\n%s" % (what, tail), 4)
 
 
 def tool(name):
@@ -293,7 +304,7 @@ def ensure_tests(args, cfg, base, head):
         return "dry run, %d file(s)" % len(files)
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode:
-        raise Stop("tests failed:\n" + (p.stdout + p.stderr)[-1500:], 4)
+        raise tests_stop("tests", p, not local)
     return "passed, %d file(s)" % len(files)
 
 

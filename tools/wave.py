@@ -743,6 +743,14 @@ def integrate(w, order, facts, parents):
     return head, heads, stacked, rows, heads_note, log
 
 
+def review_first(w):
+    """The wave repository's review_first flag from the collect-to-pr config; unreadable config counts as off."""
+    try:
+        return bool(_module("collect_to_pr_for_wave", os.path.join(HERE, "collect-to-pr.py")).load_config(CFG["repo_key"]).get("review_first"))
+    except (OSError, ValueError, AttributeError, SyntaxError):
+        return False
+
+
 def cmd_close(a):
     w = load(a.wave)
     if w.get("state") not in ("open", "closed"):
@@ -820,6 +828,10 @@ def cmd_close(a):
             print("  %-40s %s; owed under the normal rule from now" % (m["branch"], m["reason"]))
     print("integration %s at %s; heads check: %s" % (w["integration"]["ref"], head[:10], heads_note or "one head"))
     print("next: collect-to-pr.py --wave %s" % w["id"])
+    if getattr(a, "verify", False) and not a.no_verify:
+        return verify(a.wave)
+    if review_first(w):
+        print("wave: no local verify; tests wait for the PR's clean review verdict: --verify forces one")
     return 0
 
 
@@ -1033,6 +1045,7 @@ def main(argv=None):
     p.add_argument("--dry-run", action="store_true", help="simulate merges with merge-tree; no worktree, branch or ref changes")
     p.add_argument("--force", action="store_true", help="close before the deadline with runs still going (they are left out)")
     p.add_argument("--no-verify", action="store_true")
+    p.add_argument("--verify", action="store_true", help="run the full verify after close even where review_first defers tests")
     p.set_defaults(fn=cmd_close)
     p = sub.add_parser("verify", help="Run the verify command (or --delta: only the last failures) on the integration head.")
     p.add_argument("wave")

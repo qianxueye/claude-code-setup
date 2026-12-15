@@ -120,7 +120,6 @@ RED_FILES = ("verify.rc", "green.xml", "red.xml", "green.log", "red.log", "base.
 # Pathspecs of the test files whose hunks the base copy gets, besides the files of the red_test node ids.
 TEST_PATHSPECS = (":(glob)**/test_*.py", ":(glob)**/*_test.py", ":(glob)**/conftest.py", ":(glob)**/tests/**", ":(glob)**/test/**")
 CHECK_REASONS = ("green", "red", "report")
-PYTEST_RE = re.compile(r"\bpytest\b")
 REPORT_KEYS = ("changed", "red", "green", "pins_to_rerecord", "not_done")
 REPORT_SHAPE = ('{"changed": [{"file": str, "line": int, "reason": str}], "red": [{"test": str, "base_outcome": str, "evidence_line": str}], '
                 '"green": {"cmd": str, "passed": int, "failed": int}, "pins_to_rerecord": [str], "not_done": [str]}')
@@ -159,6 +158,20 @@ def load_config(path: str = CONFIG_PATH) -> Dict[str, Any]:
     if not os.path.isabs(cfg["state_dir"]):
         cfg["state_dir"] = os.path.join(os.path.dirname(os.path.abspath(path)), cfg["state_dir"])
     return cfg
+
+
+def static_verify_refusal(cfg: Dict[str, Any], repo: Any, cmd: str) -> Optional[str]:
+    """Why a review_first verify_cmd is not the repository's configured static acceptance, or None; repos.<repo>.static_verify_cmds lists the allowed command prefixes."""
+    prefixes = tuple(((cfg.get("repos") or {}).get(repo) or {}).get("static_verify_cmds") or ())
+    if not prefixes:
+        return "rdispatch.json repos.%s.static_verify_cmds lists no static acceptance command" % repo
+    cmd = re.sub(r"\$\(git merge-base [^()]*\)", "", cmd)
+    if re.search(r"[;|`\n]|\$\(|(?<!&)&(?!&)", cmd):
+        return "it chains commands with ; | & a pipe, a newline or a substitution"
+    for seg in (s.strip().lstrip("(").rstrip(")").strip() for s in cmd.split("&&")):
+        if seg and not seg.startswith("cd ") and not seg.startswith(prefixes):
+            return "`%s` is not one of the configured static commands" % seg[:80]
+    return None
 
 
 def review_first(cfg: Dict[str, Any], repo: Any) -> bool:
@@ -533,9 +546,10 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
         raise Refuse("spec.repo is required (rdispatch.json sets no default_repo)")
     out["effective_level"] = level
     out["review_first"] = review_first(cfg, out["repo"])
-    if out["review_first"] and (PYTEST_RE.search(spec["verify_cmd"]) or spec.get("red_test")):
-        raise Refuse("spec.%s runs pytest; tests wait for the head's clean review verdict; verify with mypy --strict and the repository's static checks"
-                     % ("verify_cmd" if PYTEST_RE.search(spec["verify_cmd"]) else "red_test"))
+    if out["review_first"]:
+        why = "spec.red_test is a test" if spec.get("red_test") else static_verify_refusal(cfg, out["repo"], spec["verify_cmd"])
+        if why:
+            raise Refuse("spec.verify_cmd must be a static check before the head's clean review verdict: %s" % why)
     if "fallback_provider" in spec:
         fb = spec["fallback_provider"]
         if not (cfg["providers"].get(spec.get("provider") or "") or {}).get("rungs"):
@@ -1124,8 +1138,8 @@ def task_body(spec: Dict[str, Any], att: Dict[str, Any], context: List[str]) -> 
     L += ["## Acceptance",
           "After you exit, the dispatcher runs this command in your checkout, outside your sandbox, and accepts the change only on exit code 0:",
           "`%s`" % spec["verify_cmd"],
-          *(["Do not run pytest or any test suite: tests run only after the pushed head's review passes. Check with mypy --strict on "
-             "the changed files and the repository's static checks."]
+          *(["Do not run pytest or any test suite: tests run only after the pushed head's review passes."
+             + (" Check with mypy --strict on the changed files and the repository's static checks." if spec.get("run_checks", True) else "")]
             if spec.get("review_first") else []),
           *(["Run it yourself before you finish. Do not weaken tests or checks to make it pass unless a step says so."] if spec.get("run_checks", True) else
             ["Run no tests and no checks: no test suites, linters or structure checks, even where the repository's own instructions ask for them. "

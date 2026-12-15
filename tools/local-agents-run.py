@@ -460,14 +460,30 @@ You may also change any test file, and a source file the fix strictly needs (the
    - Regression test: `<<FILL: test id>>` asserts <<FILL: the exact value>>.{red}
 
 ## Checks
-- Repository with `review_first` in its rdispatch.json: do not run pytest or any test suite; check with `mypy --strict` on the changed files and the repository's static checks. Tests run only after the pushed head's review passes.
-- Other repositories: `<<FILL: red proof on the unchanged code, then the added or changed tests by node id; for a held or draft PR also select_related_tests.py --base origin/main --head HEAD --run once at the end; never whole directories>>`
-- Run only the tests this task adds or changes and the test files named above. Do not sweep every importer of a changed module (no `rg -l ... | xargs pytest` over a core module); the land step runs that selection in parallel on the build nodes.
-- Hash pins (sha256 fingerprints, prompt byte hashes, identity pins, generated manifests): do not compute, recompute or edit them, and do not rerun pin tests to read new values. Leave those tests red and list them in the final message under `pins to re-record`; the land step re-records each pin once, after the last code change and the last main merge.
+{checks}- Hash pins (sha256 fingerprints, prompt byte hashes, identity pins, generated manifests): do not compute, recompute or edit them, and do not rerun pin tests to read new values. Leave those tests red and list them in the final message under `pins to re-record`; the land step re-records each pin once, after the last code change and the last main merge.
 
 ## Output
 Extra files, if any, go under `{outdir}/`.
 """
+
+CHECKS_REVIEW_FIRST = (
+    "- Do not run pytest or any test suite; check with `mypy --strict` on the changed files and the repository's static checks. "
+    "Tests run only after the pushed head's review passes.\n")
+CHECKS_TESTS = (
+    "- `<<FILL: red proof on the unchanged code, then the added or changed tests by node id; for a held or draft PR also select_related_tests.py --base origin/main --head HEAD --run once at the end; never whole directories>>`\n"
+    "- Run only the tests this task adds or changes and the test files named above. Do not sweep every importer of a changed module (no `rg -l ... | xargs pytest` over a core module); the land step runs that selection in parallel on the build nodes.\n"
+)
+
+
+def repo_review_first(repo: str) -> bool:
+    """repos.<repo>.review_first of rdispatch.json; an absent or unreadable file counts as off."""
+    path = os.environ.get("RDISPATCH_CONFIG") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "rdispatch.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return bool((((json.load(f).get("repos") or {}).get(repo)) or {}).get("review_first"))
+    except (OSError, ValueError, AttributeError):
+        return False
+
 
 TEMPLATE_TRIAGE = """# Task: <<FILL: what to inventory>> (read-only)
 
@@ -519,9 +535,11 @@ def cmd_new(a: argparse.Namespace) -> None:
     real_home = os.path.realpath(cfg["home"])
     red = ("\n   - Show the test failing on the unchanged code first (red proof), then passing."
            if a.repo == "mobile" else "")
+    rf = repo_review_first(a.repo)
     tpl = TEMPLATE_TRIAGE if a.kind == "triage" else TEMPLATE_FIX
     text = tpl.format(date=datetime.date.today().isoformat(), inputs=os.path.join(real_home, a.task + "-inputs"),
-                      outdir=os.path.join(real_home, a.task), red=red)
+                      outdir=os.path.join(real_home, a.task), red="" if rf else red,
+                      checks=CHECKS_REVIEW_FIRST if rf else CHECKS_TESTS)
     rec_mod.task_put(con, rid, text, rec_mod.default_actor(), "local-agents-run new", path=tfile, repo=a.repo, task=a.task)
     if generic:
         os.makedirs(tdir, exist_ok=True)
