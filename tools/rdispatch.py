@@ -92,6 +92,8 @@ DEFAULT_CONFIG = {
     "cheap_verify_first": {"enabled": False, "repos": [], "max_seconds": 300, "cmd": ""},
     "refuse_added_tests": {"enabled": False},
     "env_verify": [],
+    # Plain configuration: signs that a failed verify selected no test, an exit code or a regex matched from the start of each log line.
+    "verify_no_tests": [5, r"^collected 0 items\s*$", r"^=* ?no tests ran in [\d.]+s", r"^\s*No test files found"],
     "packages": {"refactor": {"min_difficulty": 4, "require_steps": True}, "slim": {"min_difficulty": 3, "require_steps": True}},
     "providers": {"codex": {"nodes": []}, "deepseek": {"enabled": False, "peak_utc": {"weekdays": [0, 1, 2, 3, 4],
                                                                                         "ranges": ["01:00-04:00", "06:00-10:00"]}}},
@@ -154,6 +156,9 @@ def load_config(path: str = CONFIG_PATH) -> Dict[str, Any]:
         else:
             cfg[k] = v
     cfg["limits"] = dict(LIMITS, **(cfg.get("limits") or {}))
+    signs = cfg["verify_no_tests"]
+    if not isinstance(signs, list) or not all(isinstance(x, int) and not isinstance(x, bool) or isinstance(x, str) and valid_regex(x) for x in signs):
+        raise ValueError("rdispatch.json verify_no_tests: a list of exit codes and regex strings")
     cfg["state_dir"] = os.path.expanduser(cfg["state_dir"])
     if not os.path.isabs(cfg["state_dir"]):
         cfg["state_dir"] = os.path.join(os.path.dirname(os.path.abspath(path)), cfg["state_dir"])
@@ -658,8 +663,12 @@ def verify_script(spec: Dict[str, Any], cfg: Dict[str, Any], base_sha: str) -> s
         first = ('C="$TMPDIR/rdispatch-cheap.log"; ( %s ) > "$C" 2>&1 || { echo "cheap phase failed: %s"; tail -n 40 "$C"; exit 1; }\n'
                  % (cv["cmd"], cv["cmd"].replace('"', "'")))
     ext = change_checks(spec, cfg, base_sha)
+    # The run's $TMPDIR is too deep for a Unix socket (AF_UNIX cap ~103 bytes), so verify_cmd gets a short one in the user's group (macOS /tmp gives wheel).
+    # The trap path is expanded when set and verify_cmd runs in a nested subshell, so its own variables never reach the cleanup.
+    vc = ('(\n_rdv_tmp=$(mktemp -d /tmp/rdv.XXXXXX) && { chgrp "$(id -g)" "$_rdv_tmp"; export TMPDIR="$_rdv_tmp"; '
+          'trap "rm -rf \'$_rdv_tmp\'" EXIT; }\n(\n%s\n)\n)') % spec["verify_cmd"]
     # a subshell keeps verify_cmd's cd, exec or exit 0 from skipping the change checks, which run from the checkout root
-    body = '(\n%s%s\n)\nrc=$?; [ "$rc" = 0 ] || exit "$rc"\n%s' % (first, spec["verify_cmd"], ext) if ext else first + spec["verify_cmd"]
+    body = '(\n%s%s\n)\nrc=$?; [ "$rc" = 0 ] || exit "$rc"\n%s' % (first, vc, ext) if ext else first + vc
     if not spec.get("red_test"):
         return body
     q = shlex.quote
@@ -934,6 +943,24 @@ def paths_overlap(a: List[str], b: List[str]) -> List[str]:
 
 ERR_RE = re.compile(r"(FAILED|ERROR|Error|error:|AssertionError|assert |Traceback|^E\s{2,}|failed|Exception)")
 PYTEST_FINAL_RE = re.compile(r"^=* ?\d+ (failed|passed|errors?|skipped|deselected|xfailed|xpassed|warnings?)\b.* in [\d.]+s\b")
+
+
+def valid_regex(rx: str) -> bool:
+    try:
+        re.compile(rx)
+        return True
+    except re.error:
+        return False
+
+
+def no_tests_sign(signs: List[Any], rc: int, log: str) -> str:
+    """The first verify_no_tests sign a failed verify shows (its exit code or the log line a regex matches from its start), else ""."""
+    lines = log.splitlines()
+    for x in signs:
+        hit = next((ln.strip()[:200] or x for ln in lines if re.match(x, ln)), "") if isinstance(x, str) else "exit code %d" % rc if rc == x else ""
+        if hit:
+            return hit
+    return ""
 
 
 def env_failure(log: str, rules: List[Dict[str, str]]) -> str:
@@ -1762,6 +1789,7 @@ class Dispatcher:
                 context: List[str], start: float, seed0: Optional[bytes] = None) -> Dict[str, Any]:
         did = st["id"]
         hint, n, rungs, checks = "", 0, 0, 0
+        hints: Dict[str, str] = {}  # newest refusal per reason; all of them reach the next attempt
         reuse: Optional[str] = None  # task name whose launch started no run; its record is reused, not left open
         i = 0
         last: Dict[str, Any] = {}
@@ -1793,6 +1821,8 @@ class Dispatcher:
                 last = res
                 if res["outcome"] == "infra" and res["reason"] == "verify_env":  # another node or model meets the same environment
                     return self.final(st, "handback", "verify_env: %s" % res["detail"], start, res)
+                if res.get("reason") == "verify_no_tests":  # a spec fault: no repair or other model makes verify select a test
+                    return self.final(st, "handback", "verify selected no tests (spec fault): %s" % res["detail"], start, res)
                 if res["outcome"] == "infra":
                     infra += 1
                     n_left = self.lim["infra_retries"] - infra
@@ -1834,7 +1864,8 @@ class Dispatcher:
                         repairs += 1
                         seed, error, kind = res["patch_bytes"], res["error"], "verify"
                         continue
-                hint = negative_hint(rung["model"], res["reason"], res.get("detail", ""), self.lim["hint_chars"])
+                hints[res["reason"]] = negative_hint(rung["model"], res["reason"], res.get("detail", ""), self.lim["error_chars"])
+                hint = "\n".join(hints.values())
                 break
             if not lateral:
                 i = self.next_level(ladder, i)
@@ -1972,6 +2003,10 @@ class Dispatcher:
                 raise InfraError("gate", res["node"], "verify did not run (gate missed or verify-rc unreadable); patch kept in unverified.patch")
             red = self.red_check(prov, h, spec, res) if spec.get("red_test") else None
             if rc != 0 and not (red and red["verify_rc"] == "0"):
+                sign = no_tests_sign(self.cfg.get("verify_no_tests") or [], rc, vlog)
+                if sign:
+                    res.update(outcome="fail", reason="verify_no_tests", detail=sign, error=compress_error(vlog, self.lim["error_chars"]))
+                    return self.close_fail(prov, h, res, patch, logdir, t0)
                 rules = self.cfg.get("env_verify") or []
                 env = env_failure(vlog, rules) if rc == 1 and not set(check["files"]) & {r["file"] for r in rules} else ""
                 if env:
