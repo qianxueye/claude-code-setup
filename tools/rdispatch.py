@@ -92,6 +92,7 @@ DEFAULT_CONFIG = {
     "cheap_verify_first": {"enabled": False, "repos": [], "max_seconds": 300, "cmd": ""},
     "refuse_added_tests": {"enabled": False},
     "env_verify": [],
+    "verify_cmd_flags": [],
     "packages": {"refactor": {"min_difficulty": 4, "require_steps": True}, "slim": {"min_difficulty": 3, "require_steps": True}},
     "providers": {"codex": {"nodes": []}, "deepseek": {"enabled": False, "peak_utc": {"weekdays": [0, 1, 2, 3, 4],
                                                                                         "ranges": ["01:00-04:00", "06:00-10:00"]}}},
@@ -423,6 +424,47 @@ def design_record_gap(rid: str) -> str:
     return ""
 
 
+def _shell_words(cmd: str) -> List[str]:
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|()<>\n")
+    lex.whitespace, lex.whitespace_split, lex.commenters = " \t\r", True, ""
+    return list(lex)
+
+
+def add_script_flag(cmd: str, script: str, flag: str) -> str:
+    """Return cmd with flag after each invocation of script whose command lacks it; text is inserted, never re-quoted.
+    Raises Refuse when an insertion cannot be placed so that the shell words come out as intended."""
+    try:
+        words = _shell_words(cmd)
+    except ValueError:
+        return cmd
+    for _ in range(len(words)):
+        seg: List[int] = []
+        need = None
+        for i, w in enumerate(words + [";"]):
+            if w and set(w) <= set(";&|()\n"):
+                if need is None:
+                    need = next((j for j in seg if words[j] == script or words[j].endswith("/" + script)), None) \
+                        if not any(words[j] == flag or words[j].startswith(flag + "=") for j in seg) else None
+                seg = []
+            else:
+                seg.append(i)
+        if need is None:
+            return cmd
+        want = words[:need + 1] + [flag] + words[need + 1:]
+        for m in re.finditer(re.escape(script), cmd):
+            at = m.end() + (1 if cmd[m.end():m.end() + 1] in ("'", '"') else 0)
+            new = cmd[:at] + " " + flag + cmd[at:]
+            try:
+                if _shell_words(new) == want:
+                    cmd, words = new, want
+                    break
+            except ValueError:
+                continue
+        else:
+            raise Refuse("verify_cmd runs %s without %s; add the flag yourself" % (script, flag))
+    return cmd
+
+
 def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(spec, dict):
         raise Refuse("spec must be one JSON object on stdin")
@@ -437,6 +479,11 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     for k in ("base", "wave"):
         if k in spec and (not isinstance(spec[k], str) or not spec[k].strip()):
             raise Refuse("spec.%s must be a non-empty string" % k)
+    for rule in cfg.get("verify_cmd_flags") or []:
+        fixed = add_script_flag(spec["verify_cmd"], rule["script"], rule["flag"])
+        if fixed != spec["verify_cmd"]:
+            spec["verify_cmd"] = fixed
+            print("rdispatch: verify_cmd runs %s without %s; appended it" % (rule["script"], rule["flag"]))
     n = goal_sentences(spec["goal"])
     if n > cfg["limits"]["goal_sentences"]:
         raise Refuse("spec.goal has %d sentences, more than %d; state the goal in one sentence and put the rest in spec.steps"
