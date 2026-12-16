@@ -12,6 +12,7 @@ import argparse
 import base64
 import contextlib
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -291,6 +292,11 @@ def source_tests(base, branch, tests_dir, cap=40):
 def ensure_tests(args, cfg, base, head):
     if cfg.get("review_first"):
         return static_checks(cfg, base, head)
+    if args.tests != ["auto"]:
+        top = git("rev-parse", "--show-toplevel")
+        absent = [f for f in args.tests if not os.path.exists(os.path.join(top, f.split("::")[0]))]
+        if absent:
+            raise Stop("--tests names path(s) absent in the worktree: %s" % " ".join(absent), 2)
     common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
     for kind in cfg["marker_dirs"]:
         if os.path.exists(os.path.join(common, kind, head)):
@@ -518,6 +524,27 @@ def main():
         return e.code
 
 
+def identity_note(cfg, base, head, top=None):
+    """One report line when head touches a configured identity path and no commit carries the configured trailer, else None."""
+    ic = cfg.get("identity_note")
+    if not ic:
+        return None
+    cwd = top or git("rev-parse", "--show-toplevel")
+    names = [n for n in subprocess.run(["git", "diff", "--name-only", "%s...%s" % (base, head)], capture_output=True, text=True, cwd=cwd).stdout.split("\n") if n]
+    hit = [n for n in names if n.startswith(tuple(ic.get("path_prefixes") or ()))]
+    mod = os.path.join(cwd, ic["module"]) if ic.get("module") else ""
+    if mod and os.path.exists(mod):
+        spec = importlib.util.spec_from_file_location("identity_paths", mod)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        hit += [n for n in names if n not in hit and getattr(m, ic["function"])([n])]
+    trailers = subprocess.run(["git", "log", "--format=%%(trailers:key=%s,valueonly)" % ic["trailer"], "%s..%s" % (base, head)],
+                              capture_output=True, text=True, cwd=cwd).stdout.strip()
+    if not hit or trailers:
+        return None
+    return "%s: this change touches identity paths (%s); the batch gate needs a %s trailer if it alters them" % (ic["trailer"], ", ".join(hit[:3]), ic["trailer"])
+
+
 def publish(args):
     cfg = load_config(args.repo)
     body_text = getattr(args, "body_text", None)
@@ -539,7 +566,7 @@ def publish(args):
             owner = (info.get("headRepositoryOwner") or {}).get("login", "unknown")
             raise Stop("PR #%d head lives in another repository (%s); publish to it directly" % (args.into_pr, owner))
         pr_branch, base_name = info["headRefName"], info["baseRefName"]
-        git("fetch", "origin", pr_branch, base_name, net=True)
+        git("fetch", "origin", *dict.fromkeys([pr_branch, base_name, cfg["default_base"]]), net=True)
         pr_head = git("rev-parse", "origin/" + pr_branch)
     else:
         base_name = args.base or cfg["default_base"]
@@ -600,6 +627,13 @@ def publish(args):
             else:
                 raise Stop("could not read the PR number from gh output: %s" % out, 5)
     args.published = num
+    if not DRY:
+        try:
+            line = identity_note(cfg, "origin/" + cfg["default_base"], head)
+            if line:
+                print("collect-to-pr: " + line)
+        except Exception as e:
+            print("collect-to-pr: identity check skipped: %s" % e, file=sys.stderr)
     if used and not DRY:
         log_exception(args.branch, used[0], used[1])
     failed = []

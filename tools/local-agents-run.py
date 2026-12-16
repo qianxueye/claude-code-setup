@@ -4215,7 +4215,7 @@ def main() -> None:
 
     p = add("inputs", "Dump issues and in-flight PR file lists into codex-local/<task>-inputs/ (Codex cannot reach GitHub).")
     p.add_argument("--issue", nargs="+", type=int, help="issue numbers -> <N>.json (body and comments)")
-    p.add_argument("--pr-files", nargs="+", type=int, help="PR numbers -> inflight-pr-files.txt as '#<pr> <path>'")
+    p.add_argument("--pr-files", nargs="+", action="extend", type=int, help="PR numbers -> inflight-pr-files.txt as '#<pr> <path>'")
     p.set_defaults(fn=cmd_inputs)
 
     p = sub.add_parser("static-checks", help="List or run a repository's static structure checks.")

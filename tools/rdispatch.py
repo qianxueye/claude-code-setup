@@ -92,6 +92,7 @@ DEFAULT_CONFIG = {
     "cheap_verify_first": {"enabled": False, "repos": [], "max_seconds": 300, "cmd": ""},
     "refuse_added_tests": {"enabled": False},
     "env_verify": [],
+    "verify_cmd_flags": [],
     "packages": {"refactor": {"min_difficulty": 4, "require_steps": True}, "slim": {"min_difficulty": 3, "require_steps": True}},
     "providers": {"codex": {"nodes": []}, "deepseek": {"enabled": False, "peak_utc": {"weekdays": [0, 1, 2, 3, 4],
                                                                                         "ranges": ["01:00-04:00", "06:00-10:00"]}}},
@@ -437,6 +438,11 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     for k in ("base", "wave"):
         if k in spec and (not isinstance(spec[k], str) or not spec[k].strip()):
             raise Refuse("spec.%s must be a non-empty string" % k)
+    for rule in cfg.get("verify_cmd_flags") or []:
+        fixed = re.sub(r"(%s)(?![\w.-])(?![^;&|\n]*%s)" % (re.escape(rule["script"]), re.escape(rule["flag"])), r"\1 " + rule["flag"], spec["verify_cmd"])
+        if fixed != spec["verify_cmd"]:
+            spec["verify_cmd"] = fixed
+            print("rdispatch: verify_cmd runs %s without %s; appended it" % (rule["script"], rule["flag"]))
     n = goal_sentences(spec["goal"])
     if n > cfg["limits"]["goal_sentences"]:
         raise Refuse("spec.goal has %d sentences, more than %d; state the goal in one sentence and put the rest in spec.steps"
