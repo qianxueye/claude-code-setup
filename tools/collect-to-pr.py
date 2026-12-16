@@ -12,7 +12,6 @@ import argparse
 import base64
 import contextlib
 import hashlib
-import importlib.util
 import json
 import os
 import re
@@ -290,13 +289,13 @@ def source_tests(base, branch, tests_dir, cap=40):
 
 
 def ensure_tests(args, cfg, base, head):
-    if cfg.get("review_first"):
-        return static_checks(cfg, base, head)
     if args.tests != ["auto"]:
         top = git("rev-parse", "--show-toplevel")
         absent = [f for f in args.tests if not os.path.exists(os.path.join(top, f.split("::")[0]))]
         if absent:
             raise Stop("--tests names path(s) absent in the worktree: %s" % " ".join(absent), 2)
+    if cfg.get("review_first"):
+        return static_checks(cfg, base, head)
     common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
     for kind in cfg["marker_dirs"]:
         if os.path.exists(os.path.join(common, kind, head)):
@@ -530,14 +529,20 @@ def identity_note(cfg, base, head, top=None):
     if not ic:
         return None
     cwd = top or git("rev-parse", "--show-toplevel")
-    names = [n for n in subprocess.run(["git", "diff", "--name-only", "%s...%s" % (base, head)], capture_output=True, text=True, cwd=cwd).stdout.split("\n") if n]
+    names = [n for n in subprocess.run(["git", "diff", "--name-only", "-z", "--no-renames", "%s...%s" % (base, head)],
+                                       capture_output=True, text=True, encoding="utf-8", cwd=cwd).stdout.split("\0") if n]
     hit = [n for n in names if n.startswith(tuple(ic.get("path_prefixes") or ()))]
-    mod = os.path.join(cwd, ic["module"]) if ic.get("module") else ""
-    if mod and os.path.exists(mod):
-        spec = importlib.util.spec_from_file_location("identity_paths", mod)
-        m = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(m)
-        hit += [n for n in names if n not in hit and getattr(m, ic["function"])([n])]
+    src = None
+    if ic.get("module"):  # a relative module is read from base, never from the branch being published
+        if os.path.isabs(ic["module"]):
+            src = open(ic["module"], encoding="utf-8").read() if os.path.exists(ic["module"]) else None
+        else:
+            p = subprocess.run(["git", "show", "%s:%s" % (base, ic["module"])], capture_output=True, text=True, encoding="utf-8", cwd=cwd)
+            src = p.stdout if p.returncode == 0 else None
+    if src is not None:
+        ns = {"__name__": "identity_paths"}
+        exec(compile(src, ic["module"], "exec"), ns)
+        hit += [n for n in names if n not in hit and ns[ic["function"]]([n])]
     trailers = subprocess.run(["git", "log", "--format=%%(trailers:key=%s,valueonly)" % ic["trailer"], "%s..%s" % (base, head)],
                               capture_output=True, text=True, cwd=cwd).stdout.strip()
     if not hit or trailers:
