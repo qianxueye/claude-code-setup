@@ -64,6 +64,8 @@ STATUS = CONFIG["statuses"]
 BACKLOG, RULING, BLOCKED, READY, IN_PROGRESS = (STATUS[k] for k in ("backlog", "ruling", "blocked", "ready", "in_progress"))
 REVIEW, MERGE, ACCEPTANCE, DEFERRED, DONE = (STATUS[k] for k in ("review", "merge", "acceptance", "deferred", "done"))
 FIELDS = CONFIG["fields"]
+if FIELDS["own"] == FIELDS["note"]:
+    sys.exit(f"board-sync: fields.own and fields.note both name {FIELDS['own']!r}; the owner text would overwrite notes")
 PROJECT = FIELD = NOTE_FIELD = OWN_FIELD = None  # resolved by name in resolve()
 FIELD_DEFS = {}
 OPT = {}
@@ -694,6 +696,12 @@ def load_pr_stages(cards, verdicts):
     STAGES = train_stages(verdicts, conflicting)
 
 
+def removes_batch_card(c, cur):
+    """A merge-queue batch PR card leaves the board; only where a merge-queue source says batch/ branches are its plumbing."""
+    return (TRAIN is not None and c.get("__typename") == "PullRequest" and our_repo(c) and cur not in HUMAN_SET
+            and (c.get("headRefName") or "").startswith("batch/"))
+
+
 def our_repo(content):
     return (content.get("repository") or {}).get("nameWithOwner", f"{OWNER}/{REPO}") == f"{OWNER}/{REPO}"
 
@@ -973,7 +981,7 @@ def drift(queue):
                 labels = {label["name"] for label in request(f"repos/{OWNER}/{REPO}/issues/{c['number']}").get("labels", [])}
                 if not labels & DONE_LABELS:  # triage puts open record issues in done on purpose
                     out["open_done"].append(f"#{c['number']} {c.get('title') or ''}")
-            if our_repo(c) and kind and cur not in HUMAN_SET and (c.get("headRefName") or "").startswith("batch/"):
+            if removes_batch_card(c, cur):
                 out["moves"].append(f"PR #{c['number']} 合并队列批次，将移出看板")
                 continue
             if kind and c.get("state") == "MERGED" and our_repo(c) and cur not in ACTIVE:
@@ -1084,7 +1092,7 @@ def main(issue_candidates=None):
                 on_board.add(c["number"])
             elif c.get("__typename") == "PullRequest":
                 on_board_prs.add(c["number"])
-                if cur not in HUMAN_SET and (c.get("headRefName") or "").startswith("batch/"):
+                if removes_batch_card(c, cur):
                     if not DRY:
                         remove_item(it["id"])
                     changed.append(f"PR #{c['number']} 合并队列批次，移出看板")
