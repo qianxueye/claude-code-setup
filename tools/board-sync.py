@@ -476,8 +476,24 @@ def dispatch_state():
     for rec in reg.values():
         live = rec.get("ended") is None and now - rec.get("at", 0) < 12 * 3600
         # a Codex or remote run names no issue; the hook's resolved target (its queue line's PR or issue) stands in
-        (running if live else ended).update(rec.get("issues") or rec.get("target") or [])
+        (running if live else ended).update(_own_numbers(rec))
     return running, ended - running
+
+
+DISPATCH_HOME = SOURCES.get("dispatch_home_repo") or CONFIG["repo"]  # repository of bare numbers in a shared dispatch registry
+
+
+def _own_numbers(rec):
+    """This repository's numbers of a registry entry: bare numbers count for the entry's repo (default DISPATCH_HOME), owner/name#N for that repo."""
+    home, out = rec.get("repo") or DISPATCH_HOME, set()
+    for t in rec.get("issues") or rec.get("target") or []:
+        if isinstance(t, str):
+            slug, _, n = t.rpartition("#")
+            if slug == CONFIG["repo"] and n.isdigit():
+                out.add(int(n))
+        elif home == CONFIG["repo"]:
+            out.add(t)
+    return out
 
 
 def only(numbers):
@@ -541,7 +557,7 @@ def want(c, current):
         if work_stage(n, t) != current:
             print(f"queue {mark}, card {current} #{n}")
         return current
-    if c["state"] in ("CLOSED", "MERGED"):
+    if c["state"] in ("CLOSED", "MERGED") and our_repo(c):
         return DONE
     if not our_repo(c) or current in HUMAN_SET:
         return current

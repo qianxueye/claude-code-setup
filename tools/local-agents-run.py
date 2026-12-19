@@ -2745,7 +2745,7 @@ HOST_STAMP_S = 15
 SSH_CONNECT_TIMEOUT_S = int(os.environ.get("LOCAL_AGENTS_RUN_SSH_CONNECT_TIMEOUT_S") or 12)  # plain configuration
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=%d" % SSH_CONNECT_TIMEOUT_S, "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
 EXEC_CMD_RE = re.compile(r"^(?:\S*node\s+)?\S*codex\s+exec\s")
-HOST_KEYS = ("ssh", "codex", "stall_watch", "path_prefix", "env", "work_root", "writable_roots", "max_runs", "os", "enabled", "note", "pi")
+HOST_KEYS = ("ssh", "codex", "stall_watch", "path_prefix", "env", "work_root", "writable_roots", "max_runs", "os", "enabled", "note", "pi", "go")
 
 
 def load_hosts() -> Dict[str, Cfg]:
@@ -2785,6 +2785,8 @@ def load_hosts() -> Dict[str, Cfg]:
             h.setdefault("os", "darwin")
             if h["os"] not in ("darwin", "linux"):
                 raise ValueError("%s.os must be darwin or linux" % name)
+            if not isinstance(h.get("go", False), bool):
+                raise ValueError("%s.go must be true or false" % name)
             if not isinstance(h.setdefault("enabled", True), bool):
                 raise ValueError("%s.enabled must be true or false" % name)
             if not isinstance(h.setdefault("note", ""), str):
@@ -3213,6 +3215,10 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
     h = host_cfg(a.host)
     if not h.get("enabled", True):
         die("host %s is disabled; next: set \"enabled\": true in %s, or pick another host" % (a.host, HOSTS_PATH))
+    missing = [f for f in cfg.get("host_needs") or [] if not h.get(f)]
+    if missing:
+        die("host %s lacks %s, which repo %s needs (host_needs in %s); next: use a host with \"%s\": true in %s"
+            % (a.host, ", ".join(missing), a.repo, REGISTRY_PATH, missing[0], HOSTS_PATH))
     if getattr(a, "web", False) and h.get("os") == "linux":
         die("--web needs a darwin build node; next: pick a darwin host, or drop --web")
     wait_until = time.time() + HOST_LOAD_WAIT_S  # one budget for the load and the slot waits
