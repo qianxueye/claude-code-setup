@@ -89,8 +89,15 @@
 - `records.py queue-archive <队列记录 id> [--apply] [--age-hours N]`：把队列记录里超过 `--age-hours`（默认 24，普通配置）没有变化、且没有被 `[wait]` 行指向的 `[done]` 行，原样移到 `<id>-archive` 记录；默认只打印计划，加 `--apply` 才在一个事务里写两条记录。归档记录应写进环境变量 `RECORDS_LIVING_TASKS`（逗号分隔），否则会被当作可关闭的任务。
 - 权限：库目录 0700，数据库和 `-wal`/`-shm` 0600，打开已有的库时也会收紧到这个权限；生成的 Markdown 一律是 0400；从旧版本升级后运行一次 `records.py render`，把内容没变的旧文件也收紧到 0400，`check` 会报告仍能被其他用户读取的生成文件。`backup` 先写临时文件并校验，目标已存在时拒绝，不会覆盖。`--dry-run` 和不带 `--apply` 的命令以只读方式打开库，不建库也不迁移。
 
+### 项目看板 `tools/board-sync.py` 和 `skills/github-project-board`
+- `board-sync.py`：按证据给 GitHub Projects（v2）看板上的议题和 PR 卡片设置 Status。人工专属的状态（如待裁定、后置、完成）不会被它移出；新议题按标签分流，没有标签的进入待裁定，从不进入积压。看板、字段名和状态名写在配置里，项目、字段和选项的 id 每次运行时按名称查出，不写死。
+  - 用法：`python3 ~/.claude/tools/board-sync.py --dry-run` 预览；不加参数即写入；`--only N,M` 只同步这几项；`doctor` 只读报告内置工作流与配置的差异、每个单选选项的卡片数、下次同步会改的卡片，以及同步不改但与证据不符的卡片，`--json` 输出 JSON，`--archived` 同时统计已归档卡片（较慢）。
+  - 配置：`config/board-sync.example.json` 复制为 `~/.claude/tools/board-sync.json`，或用 `--config`、`BOARD_SYNC_CONFIG` 指定；都是普通配置。`sources` 里的队列记录、合并队列目录、派工登记和裁定台账都可省略；队列记录需要的适配模块 `train_followups` 和 `atc-reconcile` 不在本仓库中，配置 `queue_record` 前须自备；不配 `github_request` 时用 gh CLI 访问 GitHub。
+- `skills/github-project-board`：看板状态机（各状态由谁设置、进入和离开的条件、证据来源）、唯一写入途径、分流规则、内置工作流设置、只读核对报告和待验收列的处理。各项目在本机副本末尾加自己的一节（看板、状态名、证据来源、字段约定）。
+
 ### 配置 `config/`
 - `statusline.py`、`statusline-command.sh`：状态栏。
+- `board-sync.example.json`：`board-sync.py` 的配置示例，复制为 `~/.claude/tools/board-sync.json`。
 - `work-owed.example.json`：欠账守卫的配置示例。
 - `wave.example.json`：`wave.py` 的配置示例。
 - `rdispatch.example.json`：`rdispatch.py` 的配置示例，复制为 `~/.claude/tools/rdispatch.json`。
