@@ -1,0 +1,27 @@
+{
+  "repo": "your-org/your-repo",
+  "project": {"owner": "your-org", "owner_type": "organization", "number": 1},
+  "fields": {"status": "Status", "note": "Note", "own": "Owner issue"},
+  "statuses": {
+    "backlog": "Backlog", "ruling": "Needs decision", "blocked": "Blocked", "ready": "Ready", "in_progress": "In progress",
+    "review": "In review", "merge": "Ready to merge", "acceptance": "Acceptance", "deferred": "Deferred", "done": "Done"
+  },
+  "human_only": ["ruling", "backlog", "deferred", "done"],
+  "triage": {
+    "done_labels": ["record"],
+    "deferred_labels": ["status:deferred"],
+    "ready_labels": ["ready"]
+  },
+  "workflows": {
+    "Auto-add sub-issues to project": true,
+    "Auto-archive items": true,
+    "Auto-close issue": false,
+    "Item added to project": false,
+    "Item closed": true,
+    "Item reopened": true,
+    "Pull request linked to issue": false,
+    "Pull request merged": true
+  },
+  "sources": {},
+  "state_files": {}
+}
