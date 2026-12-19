@@ -26,11 +26,13 @@ import tempfile
 
 
 def _config_path():
-    if "--config" in sys.argv[:-1]:
-        return os.path.expanduser(sys.argv[sys.argv.index("--config") + 1])
-    for arg in sys.argv:
-        if arg.startswith("--config="):
-            return os.path.expanduser(arg.split("=", 1)[1])
+    if __name__ == "__main__":  # an importing tool's own arguments never select this config
+        import argparse
+        pre = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        pre.add_argument("--config")
+        given = pre.parse_known_args()[0].config
+        if given:
+            return os.path.expanduser(given)
     return os.environ.get("BOARD_SYNC_CONFIG") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "board-sync.json")
 
 
@@ -417,7 +419,7 @@ def pr_stage(pr, current=None):
         return work_stage(n)
     if pr["d"]:
         return IN_PROGRESS
-    return stage or current
+    return stage or (current if TRAIN else REVIEW)  # without a merge-queue source an open ready PR is in review
 
 
 def train_stages(verdicts, conflicting):
@@ -586,7 +588,6 @@ def set_status(item_id, name):
 
 
 MISSING = set()
-ACTIVE = {DEFERRED, ACCEPTANCE, IN_PROGRESS, REVIEW, MERGE, READY, BLOCKED, RULING}
 
 
 def archive_item(item_id):
@@ -602,6 +603,15 @@ def remove_item(item_id):
 def add_item(content_id):
     return gql("""mutation($p:ID!,$c:ID!){addProjectV2ItemById(input:{projectId:$p,contentId:$c}){item{id}}}""",
                p=PROJECT, c=content_id)["addProjectV2ItemById"]["item"]["id"]
+
+
+def add_with_status(content_id, status):
+    """Add a card and set its Status; False when the board lacks that option (the card stays without a Status)."""
+    if DRY:
+        if status not in OPT:
+            MISSING.add(status)
+        return status in OPT
+    return set_status(add_item(content_id), status)
 
 
 def open_issues():
@@ -631,7 +641,7 @@ PRELAUNCH_LABELS = set(TRIAGE["ready_labels"])
 
 
 def new_issue_status(labels):
-    """New issues: ready labels → ready; unlabelled → ruling, never backlog (Owner 2026-10-09, 2026-11-12)."""
+    """New issues: ready labels → ready; unlabelled → ruling, never backlog."""
     if labels & DONE_LABELS:
         return DONE
     if labels & DEFERRED_LABELS:
@@ -688,7 +698,7 @@ def our_repo(content):
     return (content.get("repository") or {}).get("nameWithOwner", f"{OWNER}/{REPO}") == f"{OWNER}/{REPO}"
 
 
-def issue_candidates(queue):
+def list_issue_candidates(queue):
     open_numbers = set()
     for card in items():
         issue = card.get("content") or {}
@@ -1034,14 +1044,16 @@ def doctor(as_json=False, archived=False):
     return report
 
 
-def main():
+def main(issue_candidates=None):
     global REFS, DISPATCH
+    if issue_candidates is None:
+        issue_candidates = "--issue-candidates" in sys.argv
     queue = read_queue()
     if queue is None:
         print("board-sync: queue record unreadable, no sync run", file=sys.stderr)
         sys.exit(1)
-    if "--issue-candidates" in sys.argv:
-        issue_candidates(queue)
+    if issue_candidates:
+        list_issue_candidates(queue)
         return
     remaining = graphql_remaining()
     if remaining < MIN_GRAPHQL:
@@ -1103,9 +1115,8 @@ def main():
             status = work_stage(i["number"], "Issue")
         else:
             status = new_issue_status({l["name"] for l in i.get("labels", [])})
-        if not DRY:
-            set_status(add_item(i["node_id"]), status)
-        added.append(f"#{i['number']} 新加入 → {status}")
+        line = f"#{i['number']} 新加入 → {status}"
+        (added if add_with_status(i["node_id"], status) else pending).append(line)
     for p in open_prs():
         if p["number"] in on_board_prs or p["headRefName"].startswith("batch/"):
             continue
@@ -1113,9 +1124,8 @@ def main():
         status = pr_stage(pr) or (IN_PROGRESS if p["isDraft"] else REVIEW)
         if status not in OPT:
             status = REVIEW
-        if not DRY:
-            set_status(add_item(p["node_id"]), status)
-        added.append(f"PR #{p['number']} 新加入 → {status}")
+        line = f"PR #{p['number']} 新加入 → {status}"
+        (added if add_with_status(p["node_id"], status) else pending).append(line)
     for line in changed + added:
         print(line)
     if pending:
@@ -1129,19 +1139,19 @@ def main():
 
 if __name__ == "__main__":
     import argparse  # unknown arguments and --help exit before any board write
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0], allow_abbrev=False)
     ap.add_argument("command", nargs="?", choices=["doctor"], help="doctor: read-only report, writes nothing")
     ap.add_argument("--config", metavar="PATH", help="config file (default: board-sync.json beside this script)")
     ap.add_argument("--json", action="store_true", help="doctor: print the report as JSON")
     ap.add_argument("--archived", action="store_true", help="doctor: also count field options on archived items (slow)")
     ap.add_argument("--dry-run", action="store_true", help="preview changes without writing to the board")
-    ap.add_argument("--only", metavar="N,M", help="sync only these issue or PR numbers")
+    ap.add_argument("--only", metavar="N,M", help="sync only these issue numbers")
     ap.add_argument("--issue-candidates", action="store_true", help="list unlinked queue lines that mention a single open board issue")
     args = ap.parse_args()
-    DRY = args.dry_run or DRY
+    DRY = args.dry_run
     if args.command == "doctor":
         doctor(args.json, args.archived)
-    elif "--only" in sys.argv and "--issue-candidates" not in sys.argv:
-        only([int(x) for x in sys.argv[sys.argv.index("--only") + 1].split(",") if x])
+    elif args.only and not args.issue_candidates:
+        only([int(x) for x in args.only.split(",") if x])
     else:
-        main()
+        main(args.issue_candidates)
