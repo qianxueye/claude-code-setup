@@ -146,23 +146,17 @@ def _runs_of(repos, since):
                         continue
                     if not meta.get("pid") and not os.path.exists(os.path.join(dirent.path, "launch.log")):
                         continue
-                    yield started, meta.get("claude_session") or ""
+                    yield started, meta.get("claude_session") if isinstance(meta.get("claude_session"), str) else ""
         except OSError as e:
             _log("run home %s unreadable: %s" % (key, type(e).__name__))
             continue
 
 
-def _unlisted_pairs(listed):
-    """{(claude_session, repo)} of launched runs of every registry repo not in listed, with no age limit."""
-    reg = _registry()
-    pairs = set()
-    for repo in reg:
-        if repo in listed:
-            continue
-        for _started_at, session in _runs_of([repo], 0):
-            if session:
-                pairs.add((session, repo))
-    return pairs
+def _delivered(entry):
+    """Repo keys of a session entry whose marker is a number, excluding bool; a non-dict entry has none."""
+    if not isinstance(entry, dict):
+        return set()
+    return {r for r, t in entry.items() if isinstance(t, (int, float)) and not isinstance(t, bool)}
 
 
 def _rdispatch_runs():
@@ -413,8 +407,8 @@ def _unconfigured_reason(payload, now):
     for p in (cfg.get("projects") or {}).values():
         if isinstance(p, dict) and isinstance(p.get("repos"), list):
             listed.update(r for r in p["repos"] if isinstance(r, str))
-    pairs = _unlisted_pairs(listed)
-    repos = sorted(r for s, r in pairs if s == sid)
+    reg = _registry()
+    repos = sorted(r for r in reg if r not in listed and any(s == sid for _, s in _runs_of([r], 0)))
     if not repos:
         return None
     path = os.path.join(STATE_DIR, "unlisted-notices.json")
@@ -428,15 +422,15 @@ def _unconfigured_reason(payload, now):
     except (OSError, ValueError) as e:
         _log("unlisted-notices unreadable: %s" % str(e)[:150])
         doc = {}
-    told = doc.get(sid) if isinstance(doc.get(sid), dict) else {}
-    recorded = set(told)
-    new = [r for r in repos if r not in recorded]
+    new = [r for r in repos if r not in _delivered(doc.get(sid))]
     if not new:
         return None
+    saved, why = False, ""
     try:
         os.makedirs(STATE_DIR, exist_ok=True)
         with open(path + ".lock", "a") as lk:
             if not _lock_within(lk, STATE_LOCK_WAIT_S):
+                why = "lock busy"
                 _log("unlisted-notices lock busy for %ss; update skipped" % STATE_LOCK_WAIT_S)
             else:
                 try:
@@ -446,26 +440,23 @@ def _unconfigured_reason(payload, now):
                     doc = {}
                 if not isinstance(doc, dict):
                     raise ValueError("unlisted-notices is not an object")
-                kept = {}
-                for who, entries in doc.items():
-                    if not isinstance(entries, dict):
-                        raise ValueError("unlisted-notices entry is not an object")
-                    live = {r: t for r, t in entries.items() if (who, r) in pairs}
-                    if live:
-                        kept[who] = live
-                fresh = [r for r in new if r not in kept.get(sid, {})]
-                if not fresh:
+                new = [r for r in new if r not in _delivered(doc.get(sid))]
+                if not new:
                     return None
-                ent = kept.setdefault(sid, {})
-                for r in fresh:
-                    ent[r] = now
-                _save(path, kept)
-                new = fresh
+                ent = doc.get(sid) if isinstance(doc.get(sid), dict) else {}
+                doc[sid] = dict(ent, **{r: now for r in new})
+                _save(path, doc)
+                saved = True
     except (OSError, ValueError) as e:
+        why = type(e).__name__
         _log("unlisted-notices update skipped: %s" % str(e)[:150])
     _log("unconfigured session=%s repos=%s" % (sid, ",".join(new)))
-    return ("This session started runs of repo %s, which no project in %s lists, so no per-project dispatch-owed check covers "
-            "that work. Add the repo to a project entry or tell the user it stays unchecked. Shown once per repo, again if recording it failed." % (", ".join(new), PROJECTS_JSON))
+    notice = ("This session started runs of repo %s, which no project in %s lists, so no per-project dispatch-owed check covers "
+              "that work. Add the repo to a project entry or tell the user it stays unchecked. Shown once per repo, again if recording it failed."
+              % (", ".join(new), PROJECTS_JSON))
+    if not saved:
+        notice += " Recording it failed (%s, %s), so it will be shown again." % (why, path)
+    return notice
 
 
 def _snapshot_reason(payload):
