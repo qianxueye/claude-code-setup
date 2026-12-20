@@ -77,6 +77,7 @@
 - `skills/local-agents-run`：告诉 Claude 什么时候、怎么用上面这个工具。
 - `skills/board-coordinator`：协调者循环：每轮填满空闲 worker、并行清理积压，直到看板清空。
 - `skills/dev-workflow-ops`：开发流程文档 `docs/dev-workflow.md` 的第 1 节（派工）、第 6 节（合入）和第 7 节（合并队列），按需加载；文档里只留指向它的一行。
+- `skills/responsive-heavy-apps`：让数据量大的原生应用（EDA、大型看板、编辑器）在真实规模下不卡：架构规则、编译器强制、真实规模测试数据、门禁的三项检查（时间预算、增长速度、静态扫描）、运行时卡顿监测，以及“发现一个、扫描全部同类”的流程。
 - `instructions-budget.py`：SessionStart hook（matcher `startup|resume|compact`，示例见 `config/settings.example.json`）。统计每次会话都会加载的指令文字（用户级 `CLAUDE.md` 及其导入、项目 `CLAUDE.md`、`MEMORY.md`），超过预算时输出一行提示，否则不输出。预算由环境变量 `INSTRUCTIONS_BUDGET_CHARS` 设定（默认 48000 个字符，普通配置）。
 
 ### 记录库 `tools/records.py`
