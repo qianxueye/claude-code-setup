@@ -30,7 +30,8 @@ WEEK_STOP_PCT = 99  # wind down only at 99% of the weekly limit
 PROJECTS_JSON = os.environ.get("DISPATCH_GUARD_PROJECTS") or STATE_DIR + "/projects.json"  # optional per-project configuration
 RDISPATCH_RUNS = os.environ.get("DISPATCH_GUARD_RDISPATCH_RUNS") or HOME + "/.claude/tools/remote-dispatch/runs"
 PROJECT_STATE = STATE_DIR + "/dispatch-projects.json"  # per-project registrations; only note_dispatch and _unconfigured_reason write it, under its lock
-STATE_LOCK_WAIT_S = 2  # plain configuration: longest wait for the dispatch-projects lock; past it the write goes ahead unlocked
+STATE_LOCK_WAIT_S = 2  # plain configuration: longest wait for the dispatch-projects lock; past it the update is skipped and logged
+NOTICE_KEEP_H = 30 * 24  # plain configuration: hours a run of an unlisted repo stays registered for its one-time notice
 SESSION_ID = __import__("re").compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 def _load(path, default):
@@ -102,7 +103,8 @@ def note_dispatch(session_id="", via="", now=None, refresh=True, project="", pro
 def _note_project(ps, project, sid, via, now, refresh):
     projects = ps.get("projects") if isinstance(ps.get("projects"), dict) else {}
     ent = projects.get(project) if isinstance(projects.get(project), dict) else {}
-    keep = {k: v for k, v in (ent.get("sessions") or {}).items() if isinstance(v, (int, float)) and now - v < REGISTERED_H * 3600}
+    limit = (NOTICE_KEEP_H if project.startswith("?") else REGISTERED_H) * 3600
+    keep = {k: v for k, v in (ent.get("sessions") or {}).items() if isinstance(v, (int, float)) and now - v < limit}
     if sid:
         keep[sid] = now
     ent = dict(ent, sessions=keep)
@@ -126,13 +128,22 @@ def _lock_within(fh, seconds):
 
 
 def _update_projects(fn):
-    """Apply fn to PROJECT_STATE under its lock and save it when fn returns something other than False; returns fn's result."""
+    """Apply fn to PROJECT_STATE under its lock and save it when fn returns something other than False; returns fn's result.
+
+    Raises OSError, changing nothing, when the lock stays busy or an existing file cannot be read as an object."""
     os.makedirs(STATE_DIR, exist_ok=True)
     with open(PROJECT_STATE + ".lock", "a") as lk:
         if not _lock_within(lk, STATE_LOCK_WAIT_S):
-            _log("dispatch-projects lock busy for %ss; writing unlocked" % STATE_LOCK_WAIT_S)
-        ps = _load(PROJECT_STATE, {})
-        ps = ps if isinstance(ps, dict) else {}
+            raise OSError("dispatch-projects lock busy for %ss; update skipped" % STATE_LOCK_WAIT_S)
+        try:
+            with open(PROJECT_STATE) as fh:
+                ps = json.load(fh)
+        except FileNotFoundError:
+            ps = {}
+        except ValueError as e:
+            raise OSError("dispatch-projects unreadable (%s); update skipped" % str(e)[:80])
+        if not isinstance(ps, dict):
+            raise OSError("dispatch-projects is not an object; update skipped")
         out = fn(ps)
         if out is not False:
             _save(PROJECT_STATE, ps)
@@ -338,7 +349,7 @@ def _unconfigured_reason(payload, now):
 
     def pick(ps):
         keys = sorted(k[1:] for k, e in (ps.get("projects") or {}).items() if k.startswith("?") and isinstance(e, dict)
-                      and isinstance((e.get("sessions") or {}).get(sid), (int, float)) and now - e["sessions"][sid] <= REGISTERED_H * 3600)
+                      and isinstance((e.get("sessions") or {}).get(sid), (int, float)) and now - e["sessions"][sid] <= NOTICE_KEEP_H * 3600)
         told = (ps.get("unconfigured_told") or {}).get(sid) or []
         new = [k for k in keys if k not in told]
         if not new:

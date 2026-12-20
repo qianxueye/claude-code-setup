@@ -34,6 +34,30 @@ def _json(path, default):
         return default
 
 
+def _failure(e):
+    """A failure category without command arguments, file contents or other values that could hold a secret."""
+    if isinstance(e, subprocess.TimeoutExpired):
+        return "timed out after %ss" % e.timeout
+    if isinstance(e, subprocess.CalledProcessError):
+        return "exit status %s" % e.returncode
+    if isinstance(e, OSError):
+        return "%s (errno %s)" % (type(e).__name__, e.errno)
+    return type(e).__name__
+
+
+def _rdispatch_providers():
+    """rdispatch.json providers over its defaults; a missing file means the defaults, an unreadable one raises like rdispatch.py."""
+    path = os.environ.get("RDISPATCH_CONFIG") or TOOLS + "/rdispatch.json"
+    try:
+        with open(path, encoding="utf-8") as f:
+            user = json.load(f)
+    except FileNotFoundError:
+        user = {}
+    if not isinstance(user, dict):
+        raise ValueError("rdispatch config is not an object")
+    return dict({"codex": {"nodes": []}}, **(user.get("providers") or {}))  # rdispatch.py DEFAULT_CONFIG providers
+
+
 def runs():
     out = subprocess.run([sys.executable, os.path.join(TOOLS, "local-agents-run.py"), "status", "--json"],
                          capture_output=True, text=True, timeout=120)
@@ -78,8 +102,7 @@ def free_hosts(cur, flag, local_max):
 
 def free_rdispatch(cur, repos):
     """Free slots per node and slot class as rdispatch.py providers count them; providers behind a tunnel are left out."""
-    provs = dict({"codex": {"nodes": []}}, **((_json(os.environ.get("RDISPATCH_CONFIG") or TOOLS + "/rdispatch.json", {}) or {})
-                                               .get("providers") or {}))  # rdispatch.py DEFAULT_CONFIG providers
+    provs = _rdispatch_providers()
     hs, now_ts, busy = hosts(), time.time(), {}
     for r in cur:
         if live(r):
@@ -150,32 +173,43 @@ def project_report(key, p, cur, now):
     free = {}
     if {"hosts", "rdispatch"} <= set(slots.get("sources") or ()):
         failed.append("slot sources hosts and rdispatch count the same nodes; keep one")
-    for src in slots.get("sources") or ():
-        if src == "hosts":
-            free.update(free_hosts(cur, slots.get("host_flag"), int(slots.get("local_max", LOCAL_MAX))))
-        elif src == "local":
-            n = int(slots.get("local_max", LOCAL_MAX)) - sum(1 for r in cur if live(r) and (r.get("host") or "local") == "local")
-            if n > 0:
-                free["local"] = n
-        elif src == "rdispatch":
-            free.update(free_rdispatch(cur, list(p.get("repos") or ())))
-        else:
-            failed.append("unknown slot source %s" % src)
-    waiting = rdispatch_waiting(cur) if "rdispatch" in (slots.get("sources") or ()) else 0
+    waiting = 0
+    try:
+        for src in slots.get("sources") or ():
+            if src == "hosts":
+                free.update(free_hosts(cur, slots.get("host_flag"), int(slots.get("local_max", LOCAL_MAX))))
+            elif src == "local":
+                n = int(slots.get("local_max", LOCAL_MAX)) - sum(1 for r in cur if live(r) and (r.get("host") or "local") == "local")
+                if n > 0:
+                    free["local"] = n
+            elif src == "rdispatch":
+                free.update(free_rdispatch(cur, list(p.get("repos") or ())))
+            else:
+                failed.append("unknown slot source %s" % src)
+        waiting = rdispatch_waiting(cur) if "rdispatch" in (slots.get("sources") or ()) else 0
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+        failed.append("slots: %s" % _failure(e))
     try:
         mark = p.get("ready_mark") or "next"
         ready = [m.group(1) for line in queue_text(p).split("\n") if (m := LINE.match(line)) and m.group(2) == mark]
     except (OSError, ValueError, subprocess.SubprocessError) as e:
-        failed.append("queue: %s" % str(e)[:120])
+        failed.append("queue: %s" % _failure(e))
         ready = []
     doc = {"at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "project": key, "free": free, "rdispatch_waiting": waiting,
            "next": len(ready), "next_ids": ready[:30], "failed": failed, "usable": not failed}  # false: the guard treats it as unreadable
     path = os.path.expanduser(p.get("report") or STATE_DIR + "/report.%s.json" % key)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=os.path.basename(path) + ".")
-    with os.fdopen(fd, "w") as f:
-        json.dump(doc, f)
-    os.replace(tmp, path)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(doc, f)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return doc
 
 
@@ -196,7 +230,12 @@ def main():
     for key, p in sorted(cfg["projects"].items()):
         if not isinstance(p, dict) or (only and key != only):
             continue
-        doc = project_report(key, p, cur, now)
+        try:
+            doc = project_report(key, p, cur, now)
+        except Exception as e:  # noqa: BLE001 - one bad entry must not stop the other projects' reports
+            print("[%s] report not written: %s" % (key, _failure(e)))
+            rc = 1
+            continue
         rc = rc or (1 if doc["failed"] else 0)
         if "--print" in sys.argv or doc["failed"]:
             print("[%s] free %s, rdispatch waiting %d, ready %d%s" % (key, doc["free"], doc["rdispatch_waiting"], doc["next"],
