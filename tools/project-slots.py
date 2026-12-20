@@ -7,6 +7,7 @@ Usage: project-slots.py [--project KEY] [--print]; exit 1 when a report records 
 from __future__ import annotations
 
 import datetime as dt
+import importlib.util
 import json
 import os
 import re
@@ -19,11 +20,11 @@ HOME = os.path.expanduser("~")
 TOOLS = os.environ.get("PROJECT_SLOTS_TOOLS") or HOME + "/.claude/tools"
 STATE_DIR = os.environ.get("DISPATCH_GUARD_STATE_DIR") or HOME + "/.claude/dispatch-guard"
 PROJECTS_JSON = os.environ.get("DISPATCH_GUARD_PROJECTS") or STATE_DIR + "/projects.json"
-RDISPATCH_RUNS = os.environ.get("DISPATCH_GUARD_RDISPATCH_RUNS") or TOOLS + "/remote-dispatch/runs"
+RDISPATCH_CONFIG = os.environ.get("RDISPATCH_CONFIG") or ""
 LINE = re.compile(r"^(\S+)\. \[([^\]]*)\]")
 STALE_RUN_H = 6  # plain configuration: a run still listed as running after this long is a dead row, not a busy slot
 LOCAL_MAX = 3  # plain configuration: default cap of runs on this machine
-LOAD_FRACTION = 0.8  # same meaning as rdispatch.py LOAD_FRACTION
+SOURCES = ("hosts", "local", "rdispatch")
 
 
 def _json(path, default):
@@ -45,42 +46,28 @@ def _failure(e):
     return type(e).__name__
 
 
-def _rdispatch_providers():
-    """rdispatch.json providers over its defaults; a missing file means the defaults, an unreadable one raises like rdispatch.py."""
-    path = os.environ.get("RDISPATCH_CONFIG") or TOOLS + "/rdispatch.json"
-    try:
-        with open(path, encoding="utf-8") as f:
-            user = json.load(f)
-    except FileNotFoundError:
-        user = {}
-    if not isinstance(user, dict):
-        raise ValueError("rdispatch config is not an object")
-    return dict({"codex": {"nodes": []}}, **(user.get("providers") or {}))  # rdispatch.py DEFAULT_CONFIG providers
+def _rdispatch():
+    """Load rdispatch.py from TOOLS by path and return it with its config."""
+    spec = importlib.util.spec_from_file_location("project_slots_rdispatch", os.path.join(TOOLS, "rdispatch.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    cfg = module.load_config(RDISPATCH_CONFIG or os.environ.get("RDISPATCH_CONFIG") or module.CONFIG_PATH)
+    return module, cfg
 
 
-def runs():
+def status_snapshot():
     out = subprocess.run([sys.executable, os.path.join(TOOLS, "local-agents-run.py"), "status", "--json"],
                          capture_output=True, text=True, timeout=120)
-    return [r for r in json.loads(out.stdout).get("runs", []) if ".prev-" not in (r.get("task") or "")]
+    return json.loads(out.stdout)
+
+
+def runs(snap=None):
+    snap = snap if snap is not None else status_snapshot()
+    return [r for r in snap.get("runs", []) if ".prev-" not in (r.get("task") or "")]
 
 
 def live(r):
     return r.get("state") in ("setup", "running") and (r.get("elapsed_s") or 0) <= STALE_RUN_H * 3600
-
-
-def slot_class(r):
-    """local-agents-run run_slot_class of a status row: codex, else the pi provider (the model's '<provider>/' prefix)."""
-    model = str(r.get("model") or "")
-    return "codex" if (r.get("engine") or ("pi" if "/" in model else "codex")) == "codex" else model.split("/", 1)[0]
-
-
-def in_peak(now_ts, peak):
-    """rdispatch.py in_peak."""
-    t = dt.datetime.fromtimestamp(now_ts, dt.timezone.utc)
-    if t.weekday() not in (peak.get("weekdays") or []):
-        return False
-    mins = t.hour * 60 + t.minute
-    return any(int(a[:2]) * 60 + int(a[3:5]) <= mins < int(b[:2]) * 60 + int(b[3:5]) for a, b in (x.split("-") for x in peak.get("ranges") or []))
 
 
 def hosts():
@@ -88,57 +75,108 @@ def hosts():
     return h.get("hosts", h) if isinstance(h, dict) else {}
 
 
-def free_hosts(cur, flag, local_max):
-    """max_runs per enabled node (host flag filter) plus the local cap, minus live runs of any class."""
-    cap = {n: int(h.get("max_runs", 2)) for n, h in hosts().items() if isinstance(h, dict) and h.get("enabled", True)
-           and (not flag or h.get(flag, True) is not False)}
+def free_hosts(cur, flag, local_max, host_rows=None):
+    """max_runs per enabled node (host flag filter) plus local cap, minus live runs and foreign codex; non-ok hosts skipped."""
+    config = hosts()
+    rows = {h.get("name"): h for h in (host_rows if host_rows is not None else status_snapshot().get("hosts") or [])
+            if isinstance(h, dict)}
+    cap = {}
+    for n, h in config.items():
+        if n == "local" or not isinstance(h, dict) or not h.get("enabled", True) or (flag and h.get(flag, True) is False):
+            continue
+        cap[n] = int(h.get("max_runs", 2))
     cap["local"] = local_max
     busy = {}
     for r in cur:
         if live(r):
             busy[r.get("host") or "local"] = busy.get(r.get("host") or "local", 0) + 1
-    return {n: c - busy.get(n, 0) for n, c in cap.items() if c - busy.get(n, 0) > 0}
-
-
-def free_rdispatch(cur, repos):
-    """Free slots per node and slot class as rdispatch.py providers count them; providers behind a tunnel are left out."""
-    provs = _rdispatch_providers()
-    hs, now_ts, busy = hosts(), time.time(), {}
-    for r in cur:
-        if live(r):
-            k = (r.get("host") or "local", slot_class(r))
-            busy[k] = busy.get(k, 0) + 1
     out = {}
-    for name, pc in provs.items():
-        if not isinstance(pc, dict) or pc.get("tunnel") or (name != "codex" and not pc.get("enabled")):
-            continue
-        if name != "codex" and (in_peak(now_ts, pc.get("peak_utc") or {}) or pc.get("only_in_peak_of") and not in_peak(
-                now_ts, (provs.get(pc["only_in_peak_of"]) or {}).get("peak_utc") or {})):
-            continue
-        flags = {(pc.get("host_flag_by_repo") or {}).get(r) for r in repos} or {None}
-        for node in pc.get("nodes") or sorted(hs):  # an empty list allows every eligible host, as in CodexProvider.nodes
-            h = hs.get(node)
-            if not isinstance(h, dict) or not h.get("enabled", True) or h.get("reverted") or h.get("cloud") or h.get("local_shell"):
+    for n, c in cap.items():
+        if n == "local":
+            free = c - busy.get(n, 0)
+        else:
+            row = rows.get(n) or {}
+            if row.get("state") != "ok":
                 continue
-            if not any(not f or h.get(f) for f in flags) or (name != "codex" and not h.get("pi")):
-                continue
-            rng = (pc.get("node_slots") or {}).get(node)
-            cap = int(rng[1] if os.getloadavg()[0] < LOAD_FRACTION * (os.cpu_count() or 1) else rng[0]) if rng else \
-                int(pc.get("slots_per_node") or h.get("max_runs", 2)) if name != "codex" else int(h.get("max_runs", 2))
-            if cap - busy.get((node, name), 0) > 0:
-                out["%s/%s" % (node, name)] = cap - busy.get((node, name), 0)
+            free = c - busy.get(n, 0) - len(row.get("other_codex") or [])
+        if free > 0:
+            out[n] = free
     return out
+
+
+def free_rdispatch(repo):
+    """Free rdispatch slots per node and provider from rdispatch's dispatcher; probe failures are recorded, never written."""
+    mod, cfg = _rdispatch()
+    d = mod.make_dispatcher(cfg)
+    failures = []
+    base = d.health
+
+    class ProbeHealth(mod.Health):
+        def __init__(self, provider):
+            super().__init__(base.path, base.lim, base.clock)
+            self.provider = provider
+            self.probed = set()
+            self.failed = set()
+
+        def cooling(self, node):
+            why = super().cooling(node)
+            if not why:
+                self.probed.add(node)
+            return why
+
+        def fail(self, node, kind, detail):
+            self.probed.add(node)
+            self.failed.add(node)
+            failures.append((node, self.provider, kind))
+
+        def ok(self, node):
+            return None
+
+    d.health = ProbeHealth("")
+    healths = {}
+    for name, prov in d.providers.items():
+        healths[name] = ProbeHealth(name)
+        prov.health = healths[name]
+
+    def models_of(name):
+        models = set()
+        for lv in (cfg.get("levels") or {}).values():
+            for e in (lv.get("entries") or ()):
+                if isinstance(e, dict) and e.get("provider") == name and isinstance(e.get("model"), str):
+                    models.add(e["model"])
+            share = lv.get("share")
+            if isinstance(share, dict) and share.get("provider") == name and isinstance(share.get("model"), str):
+                models.add(share["model"])
+        return models
+
+    now, out, counted = time.time(), {}, []
+    for name, prov in d.providers.items():
+        pc = (cfg.get("providers") or {}).get(name) or {}
+        if not isinstance(pc, dict) or pc.get("tunnel"):
+            continue
+        models = sorted(models_of(name))
+        if not any(prov.available(m, now)[0] for m in models):
+            continue
+        ph = healths[name]
+        counted.append(ph)
+        for node, n in prov.nodes(repo):
+            ph.probed.add(node)
+            out["%s/%s" % (node, name)] = n
+    all_failed = any(h.probed for h in counted) and all(h.probed <= h.failed for h in counted)
+    return out, failures, not all_failed
 
 
 def rdispatch_waiting(cur):
     """rdispatch dispatches of any project with a live dispatcher and no live attempt run yet."""
+    _mod, cfg = _rdispatch()
+    root = os.path.join(cfg["state_dir"], "runs")
     tasks, n = {(r.get("repo") or "", r.get("task") or "") for r in cur if live(r)}, 0
     try:
-        names = os.listdir(RDISPATCH_RUNS)
+        names = os.listdir(root)
     except OSError:
         return 0
     for d in names:
-        st = _json(os.path.join(RDISPATCH_RUNS, d, "state.json"), {}) or {}
+        st = _json(os.path.join(root, d, "state.json"), {}) or {}
         task = st.get("task") or ""
         if st.get("status") != "running" or not task:
             continue
@@ -168,36 +206,70 @@ def queue_text(p):
     return ""
 
 
-def project_report(key, p, cur, now):
-    slots, failed = p.get("slots") or {"sources": ["hosts"]}, []
-    free = {}
-    if {"hosts", "rdispatch"} <= set(slots.get("sources") or ()):
-        failed.append("slot sources hosts and rdispatch count the same nodes; keep one")
-    waiting = 0
+def _validate(p):
+    """Raise ValueError when a project entry has an invalid configuration type or value."""
+    if not isinstance(p, dict):
+        raise ValueError("project entry must be an object")
+    repos = p.get("repos")
+    if not isinstance(repos, list) or not repos or not all(isinstance(r, str) and r for r in repos):
+        raise ValueError("repos must be a non-empty list of strings")
+    slots = p.get("slots", {})
+    if not isinstance(slots, dict):
+        raise ValueError("slots must be an object")
+    sources = slots.get("sources", [])
+    if not isinstance(sources, list) or not all(isinstance(s, str) and s in SOURCES for s in sources):
+        raise ValueError("slots.sources must be a list of known source names")
+    if "hosts" in sources and "rdispatch" in sources:
+        raise ValueError("slots.sources cannot contain both hosts and rdispatch")
+    if "local_max" in slots:
+        lm = slots["local_max"]
+        if not isinstance(lm, int) or isinstance(lm, bool) or lm < 0:
+            raise ValueError("slots.local_max must be a non-negative int")
+    if "queue_file" in p and not isinstance(p["queue_file"], str):
+        raise ValueError("queue_file must be a string")
+    if "queue_cmd" in p and (not isinstance(p["queue_cmd"], list) or not all(isinstance(a, str) for a in p["queue_cmd"])):
+        raise ValueError("queue_cmd must be a list of strings")
+
+
+def project_report(key, p, cur, now, host_rows=None):
+    failed, free, waiting, ready, probe_failures = [], {}, 0, [], []
     try:
-        for src in slots.get("sources") or ():
-            if src == "hosts":
-                free.update(free_hosts(cur, slots.get("host_flag"), int(slots.get("local_max", LOCAL_MAX))))
-            elif src == "local":
-                n = int(slots.get("local_max", LOCAL_MAX)) - sum(1 for r in cur if live(r) and (r.get("host") or "local") == "local")
+        _validate(p)
+        slots = p.get("slots") or {"sources": ["hosts"]}
+        sources = slots.get("sources") or []
+        local_max = slots.get("local_max", LOCAL_MAX)
+        try:
+            if "hosts" in sources:
+                free.update(free_hosts(cur, slots.get("host_flag"), local_max, host_rows))
+            if "local" in sources:
+                n = local_max - sum(1 for r in cur if live(r) and (r.get("host") or "local") == "local")
                 if n > 0:
                     free["local"] = n
-            elif src == "rdispatch":
-                free.update(free_rdispatch(cur, list(p.get("repos") or ())))
-            else:
-                failed.append("unknown slot source %s" % src)
-        waiting = rdispatch_waiting(cur) if "rdispatch" in (slots.get("sources") or ()) else 0
-    except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
-        failed.append("slots: %s" % _failure(e))
-    try:
-        mark = p.get("ready_mark") or "next"
-        ready = [m.group(1) for line in queue_text(p).split("\n") if (m := LINE.match(line)) and m.group(2) == mark]
-    except (OSError, ValueError, subprocess.SubprocessError) as e:
-        failed.append("queue: %s" % _failure(e))
-        ready = []
+            if "rdispatch" in sources:
+                rfree, probe_failures, probes_ok = free_rdispatch(p["repos"][0])
+                free.update(rfree)
+                if not probes_ok:
+                    failed.append("probes: every probed node failed")
+                waiting = rdispatch_waiting(cur)
+        except (Exception, SystemExit) as e:  # noqa: BLE001 - one source failure marks the report unusable
+            failed.append("slots: %s" % _failure(e))
+        try:
+            mark = p.get("ready_mark") or "next"
+            ready = [m.group(1) for line in queue_text(p).split("\n") if (m := LINE.match(line)) and m.group(2) == mark]
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            failed.append("queue: %s" % _failure(e))
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - an invalid entry still gets its unusable report
+        failed, free, waiting, ready, probe_failures = [_failure(e)], {}, 0, [], []
     doc = {"at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "project": key, "free": free, "rdispatch_waiting": waiting,
-           "next": len(ready), "next_ids": ready[:30], "failed": failed, "usable": not failed}  # false: the guard treats it as unreadable
-    path = os.path.expanduser(p.get("report") or STATE_DIR + "/report.%s.json" % key)
+           "next": len(ready), "next_ids": ready[:30], "probe_failures": probe_failures, "failed": failed,
+           "usable": not failed}  # false: the guard treats it as unreadable
+    raw_report = p.get("report") if isinstance(p, dict) else None
+    try:
+        path = os.path.expanduser(raw_report or STATE_DIR + "/report.%s.json" % key)
+    except Exception as e:  # noqa: BLE001 - an invalid report path still gets a failure report in the default place
+        failed.append(_failure(e))
+        doc["failed"], doc["usable"] = failed, False
+        path = STATE_DIR + "/report.%s.json" % key
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=os.path.basename(path) + ".")
     try:
@@ -222,21 +294,30 @@ def main():
     if only and only not in cfg["projects"]:
         print("[%s] not configured in %s" % (only, PROJECTS_JSON))
         return 2
-    cur, now = runs(), dt.datetime.now(dt.timezone.utc)
-    known = {r for p in cfg["projects"].values() if isinstance(p, dict) for r in p.get("repos") or ()}
+    snap = status_snapshot()
+    cur, now = runs(snap), dt.datetime.now(dt.timezone.utc)
+    host_rows = snap.get("hosts") or []
+    known = set()
+    for p in cfg["projects"].values():
+        try:
+            _validate(p)
+        except Exception:
+            continue
+        known.update(p["repos"])
     for repo in sorted({r.get("repo") or "?" for r in cur} - known):
         print("[%s] not configured in %s: its runs are covered by no per-project check" % (repo, PROJECTS_JSON))
     rc = 0
     for key, p in sorted(cfg["projects"].items()):
-        if not isinstance(p, dict) or (only and key != only):
+        if only and key != only:
             continue
         try:
-            doc = project_report(key, p, cur, now)
-        except Exception as e:  # noqa: BLE001 - one bad entry must not stop the other projects' reports
+            doc = project_report(key, p, cur, now, host_rows)
+        except (Exception, SystemExit) as e:  # noqa: BLE001 - one bad entry must not stop the other projects' reports
             print("[%s] report not written: %s" % (key, _failure(e)))
             rc = 1
             continue
-        rc = rc or (1 if doc["failed"] else 0)
+        if not doc["usable"]:
+            rc = 1
         if "--print" in sys.argv or doc["failed"]:
             print("[%s] free %s, rdispatch waiting %d, ready %d%s" % (key, doc["free"], doc["rdispatch_waiting"], doc["next"],
                                                                   "; failed: " + "; ".join(doc["failed"]) if doc["failed"] else ""))
