@@ -807,8 +807,8 @@ def port_check(a: argparse.Namespace, cfg: Cfg, tdir: str, wt: str) -> str:
     return ""
 
 
-def note_dispatch(task: str) -> None:
-    """Tell the dispatch Stop guard a run is starting; a missing guard never stops the run."""
+def note_dispatch(task: str, repo: str = "") -> None:
+    """Tell the dispatch Stop guard a run of repo is starting, and for which session; a missing guard never stops the run."""
     path = os.path.expanduser("~/.claude/hooks/dispatch-stop-guard.py")
     if "PYTEST_CURRENT_TEST" in os.environ:
         return
@@ -816,7 +816,11 @@ def note_dispatch(task: str) -> None:
         spec = importlib.util.spec_from_file_location("dispatch_stop_guard", path)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        mod.note_dispatch("", via="local-agents-run " + task)
+        try:
+            mod.note_dispatch("", via="local-agents-run " + task, project=mod.project_of_repo(repo),
+                              project_session=os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
+        except (TypeError, AttributeError):  # a guard without per-project support
+            mod.note_dispatch("", via="local-agents-run " + task)
     except Exception:
         pass
 
@@ -825,7 +829,7 @@ def cmd_run(a: argparse.Namespace) -> None:
     cfg, tdir, tfile = task_paths(a.repo, a.task)
     quota_gate(a)
     if not getattr(a, "dry_run", False):
-        note_dispatch(a.task)
+        note_dispatch(a.task, a.repo)
     previous = load_meta(tdir)
     kind = getattr(a, "kind", None) or previous.get("kind", "fix")
     triage = cfg["repo"] is None and kind == "triage"

@@ -24,6 +24,11 @@
   - 在 `DISPATCH_GUARD_STATE_DIR` 下建 `HOLD-DISPATCH` 文件即可停止拦截；周用量到 99% 也会放行。
   - `owed()` 也由欠账守卫的唤醒器读取，用来唤醒负责派工的会话（见「唤醒与全局通知」）。
   - 路径可用 `DISPATCH_GUARD_STATE_DIR`、`DISPATCH_GUARD_REPORT`、`DISPATCH_GUARD_RATE_FILE`、`DISPATCH_GUARD_LOG` 覆盖。
+  - 按项目的派工检查：在 `DISPATCH_GUARD_PROJECTS`（默认 `<状态目录>/projects.json`，示例见 `config/projects.example.json`）里为每个项目写一条，守卫就对每个项目单独检查。没有这个文件时只服务一个项目，行为与原来相同。
+    - 会话归哪个项目，看它启动了哪个仓库的运行（`local-agents-run.py run --repo`，经 rdispatch 启动的也算），以及谁是该项目运行中 rdispatch 派工的 owner；不看工作目录。会话在最近 `dispatcher_window_h`（默认 48）小时内启动过该项目的运行，才受这个项目的检查。
+    - 该项目的报告显示空闲执行器名额减去排队等名额的 rdispatch 派工后仍大于 0、队列里有就绪条目、且已有 `IDLE_MIN` 分钟没有启动该项目的运行时，拒绝结束这一轮（每次停止只拒绝一次）。报告过期同样拒绝；该项目的 `hold` 文件存在或周用量到 99% 时放行。
+    - 报告由 `tools/project-slots.py` 生成，和监控放在同一个定时器里运行。名额按来源统计：`hosts` 是各节点 `max_runs` 加本机上限，减去任意类别的运行数；`rdispatch` 按 `rdispatch.json` 的 provider 逐节点、逐类别统计（Codex 与各 pi provider 分开计数，考虑高峰时段，走隧道的 provider 不计）；`local` 只算本机。
+    - 会话启动了项目文件没有列出的仓库的运行时，守卫提示一次（每个会话每个仓库一次），不会静默放过。
 - `main-merge-guard.py`：PreToolUse（Bash）守卫。分支里已经有一次未落地的「合入基线」提交（`BASE..HEAD` 中第二个及之后的父提交可从基线到达）时，拒绝再次 `git merge <base>` 或 `git pull [origin] <base>`，退出码 2。基线只合一次，放在推送前的落地步骤。
   - 识别 `git [-C dir] merge origin/main|main|origin/master|master` 和 `git pull [origin] main|master`，也识别 `cd dir && git ...`；echo、提交说明里出现这些词不算。当前分支就是基线时放行。
   - 有意放行须在命令前同时给出 `MAIN_MERGE_GUARD_ALLOW=1` 和 `MAIN_MERGE_GUARD_RULING=<ruling id>`：这条 ruling 状态为 `current` 或 `decided`，没有被退回，并写明这个分支或它的未关闭 PR；长期有效的 ruling 还须 `MAIN_MERGE_GUARD_EVIDENCE=<task id>`，即协调者写的、写明该分支或 PR 并引用该 ruling 的证据记录。只设 `MAIN_MERGE_GUARD_ALLOW=1` 不再放行。`MAIN_MERGE_GUARD_BASES`（逗号分隔）覆盖基线名。git 出错时放行，并在 stderr 写一行。
@@ -53,6 +58,7 @@
   - 来源可叠加：`--ref 名字=REF`（可重复）、`--open-prs`（`gh pr list` 的开放 PR，取 `origin/<headRefName>`）、`--local-ahead [--branch-glob GLOB]`。`--exclude GLOB` 排除合并队列会重新生成的文件；仓库根目录的 `.conflict-matrix.json`（`{"exclude": [...]}`，示例见 `config/conflict-matrix.example.json`）提供默认排除。`--base` 默认 `origin/main`，其次 `origin/master`；`--fetch` 先 `git fetch -q origin`；`--json` 输出结构化结果。
   - 退出码 0；用法或 git 错误为 2；读不出的分支只报告，不中断。示例：`python3 ~/.claude/tools/conflict-matrix.py --open-prs --exclude 'uv.lock'`。
 - `work-owed-watch.py`、`work_sources/gh_queue.py`：欠账守卫的报告生成器和一个示例工作来源（`gh` 加队列文件）。
+- `project-slots.py`：按 `DISPATCH_GUARD_PROJECTS` 为每个项目写一份报告（空闲执行器名额、排队等名额的 rdispatch 派工数、就绪队列条目），供派工 Stop 守卫按项目检查。`--project <键>` 只写一个项目，`--print` 打印结果；运行了项目文件没有列出的仓库时逐个列出。
 - `wave.py`：wave 的分拣、集成、验证和状态，见下文「Wave」。`rdispatch.py run` 的规格带 `wave` 时，把分支登记为成员。
 - `round-gate.py`：pre-push 时检查审查轮次上限，见下文「审查轮次上限」。
 - `codex-stall-watch.py`：Codex 卡住时发现并处理。
