@@ -5,6 +5,8 @@ description: Keep data-heavy native and desktop apps (EDA tools, large boards an
 
 # Responsive data-heavy apps
 
+**Precedence over general Swift guidance.** `write-swift` (and similar language skills) defaults to "stay on the main actor until Instruments shows a hang". In a data-heavy app that default is the cause of the hangs: development data is too small for the hang to show, so it ships. Here every projection runs off the main actor from the first screen (§1). Keep using the language skill for everything else (value types, Sendable, structured concurrency, testing style).
+
 Hangs in a data-heavy app come from five gaps that are cheap to close on day one and expensive to close later, page by page:
 
 | Gap | Typical symptom | Closed by |
