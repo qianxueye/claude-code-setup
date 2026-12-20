@@ -1,0 +1,33 @@
+{
+  "projects": {
+    "project-a": {
+      "name": "Project A",
+      "repos": ["project-a", "project-a-collector"],
+      "queue_cmd": ["python3", "~/.claude/tools/records.py", "get", "task-project-a-queue"],
+      "ready_mark": "next",
+      "report": "~/.claude/dispatch-guard/report.project-a.json",
+      "slots": {"sources": ["rdispatch", "local"], "local_max": 3},
+      "dispatcher_window_h": 48,
+      "hold": "~/.claude/dispatch-guard/HOLD-DISPATCH.project-a",
+      "guards": ["dispatch_owed"]
+    },
+    "project-b": {
+      "name": "Project B",
+      "repos": ["project-b"],
+      "queue_file": "~/.claude/work-owed/project-b.queue",
+      "slots": {"sources": ["hosts"], "local_max": 2},
+      "guards": ["dispatch_owed"]
+    }
+  },
+  "_classes": {
+    "repos": "plain configuration: local-agents-run repo keys of the project; dispatcher sessions come from launched runs (run-meta.json under the registry homes with a pid, or launch.log beside it) and owners of live rdispatch dispatches (state.json); idle time comes from launched runs only; nothing is registered at launch; DISPATCH_GUARD_REPOS and DISPATCH_GUARD_TOOLS override the registry and rdispatch tool paths; runs of a repo no project lists get a notice that scans every launched run of unlisted repos with no age limit and keeps a delivered record while a run of that repo by that session still exists, in <state dir>/unlisted-notices.json",
+    "queue_cmd": "plain configuration: argv whose stdout is the queue text (or JSON with data.body); lines look like '<id>. [mark] text'",
+    "queue_file": "plain configuration: file holding the queue text, used when queue_cmd is absent",
+    "ready_mark": "plain configuration: the mark of a line ready to dispatch (default next)",
+    "report": "plain configuration: report tools/project-slots.py writes and the stop guard reads (default <state dir>/report.<key>.json)",
+    "slots": "plain configuration: executor slot sources; hosts = max_runs per enabled host from the hosts file plus local_max (optional host_flag), using the hosts list of local-agents-run.py status --json (skip hosts whose state is not ok, subtract other_codex), minus live runs of any class; rdispatch = capacity from rdispatch.py load_config(), provider.available() for models in levels and provider.nodes(repo) over every repo of the project (each node probed once per provider), never counting a provider with tunnel; the slot report's rdispatch run directory honours DISPATCH_GUARD_RDISPATCH_RUNS; probe failures are listed in probe_failures and usable is false when every probed node of every counted provider failed; do not combine hosts and rdispatch; local = local_max minus live local runs",
+    "dispatcher_window_h": "plain configuration: hours within which the session's runs and dispatches of the project count as its dispatcher and since which its idle clock is measured",
+    "hold": "plain configuration: stop file; present = no dispatch-owed refusal for the project (default <state dir>/HOLD-DISPATCH.<key>)",
+    "guards": "plain configuration: per-project stop-guard checks that apply; dispatch_owed is the one this guard offers"
+  }
+}

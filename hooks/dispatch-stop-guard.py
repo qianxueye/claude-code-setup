@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Keep a dispatching session from going idle while worker slots are free and queue items wait.
 
-Used three ways: imported by the Stop hook (stop_reason), called by a launcher or pre-dispatch hook on each
-dispatch (note_dispatch), and read by the work-owed waker (owed) to wake the dispatch owner.
-Paths: DISPATCH_GUARD_STATE_DIR, DISPATCH_GUARD_REPORT, DISPATCH_GUARD_RATE_FILE, DISPATCH_GUARD_LOG.
+Used by the Stop hook, launchers on dispatch, and the work-owed waker.
+Paths: DISPATCH_GUARD_STATE_DIR, DISPATCH_GUARD_REPORT, DISPATCH_GUARD_RATE_FILE, DISPATCH_GUARD_LOG,
+DISPATCH_GUARD_PROJECTS, DISPATCH_GUARD_REPOS, DISPATCH_GUARD_TOOLS, DISPATCH_GUARD_RDISPATCH_RUNS.
 """
 from __future__ import annotations
 
 import datetime
+import fcntl
 import json
+import math
 import os
 import sys
 import time
@@ -25,6 +27,12 @@ UNCOLLECTED_BLOCK_MIN = 15  # plain configuration: minutes a finished run may wa
 REGISTERED_H = 48  # plain configuration: a session counts as a dispatcher this long after its last dispatch
 REPORT_STALE_MIN = 40  # the watch runs every 15 min; an older report is not judged
 WEEK_STOP_PCT = 99  # wind down only at 99% of the weekly limit
+PROJECTS_JSON = os.environ.get("DISPATCH_GUARD_PROJECTS") or STATE_DIR + "/projects.json"  # optional per-project configuration
+REPOS_JSON = os.environ.get("DISPATCH_GUARD_REPOS") or HOME + "/.claude/tools/local-agents-run.repos.json"
+TOOLS = os.environ.get("DISPATCH_GUARD_TOOLS") or HOME + "/.claude/tools"
+RDISPATCH_RUNS = os.environ.get("DISPATCH_GUARD_RDISPATCH_RUNS") or ""
+STATE_LOCK_WAIT_S = 2  # plain configuration: longest wait for the unlisted-notices lock; past it the notice is shown unsaved
+SESSION_ID = __import__("re").compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 def _load(path, default):
     try:
@@ -50,6 +58,12 @@ def _log(line):
         pass
 
 
+def _projects_cfg():
+    """The projects file, or {} when it is missing or unreadable."""
+    d = _load(PROJECTS_JSON, {})
+    return d if isinstance(d, dict) else {}
+
+
 def note_dispatch(session_id="", via="", now=None, refresh=True):
     """Register the session as a dispatcher; only a real slot fill (refresh) moves the last-dispatch time."""
     now = now or time.time()
@@ -66,6 +80,129 @@ def note_dispatch(session_id="", via="", now=None, refresh=True):
         _save(STATE, st)
     except OSError:
         pass
+
+
+def _lock_within(fh, seconds):
+    """Take an exclusive flock, polling without blocking; False when seconds pass first."""
+    end = time.monotonic() + seconds
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.05)
+
+
+def _registry():
+    """The local-agents-run repos registry as an object; raises when it is missing or unreadable."""
+    with open(REPOS_JSON) as fh:
+        reg = json.load(fh)
+    if not isinstance(reg, dict):
+        raise ValueError("repos registry is not an object")
+    return reg
+
+
+def _started(doc):
+    """Epoch of doc["started"] in UTC, or None when it is missing or not parseable."""
+    s = doc.get("started")
+    if not isinstance(s, str):
+        return None
+    try:
+        return datetime.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def _runs_of(repos, since):
+    """(started epoch, claude_session) of each launched project run whose meta mtime and started are at or after since."""
+    reg = _registry()
+    for key in repos:
+        ent = reg.get(key)
+        home = ent.get("home") if isinstance(ent, dict) else None
+        if not isinstance(home, str) or not home:
+            continue
+        try:
+            with os.scandir(home) as entries:
+                for dirent in entries:
+                    try:
+                        is_dir = dirent.is_dir()
+                    except OSError:
+                        continue
+                    if not is_dir:
+                        continue
+                    path = os.path.join(dirent.path, "run-meta.json")
+                    try:
+                        if os.path.getmtime(path) < since:
+                            continue
+                        with open(path) as fh:
+                            meta = json.load(fh)
+                    except (OSError, ValueError):
+                        continue
+                    if not isinstance(meta, dict) or meta.get("repo") != key:
+                        continue
+                    started = _started(meta)
+                    if started is None or started < since:
+                        continue
+                    if not meta.get("pid") and not os.path.exists(os.path.join(dirent.path, "launch.log")):
+                        continue
+                    yield started, meta.get("claude_session") if isinstance(meta.get("claude_session"), str) else ""
+        except OSError as e:
+            _log("run home %s unreadable: %s" % (key, type(e).__name__))
+            continue
+
+
+def _delivered(entry):
+    """Repo keys of a session entry whose marker is a finite number, excluding bool; a non-dict entry has none."""
+    if not isinstance(entry, dict):
+        return set()
+    return {r for r, t in entry.items()
+            if (isinstance(t, int) and not isinstance(t, bool)) or (isinstance(t, float) and math.isfinite(t))}
+
+
+def _rdispatch_runs():
+    """rdispatch runs directory from its own config, or the default with a log line when it cannot be loaded."""
+    if RDISPATCH_RUNS:
+        return RDISPATCH_RUNS
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("dispatch_guard_rdispatch", os.path.join(TOOLS, "rdispatch.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.load_config()["state_dir"] + "/runs"
+    except Exception as e:  # noqa: BLE001 - a missing or broken rdispatch falls back to its default directory
+        _log("rdispatch runs directory fallback: %s" % str(e)[:150])
+        return HOME + "/.claude/tools/remote-dispatch/runs"
+
+
+def _dispatches_of(repos):
+    """(started epoch, owner, live) of each dispatch under rdispatch runs whose spec.repo is in repos."""
+    root = _rdispatch_runs()
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    for n in names:
+        d = _load(os.path.join(root, n, "state.json"), {}) or {}
+        if not isinstance(d, dict):
+            continue
+        spec = d.get("spec")
+        if not isinstance(spec, dict) or spec.get("repo") not in repos:
+            continue
+        started = _started(d)
+        if started is None:
+            continue
+        live = False
+        if d.get("status") == "running":
+            try:
+                os.kill(int(d.get("pid")), 0)
+                live = True
+            except PermissionError:
+                live = True
+            except (TypeError, ValueError, OSError):
+                live = False
+        yield started, d.get("owner") or "", live
 
 
 def _state_strict():
@@ -139,6 +276,11 @@ def _committed_since(branch, ended):
 def stop_reason(payload, now=None):
     """Reason to refuse this stop, or None: the dispatch and collection checks, then the rdispatch gate."""
     reasons = [_dispatch_reason(payload, now)]
+    for check in (_project_dispatch_reason, _unconfigured_reason):
+        try:
+            reasons.append(check(payload, now or time.time()))
+        except Exception as e:  # noqa: BLE001 - a per-project check failure is logged, never refused
+            _log("%s error %s" % (check.__name__, str(e)[:150]))
     try:
         reasons.append(_remote_dispatch_reason(payload))
     except Exception as e:  # noqa: BLE001 - the rdispatch gate fails open
@@ -148,6 +290,175 @@ def stop_reason(payload, now=None):
     except Exception as e:  # noqa: BLE001 - the snapshot gate fails open
         _log("snapshot check error %s" % str(e)[:150])
     return "\n\n".join(r for r in reasons if r) or None
+
+
+def _projects():
+    return sorted((_projects_cfg().get("projects") or {}).items())
+
+
+def report_path(key, p):
+    """The project's report path: p["report"] when it is a non-empty string, else the default under STATE_DIR."""
+    r = p.get("report") if isinstance(p, dict) else None
+    return os.path.expanduser(r) if isinstance(r, str) and r else STATE_DIR + "/report.%s.json" % key
+
+
+def _project_report(key, p, now):
+    """(report, age in minutes) of the project's report; (None, None) when unreadable."""
+    rep = _load(report_path(key, p), None)
+    try:
+        at = datetime.datetime.strptime(rep["at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()
+    except (KeyError, ValueError, TypeError):
+        return None, None
+    return rep, int((now - at) / 60)
+
+
+def project_dispatchers(key, p, now):
+    """Sessions held to the project's check: its launched run sessions within dispatcher_window_h and SESSION_ID owners of live dispatches."""
+    win = float(p.get("dispatcher_window_h") or REGISTERED_H) * 3600
+    repos = p.get("repos") or ()
+    out = set()
+    try:
+        out = {s for _, s in _runs_of(repos, now - win) if s}
+    except (OSError, ValueError) as e:
+        _log("project-dispatchers %s run records unreadable: %s" % (key, str(e)[:150]))
+    for _started_at, owner, live in _dispatches_of(repos):
+        if live and SESSION_ID.match(str(owner or "")):
+            out.add(owner)
+    return out
+
+
+def project_owed(key, p, now, idle_min):
+    """(free slots, ready count, idle minutes, stale minutes, rdispatch dispatches waiting) when the project owes dispatch, else None."""
+    pct = (((_load(RATE, {}) or {}).get("rate_limits") or {}).get("seven_day") or {}).get("used_percentage")
+    if os.path.exists(os.path.expanduser(p.get("hold") or STATE_DIR + "/HOLD-DISPATCH." + key)) or (
+            isinstance(pct, (int, float)) and pct >= WEEK_STOP_PCT):
+        return None
+    win = float(p.get("dispatcher_window_h") or REGISTERED_H) * 3600
+    since = now - win
+    repos = p.get("repos") or ()
+    try:
+        starts = [t for t, _ in _runs_of(repos, since)]
+    except (OSError, ValueError) as e:
+        _log("project-owed %s run records unreadable: %s" % (key, str(e)[:150]))
+        return {}, 0, None, "fresh, but the run records cannot be read (%s)" % type(e).__name__, 0
+    last = max(starts) if starts else 0
+    if now - last < idle_min * 60:
+        return None
+    idle = int((now - last) / 60) if last else None
+    rep, age = _project_report(key, p, now)
+    if rep is None or age > REPORT_STALE_MIN:
+        return {}, 0, idle, "unreadable" if age is None else "%d min old" % age, 0  # a dead watch must not silence the guard
+    if rep.get("usable") is False:
+        return {}, 0, idle, "fresh but its generator failed (%s)" % ", ".join(map(str, rep.get("failed") or [])), 0
+    free = {k: v for k, v in (rep.get("free") or {}).items() if isinstance(v, int) and v > 0}
+    waiting, nxt = int(rep.get("rdispatch_waiting") or 0), int(rep.get("next") or 0)
+    if sum(free.values()) - waiting <= 0 or not nxt:
+        return None
+    return free, nxt, idle, None, waiting
+
+
+def _project_dispatch_reason(payload, now):
+    """Dispatch-owed refusal for every project in the projects file that the session dispatches for; at most once per stop."""
+    sid = payload.get("session_id") or ""
+    if payload.get("stop_hook_active") or not sid:
+        return None
+    out = []
+    for key, p in _projects():
+        try:
+            reason = _one_project_dispatch(key, p, sid, now)
+        except Exception as e:  # noqa: BLE001 - one bad entry or report must not drop the other projects' checks
+            _log("project-dispatch %s error %s" % (key, str(e)[:150]))
+            continue
+        if reason:
+            out.append(reason)
+    return "\n\n".join(out) or None
+
+
+def _one_project_dispatch(key, p, sid, now):
+    """The dispatch-owed refusal of one project for this session, or None."""
+    if "dispatch_owed" not in (p.get("guards") or ()) or sid not in project_dispatchers(key, p, now):
+        return None
+    o = project_owed(key, p, now, IDLE_MIN)
+    if not o:
+        return None
+    free, nxt, idle, stale, waiting = o
+    name = p.get("name") or key
+    hold = os.path.expanduser(p.get("hold") or STATE_DIR + "/HOLD-DISPATCH." + key)
+    if not free:
+        _log("project-block %s session=%s report=%s idle=%s" % (key, sid, stale, idle))
+        return ("Dispatch check for %s: its report is %s and nothing of it was dispatched for %s min. Regenerate it "
+                "(tools/project-slots.py), find out why it failed or the timer stopped, then fill the free worker slots from its "
+                "ready items." % (name, stale, "?" if idle is None else idle))
+    slots = ", ".join("%s %d" % kv for kv in sorted(free.items()))
+    _log("project-block %s session=%s free=%s waiting=%d next=%d idle=%s" % (key, sid, slots, waiting, nxt, idle))
+    return ("Dispatch owed for %s: %d free worker slots (%s%s), %d queue items ready, no %s run started for %s min. Before "
+            "ending this turn, fill the free slots from the ready items in queue order on disjoint file sets, or hand them "
+            "to a named session; move an item that cannot run yet out of the ready state with its condition. Only a stop "
+            "file (%s) or %d%% weekly usage lifts this."
+            % (name, sum(free.values()) - waiting, slots, "; %d rdispatch dispatches already wait for a slot" % waiting if waiting else "",
+               nxt, name, "?" if idle is None else idle, hold, WEEK_STOP_PCT))
+
+
+def _unconfigured_reason(payload, now):
+    """Report unlisted repos this session started runs of; delivery is at least once, recorded in unlisted-notices.json."""
+    sid = payload.get("session_id") or ""
+    cfg = _projects_cfg() if sid and not payload.get("stop_hook_active") else {}
+    if not cfg:
+        return None
+    listed = set()
+    for p in (cfg.get("projects") or {}).values():
+        if isinstance(p, dict) and isinstance(p.get("repos"), list):
+            listed.update(r for r in p["repos"] if isinstance(r, str))
+    reg = _registry()
+    repos = sorted(r for r in reg if r not in listed and any(s == sid for _, s in _runs_of([r], 0)))
+    if not repos:
+        return None
+    path = os.path.join(STATE_DIR, "unlisted-notices.json")
+    try:
+        with open(path) as fh:
+            doc = json.load(fh)
+        if not isinstance(doc, dict):
+            raise ValueError("unlisted-notices is not an object")
+    except FileNotFoundError:
+        doc = {}
+    except (OSError, ValueError) as e:
+        _log("unlisted-notices unreadable: %s" % str(e)[:150])
+        doc = {}
+    new = [r for r in repos if r not in _delivered(doc.get(sid))]
+    if not new:
+        return None
+    saved, why = False, ""
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(path + ".lock", "a") as lk:
+            if not _lock_within(lk, STATE_LOCK_WAIT_S):
+                why = "lock busy"
+                _log("unlisted-notices lock busy for %ss; update skipped" % STATE_LOCK_WAIT_S)
+            else:
+                try:
+                    with open(path) as fh:
+                        doc = json.load(fh)
+                except FileNotFoundError:
+                    doc = {}
+                if not isinstance(doc, dict):
+                    raise ValueError("unlisted-notices is not an object")
+                new = [r for r in new if r not in _delivered(doc.get(sid))]
+                if not new:
+                    return None
+                ent = doc.get(sid) if isinstance(doc.get(sid), dict) else {}
+                doc[sid] = dict(ent, **{r: now for r in new})
+                _save(path, doc)
+                saved = True
+    except (OSError, ValueError) as e:
+        why = type(e).__name__
+        _log("unlisted-notices update skipped: %s" % str(e)[:150])
+    _log("unconfigured session=%s repos=%s" % (sid, ",".join(new)))
+    notice = ("This session started runs of repo %s, which no project in %s lists, so no per-project dispatch-owed check covers "
+              "that work. Add the repo to a project entry or tell the user it stays unchecked. Shown once per repo, again if recording it failed."
+              % (", ".join(new), PROJECTS_JSON))
+    if not saved:
+        notice += " Recording it failed (%s, %s), so it will be shown again." % (why, path)
+    return notice
 
 
 def _snapshot_reason(payload):
