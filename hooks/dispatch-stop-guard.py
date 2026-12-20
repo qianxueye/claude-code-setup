@@ -24,6 +24,7 @@ LOG = os.environ.get("DISPATCH_GUARD_LOG") or HOME + "/.claude/hooks/dispatch-st
 IDLE_MIN = 15  # plain configuration: minutes without any dispatch before a stop is refused
 UNCOLLECTED_BLOCK_MIN = 15  # plain configuration: minutes a finished run may wait for collection before a stop is refused
 REGISTERED_H = 48  # plain configuration: a session counts as a dispatcher this long after its last dispatch
+NOTICE_WINDOW_H = 30 * 24  # plain configuration: hours of runs scanned for the unlisted-repo notice and of delivered markers kept
 REPORT_STALE_MIN = 40  # the watch runs every 15 min; an older report is not judged
 WEEK_STOP_PCT = 99  # wind down only at 99% of the weekly limit
 PROJECTS_JSON = os.environ.get("DISPATCH_GUARD_PROJECTS") or STATE_DIR + "/projects.json"  # optional per-project configuration
@@ -115,7 +116,7 @@ def _started(doc):
 
 
 def _runs_of(repos, since):
-    """(started epoch, claude_session) of each project run whose meta mtime and started are at or after since."""
+    """(started epoch, claude_session) of each launched project run whose meta mtime and started are at or after since."""
     reg = _registry()
     for key in repos:
         ent = reg.get(key)
@@ -124,7 +125,8 @@ def _runs_of(repos, since):
             continue
         try:
             entries = os.scandir(home)
-        except (FileNotFoundError, NotADirectoryError):
+        except OSError as e:
+            _log("run home %s unreadable: %s" % (key, type(e).__name__))
             continue
         with entries:
             for dirent in entries:
@@ -142,6 +144,8 @@ def _runs_of(repos, since):
                     continue
                 started = _started(meta)
                 if started is None or started < since:
+                    continue
+                if not meta.get("pid") and not os.path.exists(os.path.join(dirent.path, "launch.log")):
                     continue
                 yield started, meta.get("claude_session") or ""
 
@@ -281,9 +285,15 @@ def _projects():
     return sorted((_projects_cfg().get("projects") or {}).items())
 
 
+def report_path(key, p):
+    """The project's report path: p["report"] when it is a non-empty string, else the default under STATE_DIR."""
+    r = p.get("report") if isinstance(p, dict) else None
+    return os.path.expanduser(r) if isinstance(r, str) and r else STATE_DIR + "/report.%s.json" % key
+
+
 def _project_report(key, p, now):
     """(report, age in minutes) of the project's report; (None, None) when unreadable."""
-    rep = _load(os.path.expanduser(p.get("report") or STATE_DIR + "/report.%s.json" % key), None)
+    rep = _load(report_path(key, p), None)
     try:
         at = datetime.datetime.strptime(rep["at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()
     except (KeyError, ValueError, TypeError):
@@ -292,10 +302,14 @@ def _project_report(key, p, now):
 
 
 def project_dispatchers(key, p, now):
-    """Sessions held to the project's check: its run sessions within dispatcher_window_h and SESSION_ID owners of live dispatches."""
+    """Sessions held to the project's check: its launched run sessions within dispatcher_window_h and SESSION_ID owners of live dispatches."""
     win = float(p.get("dispatcher_window_h") or REGISTERED_H) * 3600
     repos = p.get("repos") or ()
-    out = {s for _, s in _runs_of(repos, now - win) if s}
+    out = set()
+    try:
+        out = {s for _, s in _runs_of(repos, now - win) if s}
+    except (OSError, ValueError) as e:
+        _log("project-dispatchers %s run records unreadable: %s" % (key, str(e)[:150]))
     for _started_at, owner, live in _dispatches_of(repos):
         if live and SESSION_ID.match(str(owner or "")):
             out.add(owner)
@@ -311,8 +325,11 @@ def project_owed(key, p, now, idle_min):
     win = float(p.get("dispatcher_window_h") or REGISTERED_H) * 3600
     since = now - win
     repos = p.get("repos") or ()
-    starts = [t for t, _ in _runs_of(repos, since)]
-    starts += [t for t, _owner, _live in _dispatches_of(repos) if t >= since]
+    try:
+        starts = [t for t, _ in _runs_of(repos, since)]
+    except (OSError, ValueError) as e:
+        _log("project-owed %s run records unreadable: %s" % (key, str(e)[:150]))
+        return {}, 0, None, "fresh, but the run records cannot be read (%s)" % type(e).__name__, 0
     last = max(starts) if starts else 0
     if now - last < idle_min * 60:
         return None
@@ -382,7 +399,7 @@ def _unconfigured_reason(payload, now):
         if isinstance(p, dict) and isinstance(p.get("repos"), list):
             listed.update(r for r in p["repos"] if isinstance(r, str))
     reg = _registry()
-    since = now - REGISTERED_H * 3600
+    since = now - NOTICE_WINDOW_H * 3600
     repos = [r for r in sorted(reg) if r not in listed and any(s == sid for _, s in _runs_of([r], since))]
     if not repos:
         return None
@@ -398,7 +415,7 @@ def _unconfigured_reason(payload, now):
         _log("unlisted-notices unreadable: %s" % str(e)[:150])
         doc = {}
     told = doc.get(sid) if isinstance(doc.get(sid), dict) else {}
-    recorded = {r for r, t in told.items() if isinstance(t, (int, float)) and now - t <= REGISTERED_H * 3600}
+    recorded = {r for r, t in told.items() if isinstance(t, (int, float)) and now - t <= NOTICE_WINDOW_H * 3600}
     new = [r for r in repos if r not in recorded]
     if not new:
         return None
@@ -420,13 +437,18 @@ def _unconfigured_reason(payload, now):
                     if not isinstance(entries, dict):
                         raise ValueError("unlisted-notices entry is not an object")
                     recent = {r: t for r, t in entries.items()
-                              if isinstance(t, (int, float)) and now - t <= REGISTERED_H * 3600}
+                              if isinstance(t, (int, float)) and now - t <= NOTICE_WINDOW_H * 3600}
                     if recent:
                         kept[who] = recent
+                fresh = [r for r in new if r not in kept.get(sid, {})]
+                if not fresh:
+                    _save(path, kept)
+                    return None
                 ent = kept.setdefault(sid, {})
-                for r in new:
+                for r in fresh:
                     ent[r] = now
                 _save(path, kept)
+                new = fresh
     except (OSError, ValueError) as e:
         _log("unlisted-notices update skipped: %s" % str(e)[:150])
     _log("unconfigured session=%s repos=%s" % (sid, ",".join(new)))

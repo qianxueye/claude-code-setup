@@ -14,6 +14,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HOME = os.path.expanduser("~")
@@ -104,7 +105,13 @@ def free_hosts(cur, flag, local_max, host_rows=None):
     return out
 
 
-def free_rdispatch(repo):
+def report_path(key, p):
+    """The project's report path: p["report"] when it is a non-empty string, else the default under STATE_DIR."""
+    r = p.get("report") if isinstance(p, dict) else None
+    return os.path.expanduser(r) if isinstance(r, str) and r else STATE_DIR + "/report.%s.json" % key
+
+
+def free_rdispatch(repos):
     """Free rdispatch slots per node and provider from rdispatch's dispatcher; probe failures are recorded, never written."""
     mod, cfg = _rdispatch()
     d = mod.make_dispatcher(cfg)
@@ -149,19 +156,32 @@ def free_rdispatch(repo):
                 models.add(share["model"])
         return models
 
-    now, out, counted = time.time(), {}, []
-    for name, prov in d.providers.items():
-        pc = (cfg.get("providers") or {}).get(name) or {}
-        if not isinstance(pc, dict) or pc.get("tunnel"):
-            continue
-        models = sorted(models_of(name))
-        if not any(prov.available(m, now)[0] for m in models):
-            continue
-        ph = healths[name]
-        counted.append(ph)
-        for node, n in prov.nodes(repo):
-            ph.probed.add(node)
-            out["%s/%s" % (node, name)] = n
+    now, out, counted, thread_errors = time.time(), {}, [], []
+    prev_hook = threading.excepthook
+
+    def record_exception(args):
+        thread_errors.append((args.exc_type or type(args.exc_value)).__name__)
+
+    threading.excepthook = record_exception
+    try:
+        for name, prov in d.providers.items():
+            pc = (cfg.get("providers") or {}).get(name) or {}
+            if not isinstance(pc, dict) or pc.get("tunnel"):
+                continue
+            models = sorted(models_of(name))
+            if not any(prov.available(m, now)[0] for m in models):
+                continue
+            ph = healths[name]
+            counted.append(ph)
+            for repo in repos:
+                for node, n in prov.nodes(repo):
+                    ph.probed.add(node)
+                    key = "%s/%s" % (node, name)
+                    out[key] = max(out.get(key, 0), n)
+    finally:
+        threading.excepthook = prev_hook
+    if thread_errors:
+        raise RuntimeError("probe thread %s" % thread_errors[0])
     all_failed = any(h.probed for h in counted) and all(h.probed <= h.failed for h in counted)
     return out, failures, not all_failed
 
@@ -169,7 +189,7 @@ def free_rdispatch(repo):
 def rdispatch_waiting(cur):
     """rdispatch dispatches of any project with a live dispatcher and no live attempt run yet."""
     _mod, cfg = _rdispatch()
-    root = os.path.join(cfg["state_dir"], "runs")
+    root = os.environ.get("DISPATCH_GUARD_RDISPATCH_RUNS") or os.path.join(cfg["state_dir"], "runs")
     tasks, n = {(r.get("repo") or "", r.get("task") or "") for r in cur if live(r)}, 0
     try:
         names = os.listdir(root)
@@ -225,6 +245,8 @@ def _validate(p):
         lm = slots["local_max"]
         if not isinstance(lm, int) or isinstance(lm, bool) or lm < 0:
             raise ValueError("slots.local_max must be a non-negative int")
+    if "report" in p and not isinstance(p["report"], str):
+        raise ValueError("report must be a string")
     if "queue_file" in p and not isinstance(p["queue_file"], str):
         raise ValueError("queue_file must be a string")
     if "queue_cmd" in p and (not isinstance(p["queue_cmd"], list) or not all(isinstance(a, str) for a in p["queue_cmd"])):
@@ -246,7 +268,7 @@ def project_report(key, p, cur, now, host_rows=None):
                 if n > 0:
                     free["local"] = n
             if "rdispatch" in sources:
-                rfree, probe_failures, probes_ok = free_rdispatch(p["repos"][0])
+                rfree, probe_failures, probes_ok = free_rdispatch(p["repos"])
                 free.update(rfree)
                 if not probes_ok:
                     failed.append("probes: every probed node failed")
@@ -263,13 +285,7 @@ def project_report(key, p, cur, now, host_rows=None):
     doc = {"at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "project": key, "free": free, "rdispatch_waiting": waiting,
            "next": len(ready), "next_ids": ready[:30], "probe_failures": probe_failures, "failed": failed,
            "usable": not failed}  # false: the guard treats it as unreadable
-    raw_report = p.get("report") if isinstance(p, dict) else None
-    try:
-        path = os.path.expanduser(raw_report or STATE_DIR + "/report.%s.json" % key)
-    except Exception as e:  # noqa: BLE001 - an invalid report path still gets a failure report in the default place
-        failed.append(_failure(e))
-        doc["failed"], doc["usable"] = failed, False
-        path = STATE_DIR + "/report.%s.json" % key
+    path = report_path(key, p)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=os.path.basename(path) + ".")
     try:
