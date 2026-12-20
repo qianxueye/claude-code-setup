@@ -24,7 +24,6 @@ LOG = os.environ.get("DISPATCH_GUARD_LOG") or HOME + "/.claude/hooks/dispatch-st
 IDLE_MIN = 15  # plain configuration: minutes without any dispatch before a stop is refused
 UNCOLLECTED_BLOCK_MIN = 15  # plain configuration: minutes a finished run may wait for collection before a stop is refused
 REGISTERED_H = 48  # plain configuration: a session counts as a dispatcher this long after its last dispatch
-NOTICE_WINDOW_H = 30 * 24  # plain configuration: hours of runs scanned for the unlisted-repo notice and of delivered markers kept
 REPORT_STALE_MIN = 40  # the watch runs every 15 min; an older report is not judged
 WEEK_STOP_PCT = 99  # wind down only at 99% of the weekly limit
 PROJECTS_JSON = os.environ.get("DISPATCH_GUARD_PROJECTS") or STATE_DIR + "/projects.json"  # optional per-project configuration
@@ -124,30 +123,46 @@ def _runs_of(repos, since):
         if not isinstance(home, str) or not home:
             continue
         try:
-            entries = os.scandir(home)
+            with os.scandir(home) as entries:
+                for dirent in entries:
+                    try:
+                        is_dir = dirent.is_dir()
+                    except OSError:
+                        continue
+                    if not is_dir:
+                        continue
+                    path = os.path.join(dirent.path, "run-meta.json")
+                    try:
+                        if os.path.getmtime(path) < since:
+                            continue
+                        with open(path) as fh:
+                            meta = json.load(fh)
+                    except (OSError, ValueError):
+                        continue
+                    if not isinstance(meta, dict) or meta.get("repo") != key:
+                        continue
+                    started = _started(meta)
+                    if started is None or started < since:
+                        continue
+                    if not meta.get("pid") and not os.path.exists(os.path.join(dirent.path, "launch.log")):
+                        continue
+                    yield started, meta.get("claude_session") or ""
         except OSError as e:
             _log("run home %s unreadable: %s" % (key, type(e).__name__))
             continue
-        with entries:
-            for dirent in entries:
-                if not dirent.is_dir():
-                    continue
-                path = os.path.join(dirent.path, "run-meta.json")
-                try:
-                    if os.path.getmtime(path) < since:
-                        continue
-                    with open(path) as fh:
-                        meta = json.load(fh)
-                except (OSError, ValueError):
-                    continue
-                if not isinstance(meta, dict) or meta.get("repo") != key:
-                    continue
-                started = _started(meta)
-                if started is None or started < since:
-                    continue
-                if not meta.get("pid") and not os.path.exists(os.path.join(dirent.path, "launch.log")):
-                    continue
-                yield started, meta.get("claude_session") or ""
+
+
+def _unlisted_pairs(listed):
+    """{(claude_session, repo)} of launched runs of every registry repo not in listed, with no age limit."""
+    reg = _registry()
+    pairs = set()
+    for repo in reg:
+        if repo in listed:
+            continue
+        for _started_at, session in _runs_of([repo], 0):
+            if session:
+                pairs.add((session, repo))
+    return pairs
 
 
 def _rdispatch_runs():
@@ -398,9 +413,8 @@ def _unconfigured_reason(payload, now):
     for p in (cfg.get("projects") or {}).values():
         if isinstance(p, dict) and isinstance(p.get("repos"), list):
             listed.update(r for r in p["repos"] if isinstance(r, str))
-    reg = _registry()
-    since = now - NOTICE_WINDOW_H * 3600
-    repos = [r for r in sorted(reg) if r not in listed and any(s == sid for _, s in _runs_of([r], since))]
+    pairs = _unlisted_pairs(listed)
+    repos = sorted(r for s, r in pairs if s == sid)
     if not repos:
         return None
     path = os.path.join(STATE_DIR, "unlisted-notices.json")
@@ -415,7 +429,7 @@ def _unconfigured_reason(payload, now):
         _log("unlisted-notices unreadable: %s" % str(e)[:150])
         doc = {}
     told = doc.get(sid) if isinstance(doc.get(sid), dict) else {}
-    recorded = {r for r, t in told.items() if isinstance(t, (int, float)) and now - t <= NOTICE_WINDOW_H * 3600}
+    recorded = set(told)
     new = [r for r in repos if r not in recorded]
     if not new:
         return None
@@ -436,13 +450,11 @@ def _unconfigured_reason(payload, now):
                 for who, entries in doc.items():
                     if not isinstance(entries, dict):
                         raise ValueError("unlisted-notices entry is not an object")
-                    recent = {r: t for r, t in entries.items()
-                              if isinstance(t, (int, float)) and now - t <= NOTICE_WINDOW_H * 3600}
-                    if recent:
-                        kept[who] = recent
+                    live = {r: t for r, t in entries.items() if (who, r) in pairs}
+                    if live:
+                        kept[who] = live
                 fresh = [r for r in new if r not in kept.get(sid, {})]
                 if not fresh:
-                    _save(path, kept)
                     return None
                 ent = kept.setdefault(sid, {})
                 for r in fresh:

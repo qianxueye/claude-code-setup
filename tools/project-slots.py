@@ -126,6 +126,8 @@ def free_rdispatch(repos):
             self.failed = set()
 
         def cooling(self, node):
+            if node in self.probed:
+                return "probed for another repo"
             why = super().cooling(node)
             if not why:
                 self.probed.add(node)
@@ -177,7 +179,7 @@ def free_rdispatch(repos):
                 for node, n in prov.nodes(repo):
                     ph.probed.add(node)
                     key = "%s/%s" % (node, name)
-                    out[key] = max(out.get(key, 0), n)
+                    out.setdefault(key, n)
     finally:
         threading.excepthook = prev_hook
     if thread_errors:
