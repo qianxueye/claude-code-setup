@@ -9,6 +9,7 @@ Without a projects file the guard serves one project; with one, each listed proj
 from __future__ import annotations
 
 import datetime
+import fcntl
 import json
 import os
 import sys
@@ -28,6 +29,8 @@ REPORT_STALE_MIN = 40  # the watch runs every 15 min; an older report is not jud
 WEEK_STOP_PCT = 99  # wind down only at 99% of the weekly limit
 PROJECTS_JSON = os.environ.get("DISPATCH_GUARD_PROJECTS") or STATE_DIR + "/projects.json"  # optional per-project configuration
 RDISPATCH_RUNS = os.environ.get("DISPATCH_GUARD_RDISPATCH_RUNS") or HOME + "/.claude/tools/remote-dispatch/runs"
+PROJECT_STATE = STATE_DIR + "/dispatch-projects.json"  # per-project registrations; only note_dispatch and _unconfigured_reason write it, under its lock
+STATE_LOCK_WAIT_S = 2  # plain configuration: longest wait for the dispatch-projects lock; past it the write goes ahead unlocked
 SESSION_ID = __import__("re").compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 def _load(path, default):
@@ -74,7 +77,7 @@ def project_of_repo(repo):
 def note_dispatch(session_id="", via="", now=None, refresh=True, project="", project_session=""):
     """Register the session as a dispatcher; only a real slot fill (refresh) moves the last-dispatch time.
 
-    The top-level entry moves on every run; project also records the run's own project entry and the session that started it."""
+    The top-level entry moves on every run; project also records the run in PROJECT_STATE."""
     now = now or time.time()
     st = _load(STATE, {})
     if not isinstance(st, dict):
@@ -85,21 +88,55 @@ def note_dispatch(session_id="", via="", now=None, refresh=True, project="", pro
     st["sessions"] = {k: v for k, v in sessions.items() if now - v < REGISTERED_H * 3600}
     if refresh:
         st.update(last=now, via=via)
-    if project:
-        projects = st.get("projects") if isinstance(st.get("projects"), dict) else {}
-        ent = projects.get(project) if isinstance(projects.get(project), dict) else {}
-        ps = {k: v for k, v in (ent.get("sessions") or {}).items() if isinstance(v, (int, float)) and now - v < REGISTERED_H * 3600}
-        if project_session:
-            ps[project_session] = now
-        ent = dict(ent, sessions=ps)
-        if refresh:
-            ent.update(last=now, via=via)
-        projects[project] = ent
-        st["projects"] = projects
     try:
         _save(STATE, st)
     except OSError:
         pass
+    if project:
+        try:
+            _update_projects(lambda ps: _note_project(ps, project, project_session, via, now, refresh))
+        except OSError as e:
+            _log("dispatch-projects write failed: %s" % str(e)[:150])
+
+
+def _note_project(ps, project, sid, via, now, refresh):
+    projects = ps.get("projects") if isinstance(ps.get("projects"), dict) else {}
+    ent = projects.get(project) if isinstance(projects.get(project), dict) else {}
+    keep = {k: v for k, v in (ent.get("sessions") or {}).items() if isinstance(v, (int, float)) and now - v < REGISTERED_H * 3600}
+    if sid:
+        keep[sid] = now
+    ent = dict(ent, sessions=keep)
+    if refresh:
+        ent.update(last=now, via=via)
+    projects[project] = ent
+    ps["projects"] = projects
+
+
+def _lock_within(fh, seconds):
+    """Take an exclusive flock, polling without blocking; False when seconds pass first."""
+    end = time.monotonic() + seconds
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.05)
+
+
+def _update_projects(fn):
+    """Apply fn to PROJECT_STATE under its lock and save it when fn returns something other than False; returns fn's result."""
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(PROJECT_STATE + ".lock", "a") as lk:
+        if not _lock_within(lk, STATE_LOCK_WAIT_S):
+            _log("dispatch-projects lock busy for %ss; writing unlocked" % STATE_LOCK_WAIT_S)
+        ps = _load(PROJECT_STATE, {})
+        ps = ps if isinstance(ps, dict) else {}
+        out = fn(ps)
+        if out is not False:
+            _save(PROJECT_STATE, ps)
+        return out
 
 
 def _state_strict():
@@ -206,7 +243,7 @@ def _project_report(key, p, now):
 def project_dispatchers(key, p, now, st=None):
     """Sessions held to the project's check: those that started a run of its repos within dispatcher_window_h, and owners of
     its running rdispatch dispatches."""
-    st = st if st is not None else (_load(STATE, {}) or {})
+    st = st if st is not None else (_load(PROJECT_STATE, {}) or {})
     win = float(p.get("dispatcher_window_h") or REGISTERED_H) * 3600
     ent = (st.get("projects") or {}).get(key) or {}
     out = {s for s, t in (ent.get("sessions") or {}).items() if isinstance(t, (int, float)) and now - t <= win}
@@ -234,14 +271,16 @@ def project_owed(key, p, now, idle_min, st=None):
     if os.path.exists(os.path.expanduser(p.get("hold") or STATE_DIR + "/HOLD-DISPATCH." + key)) or (
             isinstance(pct, (int, float)) and pct >= WEEK_STOP_PCT):
         return None
-    st = st if st is not None else (_load(STATE, {}) or {})
+    st = st if st is not None else (_load(PROJECT_STATE, {}) or {})
     last = ((st.get("projects") or {}).get(key) or {}).get("last") or 0
     if now - last < idle_min * 60:
         return None
     idle = int((now - last) / 60) if last else None
     rep, age = _project_report(key, p, now)
     if rep is None or age > REPORT_STALE_MIN:
-        return {}, 0, idle, age, 0  # a dead watch must not silence the guard
+        return {}, 0, idle, "unreadable" if age is None else "%d min old" % age, 0  # a dead watch must not silence the guard
+    if rep.get("usable") is False:
+        return {}, 0, idle, "fresh but its generator failed (%s)" % ", ".join(map(str, rep.get("failed") or [])), 0
     free = {k: v for k, v in (rep.get("free") or {}).items() if isinstance(v, int) and v > 0}
     waiting, nxt = int(rep.get("rdispatch_waiting") or 0), int(rep.get("next") or 0)
     if sum(free.values()) - waiting <= 0 or not nxt:
@@ -254,31 +293,41 @@ def _project_dispatch_reason(payload, now):
     sid = payload.get("session_id") or ""
     if payload.get("stop_hook_active") or not sid:
         return None
-    st, out = _load(STATE, {}) or {}, []
+    st, out = _load(PROJECT_STATE, {}) or {}, []
     for key, p in _projects():
-        if "dispatch_owed" not in (p.get("guards") or ()) or sid not in project_dispatchers(key, p, now, st):
+        try:
+            reason = _one_project_dispatch(key, p, sid, now, st)
+        except Exception as e:  # noqa: BLE001 - one bad entry or report must not drop the other projects' checks
+            _log("project-dispatch %s error %s" % (key, str(e)[:150]))
             continue
-        o = project_owed(key, p, now, IDLE_MIN, st)
-        if not o:
-            continue
-        free, nxt, idle, stale, waiting = o
-        name = p.get("name") or key
-        if not free:
-            _log("project-block %s session=%s watch-stale=%s idle=%s" % (key, sid, stale, idle))
-            out.append("Dispatch check for %s: its report is %s min old and nothing of it was dispatched for %s min. Regenerate it "
-                       "(tools/project-slots.py), find out why the timer stopped, then fill the free worker slots from its ready items."
-                       % (name, "?" if stale is None else stale, "?" if idle is None else idle))
-            continue
-        slots = ", ".join("%s %d" % kv for kv in sorted(free.items()))
-        _log("project-block %s session=%s free=%s waiting=%d next=%d idle=%s" % (key, sid, slots, waiting, nxt, idle))
-        out.append("Dispatch owed for %s: %d free worker slots (%s%s), %d queue items ready, no %s run started for %s min. Before "
-                   "ending this turn, fill the free slots from the ready items in queue order on disjoint file sets, or hand them "
-                   "to a named session; move an item that cannot run yet out of the ready state with its condition. Only a stop "
-                   "file (%s) or %d%% weekly usage lifts this."
-                   % (name, sum(free.values()) - waiting, slots, "; %d rdispatch dispatches already wait for a slot" % waiting if waiting else "",
-                      nxt, name, "?" if idle is None else idle, os.path.expanduser(p.get("hold") or STATE_DIR + "/HOLD-DISPATCH." + key),
-                      WEEK_STOP_PCT))
+        if reason:
+            out.append(reason)
     return "\n\n".join(out) or None
+
+
+def _one_project_dispatch(key, p, sid, now, st):
+    """The dispatch-owed refusal of one project for this session, or None."""
+    if "dispatch_owed" not in (p.get("guards") or ()) or sid not in project_dispatchers(key, p, now, st):
+        return None
+    o = project_owed(key, p, now, IDLE_MIN, st)
+    if not o:
+        return None
+    free, nxt, idle, stale, waiting = o
+    name = p.get("name") or key
+    hold = os.path.expanduser(p.get("hold") or STATE_DIR + "/HOLD-DISPATCH." + key)
+    if not free:
+        _log("project-block %s session=%s report=%s idle=%s" % (key, sid, stale, idle))
+        return ("Dispatch check for %s: its report is %s and nothing of it was dispatched for %s min. Regenerate it "
+                "(tools/project-slots.py), find out why it failed or the timer stopped, then fill the free worker slots from its "
+                "ready items." % (name, stale, "?" if idle is None else idle))
+    slots = ", ".join("%s %d" % kv for kv in sorted(free.items()))
+    _log("project-block %s session=%s free=%s waiting=%d next=%d idle=%s" % (key, sid, slots, waiting, nxt, idle))
+    return ("Dispatch owed for %s: %d free worker slots (%s%s), %d queue items ready, no %s run started for %s min. Before "
+            "ending this turn, fill the free slots from the ready items in queue order on disjoint file sets, or hand them "
+            "to a named session; move an item that cannot run yet out of the ready state with its condition. Only a stop "
+            "file (%s) or %d%% weekly usage lifts this."
+            % (name, sum(free.values()) - waiting, slots, "; %d rdispatch dispatches already wait for a slot" % waiting if waiting else "",
+               nxt, name, "?" if idle is None else idle, hold, WEEK_STOP_PCT))
 
 
 def _unconfigured_reason(payload, now):
@@ -286,18 +335,22 @@ def _unconfigured_reason(payload, now):
     sid = payload.get("session_id") or ""
     if payload.get("stop_hook_active") or not sid or not _projects_cfg():
         return None
-    st = _load(STATE, {}) or {}
-    keys = sorted(k[1:] for k, e in (st.get("projects") or {}).items() if k.startswith("?") and isinstance(e, dict)
-                  and isinstance((e.get("sessions") or {}).get(sid), (int, float)) and now - e["sessions"][sid] <= REGISTERED_H * 3600)
-    told = (st.get("unconfigured_told") or {}).get(sid) or []
-    new = [k for k in keys if k not in told]
+
+    def pick(ps):
+        keys = sorted(k[1:] for k, e in (ps.get("projects") or {}).items() if k.startswith("?") and isinstance(e, dict)
+                      and isinstance((e.get("sessions") or {}).get(sid), (int, float)) and now - e["sessions"][sid] <= REGISTERED_H * 3600)
+        told = (ps.get("unconfigured_told") or {}).get(sid) or []
+        new = [k for k in keys if k not in told]
+        if not new:
+            return False
+        ps.setdefault("unconfigured_told", {})[sid] = told + new
+        return new
+
+    if pick(json.loads(json.dumps(_load(PROJECT_STATE, {}) or {}))) is False:
+        return None
+    new = _update_projects(pick)  # a failed save raises: nothing is shown, the error is logged and the next stop tries again
     if not new:
         return None
-    st.setdefault("unconfigured_told", {})[sid] = told + new
-    try:
-        _save(STATE, st)
-    except OSError:
-        pass
     _log("unconfigured session=%s repos=%s" % (sid, ",".join(new)))
     return ("This session started runs of repo %s, which no project in %s lists, so no per-project dispatch-owed check covers "
             "that work. Add the repo to a project entry or tell the user it stays unchecked. Shown once per repo." % (", ".join(new), PROJECTS_JSON))

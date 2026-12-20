@@ -15,7 +15,7 @@
       "name": "Project B",
       "repos": ["project-b"],
       "queue_file": "~/.claude/work-owed/project-b.queue",
-      "slots": {"sources": ["hosts"], "host_flag": "project-b", "local_max": 2},
+      "slots": {"sources": ["hosts"], "local_max": 2},
       "guards": ["dispatch_owed"]
     }
   },
@@ -25,7 +25,7 @@
     "queue_file": "plain configuration: file holding the queue text, used when queue_cmd is absent",
     "ready_mark": "plain configuration: the mark of a line ready to dispatch (default next)",
     "report": "plain configuration: report tools/project-slots.py writes and the stop guard reads (default <state dir>/report.<key>.json)",
-    "slots": "plain configuration: executor slot sources; hosts = max_runs per enabled host (host_flag filter) plus local_max, minus live runs of any class; rdispatch = per node and slot class from rdispatch.json providers minus live runs of that class, less dispatches waiting for a slot; local = local_max minus live local runs",
+    "slots": "plain configuration: executor slot sources; hosts = max_runs per enabled host plus local_max (optional host_flag: a field local-agents-run.hosts.json accepts that must not be false), minus live runs of any class; rdispatch = per node and slot class from rdispatch.json providers (an empty nodes list means every eligible host) minus live runs of that class, less dispatches waiting for a slot; do not combine hosts and rdispatch, they count the same nodes; local = local_max minus live local runs",
     "dispatcher_window_h": "plain configuration: hours after its last run of the project that a session counts as the project's dispatcher",
     "hold": "plain configuration: stop file; present = no dispatch-owed refusal for the project (default <state dir>/HOLD-DISPATCH.<key>)",
     "guards": "plain configuration: per-project stop-guard checks that apply; dispatch_owed is the one this guard offers"

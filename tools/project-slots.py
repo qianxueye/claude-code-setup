@@ -2,7 +2,7 @@
 """Write one report per project in the projects file: free executor slots, rdispatch dispatches waiting, ready queue items.
 
 Run it on the same timer as the watch (every 5 to 15 minutes); hooks/dispatch-stop-guard.py reads the reports.
-Usage: project-slots.py [--project KEY] [--print]. Design: README section "按项目的派工检查".
+Usage: project-slots.py [--project KEY] [--print]; exit 1 when a report records a failure. Design: README section "按项目的派工检查".
 """
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 HOME = os.path.expanduser("~")
@@ -77,7 +78,8 @@ def free_hosts(cur, flag, local_max):
 
 def free_rdispatch(cur, repos):
     """Free slots per node and slot class as rdispatch.py providers count them; providers behind a tunnel are left out."""
-    provs = (_json(os.environ.get("RDISPATCH_CONFIG") or TOOLS + "/rdispatch.json", {}) or {}).get("providers") or {}
+    provs = dict({"codex": {"nodes": []}}, **((_json(os.environ.get("RDISPATCH_CONFIG") or TOOLS + "/rdispatch.json", {}) or {})
+                                               .get("providers") or {}))  # rdispatch.py DEFAULT_CONFIG providers
     hs, now_ts, busy = hosts(), time.time(), {}
     for r in cur:
         if live(r):
@@ -91,7 +93,7 @@ def free_rdispatch(cur, repos):
                 now_ts, (provs.get(pc["only_in_peak_of"]) or {}).get("peak_utc") or {})):
             continue
         flags = {(pc.get("host_flag_by_repo") or {}).get(r) for r in repos} or {None}
-        for node in pc.get("nodes") or ():
+        for node in pc.get("nodes") or sorted(hs):  # an empty list allows every eligible host, as in CodexProvider.nodes
             h = hs.get(node)
             if not isinstance(h, dict) or not h.get("enabled", True) or h.get("reverted") or h.get("cloud") or h.get("local_shell"):
                 continue
@@ -107,7 +109,7 @@ def free_rdispatch(cur, repos):
 
 def rdispatch_waiting(cur):
     """rdispatch dispatches of any project with a live dispatcher and no live attempt run yet."""
-    tasks, n = {r.get("task") or "" for r in cur if live(r)}, 0
+    tasks, n = {(r.get("repo") or "", r.get("task") or "") for r in cur if live(r)}, 0
     try:
         names = os.listdir(RDISPATCH_RUNS)
     except OSError:
@@ -123,7 +125,8 @@ def rdispatch_waiting(cur):
             pass
         except (KeyError, TypeError, ValueError, OSError):
             continue
-        n += not any(re.match(re.escape(task) + r"-a\d+$", t) for t in tasks)
+        repo = (st.get("spec") or {}).get("repo") or ""
+        n += not any(rp == repo and re.match(re.escape(task) + r"-a\d+$", t) for rp, t in tasks)
     return n
 
 
@@ -145,6 +148,8 @@ def queue_text(p):
 def project_report(key, p, cur, now):
     slots, failed = p.get("slots") or {"sources": ["hosts"]}, []
     free = {}
+    if {"hosts", "rdispatch"} <= set(slots.get("sources") or ()):
+        failed.append("slot sources hosts and rdispatch count the same nodes; keep one")
     for src in slots.get("sources") or ():
         if src == "hosts":
             free.update(free_hosts(cur, slots.get("host_flag"), int(slots.get("local_max", LOCAL_MAX))))
@@ -164,12 +169,13 @@ def project_report(key, p, cur, now):
         failed.append("queue: %s" % str(e)[:120])
         ready = []
     doc = {"at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "project": key, "free": free, "rdispatch_waiting": waiting,
-           "next": len(ready), "next_ids": ready[:30], "failed": failed}
+           "next": len(ready), "next_ids": ready[:30], "failed": failed, "usable": not failed}  # false: the guard treats it as unreadable
     path = os.path.expanduser(p.get("report") or STATE_DIR + "/report.%s.json" % key)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path + ".tmp", "w") as f:
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=os.path.basename(path) + ".")
+    with os.fdopen(fd, "w") as f:
         json.dump(doc, f)
-    os.replace(path + ".tmp", path)
+    os.replace(tmp, path)
     return doc
 
 
@@ -186,14 +192,16 @@ def main():
     known = {r for p in cfg["projects"].values() if isinstance(p, dict) for r in p.get("repos") or ()}
     for repo in sorted({r.get("repo") or "?" for r in cur} - known):
         print("[%s] not configured in %s: its runs are covered by no per-project check" % (repo, PROJECTS_JSON))
+    rc = 0
     for key, p in sorted(cfg["projects"].items()):
         if not isinstance(p, dict) or (only and key != only):
             continue
         doc = project_report(key, p, cur, now)
+        rc = rc or (1 if doc["failed"] else 0)
         if "--print" in sys.argv or doc["failed"]:
             print("[%s] free %s, rdispatch waiting %d, ready %d%s" % (key, doc["free"], doc["rdispatch_waiting"], doc["next"],
                                                                   "; failed: " + "; ".join(doc["failed"]) if doc["failed"] else ""))
-    return 0
+    return rc
 
 
 if __name__ == "__main__":

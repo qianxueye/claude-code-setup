@@ -29,6 +29,8 @@
     - 该项目的报告显示空闲执行器名额减去排队等名额的 rdispatch 派工后仍大于 0、队列里有就绪条目、且已有 `IDLE_MIN` 分钟没有启动该项目的运行时，拒绝结束这一轮（每次停止只拒绝一次）。报告过期同样拒绝；该项目的 `hold` 文件存在或周用量到 99% 时放行。
     - 报告由 `tools/project-slots.py` 生成，和监控放在同一个定时器里运行。名额按来源统计：`hosts` 是各节点 `max_runs` 加本机上限，减去任意类别的运行数；`rdispatch` 按 `rdispatch.json` 的 provider 逐节点、逐类别统计（Codex 与各 pi provider 分开计数，考虑高峰时段，走隧道的 provider 不计）；`local` 只算本机。
     - 会话启动了项目文件没有列出的仓库的运行时，守卫提示一次（每个会话每个仓库一次），不会静默放过。
+    - 按项目的登记记在 `<状态目录>/dispatch-projects.json`，只有 `note_dispatch` 和未配置提示会写它，写入时持有同名 `.lock` 文件锁（最多等 2 秒，之后不加锁写入并记日志）。原来的 `dispatch-state.json` 内容不变。
+    - 报告的 `usable` 为 false（队列读取或名额统计失败、`hosts` 与 `rdispatch` 同时配置）时，守卫按报告不可读处理并拒绝；`project-slots.py` 此时退出码为 1。某个项目的配置或报告出错只记日志、跳过这个项目，不影响其他项目的检查。
 - `main-merge-guard.py`：PreToolUse（Bash）守卫。分支里已经有一次未落地的「合入基线」提交（`BASE..HEAD` 中第二个及之后的父提交可从基线到达）时，拒绝再次 `git merge <base>` 或 `git pull [origin] <base>`，退出码 2。基线只合一次，放在推送前的落地步骤。
   - 识别 `git [-C dir] merge origin/main|main|origin/master|master` 和 `git pull [origin] main|master`，也识别 `cd dir && git ...`；echo、提交说明里出现这些词不算。当前分支就是基线时放行。
   - 有意放行须在命令前同时给出 `MAIN_MERGE_GUARD_ALLOW=1` 和 `MAIN_MERGE_GUARD_RULING=<ruling id>`：这条 ruling 状态为 `current` 或 `decided`，没有被退回，并写明这个分支或它的未关闭 PR；长期有效的 ruling 还须 `MAIN_MERGE_GUARD_EVIDENCE=<task id>`，即协调者写的、写明该分支或 PR 并引用该 ruling 的证据记录。只设 `MAIN_MERGE_GUARD_ALLOW=1` 不再放行。`MAIN_MERGE_GUARD_BASES`（逗号分隔）覆盖基线名。git 出错时放行，并在 stderr 写一行。
