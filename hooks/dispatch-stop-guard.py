@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime
 import fcntl
 import json
+import math
 import os
 import sys
 import time
@@ -153,10 +154,11 @@ def _runs_of(repos, since):
 
 
 def _delivered(entry):
-    """Repo keys of a session entry whose marker is a number, excluding bool; a non-dict entry has none."""
+    """Repo keys of a session entry whose marker is a finite number, excluding bool; a non-dict entry has none."""
     if not isinstance(entry, dict):
         return set()
-    return {r for r, t in entry.items() if isinstance(t, (int, float)) and not isinstance(t, bool)}
+    return {r for r, t in entry.items()
+            if (isinstance(t, int) and not isinstance(t, bool)) or (isinstance(t, float) and math.isfinite(t))}
 
 
 def _rdispatch_runs():
