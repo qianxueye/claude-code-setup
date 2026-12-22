@@ -247,6 +247,10 @@ def redact(text):
 
 # ---------------------------------------------------------------- records index
 
+class NeedsBuild(SystemExit):
+    """The records index is absent and too long to build while a command waits."""
+
+
 class RecordsIndex:
     def __init__(self, con):
         self.live, self.con = con, open_index(RECORDS_INDEX, RECORDS_SCHEMA)
@@ -382,7 +386,7 @@ class RecordsIndex:
             anew = rebuild or not self.same_store(since)
             # A search stopped by its caller's time limit would roll the long build back and start over on every call.
             if inline and (anew or not since) and self.live.execute("SELECT count(*) FROM changes").fetchone()[0] > INLINE_BUILD_CHANGES:
-                raise SystemExit("the records index must be built first, which takes minutes: records.py index-sync --records")
+                raise NeedsBuild("the records index must be built first, which takes minutes: records.py index-sync --records")
             if anew:
                 reset(self.con, RECORDS_SCHEMA)
                 since = 0
@@ -866,7 +870,12 @@ def cmd_sql(con, a):
     if not a.query:
         say(SQL_HELP)
         return
-    try_sync(RecordsIndex(con), inline=True)
+    try:
+        try_sync(RecordsIndex(con), inline=True)
+    except NeedsBuild as e:
+        if re.search(r"\bidx\b", a.query, re.I):
+            raise
+        say("note: %s" % e, file=sys.stderr)
     synced_logs()
     db = sqlite3.connect(R.db_path().resolve().as_uri() + "?mode=ro", uri=True, isolation_level=None, timeout=R.BUSY_MS / 1000)
     for name, file in (("archive", getattr(R, "ARCHIVE_NAME", "records-archive.sqlite3")), ("idx", RECORDS_INDEX), ("log", LOGS_INDEX)):
