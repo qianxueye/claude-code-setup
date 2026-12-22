@@ -27,6 +27,7 @@ TOOL_VALUE_CHARS = 2000  # characters of each tool input value that are indexed
 SNIPPET_CHARS = 160
 SQL_SECONDS = float(os.environ.get("RECORDS_SQL_SECONDS") or 20)
 VARIANTS_PER_QUERY = 200
+FTS_BUFFER_BYTES = 32 << 20  # new index entries held in memory before they are written
 MARK_BYTES = 1024      # bytes hashed at the head and at the indexed end of a transcript to notice that it was rewritten
 END = "\n\n"  # closes every indexed text, so a two-character word at its end still starts a trigram
 
@@ -69,6 +70,7 @@ def open_index(name, schema):
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA synchronous=NORMAL")
+    con.execute("PRAGMA cache_size=-131072")
     if stored_version(con) != VERSION:
         con.execute("BEGIN IMMEDIATE")
         try:
@@ -99,6 +101,8 @@ def reset(con, schema):
     for stmt in schema.split(";\n"):
         if stmt.strip():
             con.execute(stmt)
+    for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%_fts'").fetchall():
+        con.execute('INSERT INTO "%s"("%s", rank) VALUES(\'hashsize\', %d)' % (r[0], r[0], FTS_BUFFER_BYTES))
     con.execute("INSERT INTO meta VALUES('version', ?)", (VERSION,))
 
 
@@ -126,6 +130,14 @@ def flatten(value, name=""):
                 yield from flatten(x, name)
     elif value is not None and not isinstance(value, bool):
         yield name, str(value)
+
+
+def fields_of(value):
+    """{field: text} of a record state or payload; the entries of a list of objects join into one text per field."""
+    out = {}
+    for k, v in flatten(value):
+        out.setdefault(k, []).append(v)
+    return {k: "\n".join(v) for k, v in out.items()}
 
 
 def passages(text):
@@ -199,8 +211,8 @@ class RecordsIndex:
             self.con.execute("INSERT INTO passage_fts(rowid,text) VALUES(?,?)", (c.lastrowid, piece + END))
 
     def put_history(self, rid, ch, payload, before):
-        old = dict(flatten(before))
-        for field, text in flatten(payload):
+        old = fields_of(before)
+        for field, text in fields_of(payload).items():
             if text != old.get(field):
                 self.put_passages(rid, ch["id"], ch["at"], field, added_text(old.get(field), text))
 
@@ -210,7 +222,7 @@ class RecordsIndex:
         self.con.executemany("DELETE FROM passage_fts WHERE rowid=?", ((i,) for i in old))
         self.con.execute("DELETE FROM passage WHERE record_id=? AND change_id IS NULL", (rid,))
         self.put_passages(rid, None, ch["at"], "record_id", rid)
-        for field, text in flatten(state):
+        for field, text in fields_of(state).items():
             self.put_passages(rid, None, ch["at"], field, text)
         label = str(state.get(R.LABEL_FIELD[kind]) or state.get("title") or state.get("summary") or "")
         self.con.execute("INSERT OR REPLACE INTO record VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -620,8 +632,6 @@ def cmd_search(con, a):
 
 
 def search_records(con, a, terms, c):
-    owners = {r[0]: r[1] for r in c.execute("SELECT id, record_id FROM passage%s" % ("" if a.history else " WHERE change_id IS NULL"))}
-    groups, note = keep_matching(group_hits({t: term_hits(c, "passage_fts", "passage_vocab", t) for t in terms}, owners.get), terms, a.any)
     where, params = ["1=1"], []
     for col in ("kind", "project", "status", "decision"):
         if getattr(a, col):
@@ -631,11 +641,13 @@ def search_records(con, a, terms, c):
         if v:
             where.append("date %s ?" % op)
             params.append(v)
-    hits = []
-    for r in c.execute("SELECT record_id,kind,project,status,decision,date,label FROM record WHERE " + " AND ".join(where), params):
-        g = groups.get(r["record_id"])
-        if g:
-            hits.append(dict(r, score=sum(s for s, _ in g.values()) * len(g) / len(terms), rows=[i for _, i in g.values()]))
+    allowed = {r["record_id"]: r for r in c.execute("SELECT record_id,kind,project,status,decision,date,label FROM record WHERE "
+                                                    + " AND ".join(where), params)}
+    owners = {r[0]: r[1] for r in c.execute("SELECT id, record_id FROM passage%s" % ("" if a.history else " WHERE change_id IS NULL"))
+              if r[1] in allowed}
+    groups, note = keep_matching(group_hits({t: term_hits(c, "passage_fts", "passage_vocab", t) for t in terms}, owners.get), terms, a.any)
+    hits = [dict(allowed[rid], score=sum(s for s, _ in g.values()) * len(g) / len(terms), rows=[i for _, i in g.values()])
+            for rid, g in groups.items()]
     hits.sort(key=lambda h: rank_key(h, terms))
     shown = hits[:a.limit]
     live = {r[0] for h in shown for r in con.execute("SELECT record_id FROM records WHERE record_id=?", (h["record_id"],))}
@@ -671,9 +683,7 @@ def cmd_read(con, a):
             pass
     if state is None:
         raise SystemExit("no record %s%s" % (a.id, "" if a.at is None else " at change %d" % a.at))
-    fields = {}
-    for k, v in flatten(state):
-        fields[k] = fields[k] + "\n" + v if k in fields else v
+    fields = fields_of(state)
     if a.field is None:
         a.field = "body" if "body" in fields else max(fields, key=lambda k: len(fields[k]))
     if a.field not in fields:
