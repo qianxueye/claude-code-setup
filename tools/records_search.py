@@ -4,6 +4,7 @@ The sources stay the only truth: the `changes` tables (live and archive store) a
 Both index files can be deleted at any time; the next search or `records.py index-sync` builds them again.
 Entry point: records.py search | read | sql | log-search | log-read | index-sync."""
 import collections
+import contextlib
 import hashlib
 import json
 import os
@@ -11,7 +12,9 @@ import pathlib
 import re
 import signal
 import sqlite3
+import stat
 import sys
+import tempfile
 import time
 
 R = None  # the records.py module, set by its search_tool()
@@ -19,7 +22,9 @@ R = None  # the records.py module, set by its search_tool()
 RECORDS_INDEX = "records-index.sqlite3"
 LOGS_INDEX = "transcripts-index.sqlite3"
 # Raise a version when a table or the indexed text changes; an index with another version is built again.
-VERSIONS = {RECORDS_INDEX: "2", LOGS_INDEX: "1"}
+VERSIONS = {RECORDS_INDEX: "2", LOGS_INDEX: "2"}
+# PRAGMA application_id of each index file; only a file that carries it is ever written or emptied.
+MARKERS = {RECORDS_INDEX: 0x52435849, LOGS_INDEX: 0x54435849}
 # Plain configuration, none of it decides behaviour beyond output size and speed.
 PASSAGE_CHARS = 1500   # a passage closes at the first line end after this many characters
 PASSAGE_OVERLAP = 80   # characters repeated when one long line is cut into several passages
@@ -60,82 +65,143 @@ CREATE VIRTUAL TABLE turn_vocab USING fts5vocab(turn_fts, 'row');
 
 # ---------------------------------------------------------------- index files
 
-def open_index(name, schema):
-    """Open an index file read-write, owner-only, creating it, or emptying it when its version differs.
+class Index:
+    """One index file. Whose it is and what it holds are facts stored in it, checked inside every transaction.
 
-    A file that is not one of these indexes, or a link to another file, is refused: emptying it could destroy a source."""
-    path = R.HOME / name
-    if path.is_symlink():
-        raise SystemExit("refused: %s is a link; an index must be a file of its own" % path)
-    R.HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        os.close(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-    except FileExistsError:
-        pass
-    private_files(name)
-    con = sqlite3.connect(str(path), timeout=R.BUSY_MS / 1000, isolation_level=None)
-    con.row_factory = sqlite3.Row
-    con.execute("PRAGMA busy_timeout=%d" % R.BUSY_MS)
-    check_identity(con, path, schema)
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute("PRAGMA synchronous=NORMAL")
-    con.execute("PRAGMA cache_size=-131072")
-    if stored_version(con) != VERSIONS[name]:
-        con.execute("BEGIN IMMEDIATE")
+    The marker says that the file is this index. The key (layout version, and the source folder where one applies) says what
+    its rows were made from. A file without the marker is refused whatever it holds; only a marked index is ever emptied."""
+    name = schema = None
+    claimed = set()  # paths whose files this process has checked
+
+    def __init__(self):
+        self.path = R.HOME / self.name
+        self.key = dict(self.source(), version=VERSIONS[self.name])
+        if self.path not in Index.claimed:
+            self.claim()
+            Index.claimed.add(self.path)
+        self.con = sqlite3.connect(self.path.resolve().as_uri() + "?mode=rw", uri=True, timeout=R.BUSY_MS / 1000, isolation_level=None)
+        self.con.row_factory = sqlite3.Row
+        self.con.execute("PRAGMA busy_timeout=%d" % R.BUSY_MS)
+        self.check_marker(self.con)
+        self.con.execute("PRAGMA synchronous=NORMAL")
+        self.con.execute("PRAGMA cache_size=-131072")
+        if self.old_layout():
+            with self.write(renew=self.old_layout):
+                pass
+
+    def source(self):
+        """The part of the key that names what the index was built from; empty where the file's place already tells it."""
+        return {}
+
+    def refuse(self, path, why):
+        raise SystemExit(redact("refused: %s %s" % (path, why)))
+
+    def claim(self):
+        """Make sure that the index files are ours before SQLite opens them; changes no existing file.
+
+        Runs before the first connection of the process: closing a file drops the locks that the process holds on it."""
+        side = [pathlib.Path(str(self.path) + x) for x in ("-wal", "-shm", "-journal")]
+        if not os.path.lexists(str(self.path)):
+            left = [p for p in side if os.path.lexists(str(p))]
+            if left and not os.path.lexists(str(self.path)):
+                self.refuse(left[0], "is left over from a deleted index; delete it too")
+            self.create()
+        for p in (self.path, *side):
+            try:
+                st = os.lstat(str(p))
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                self.refuse(p, "is a link or not a file; an index must be a file of its own")
+            if st.st_uid != os.getuid() or st.st_mode & 0o077:
+                self.refuse(p, "must belong to you and be closed to group and other (chmod 600)")
+        with open(str(self.path), "rb") as f:
+            head = f.read(100)
+        # The marker is in the file from its birth and never changes, so the header is right even while a WAL holds newer pages.
+        if head[:16] != b"SQLite format 3\0" or int.from_bytes(head[68:72], "big") != MARKERS[self.name]:
+            self.refuse(self.path, "is not a search index; move it away")
+
+    def create(self):
+        """Build an empty index under a temporary name and publish it whole; a file that appears meanwhile stays."""
+        fd, tmp = tempfile.mkstemp(prefix=self.name + ".new-", dir=str(R.HOME))  # mode 0600, which SQLite gives to its side files
+        os.close(fd)
         try:
-            if stored_version(con) != VERSIONS[name]:
-                reset(con, schema)
-                set_meta(con, "version", VERSIONS[name])
-            con.execute("COMMIT")
+            self.con = sqlite3.connect(tmp, isolation_level=None)
+            try:
+                self.con.execute("PRAGMA application_id=%d" % MARKERS[self.name])
+                self.con.execute("PRAGMA journal_mode=WAL")
+                with self.write(renew=lambda: True):
+                    pass
+            finally:
+                self.con.close()
+            try:
+                os.link(tmp, str(self.path))
+            except FileExistsError:
+                pass  # another process published first
+            except OSError as e:
+                self.refuse(self.path, "cannot be created; the store needs a file system with hard links: %s" % e)
+        finally:
+            for x in ("", "-wal", "-shm", "-journal"):
+                if os.path.lexists(tmp + x):
+                    os.unlink(tmp + x)
+
+    def check_marker(self, con, db="main"):
+        if con.execute("PRAGMA %s.application_id" % db).fetchone()[0] != MARKERS[self.name]:
+            self.refuse(self.path, "is not a search index; move it away")
+
+    def check(self, con, db="main"):
+        """Stop unless the index in database `db` of a connection is this one and holds what this process expects."""
+        self.check_marker(con, db)
+        held = {r[0]: r[1] for r in con.execute("SELECT key, value FROM %s.meta WHERE key IN ('version', 'root')" % db)}
+        if held.get("version") != self.key["version"]:
+            raise SystemExit("another version of records.py rebuilt %s meanwhile; run the command again" % self.name)
+        if held != self.key:
+            raise SystemExit(redact("the transcripts index was built for %s; run records.py index-sync --logs --rebuild to index %s"
+                                    % (held.get("root"), self.key.get("root"))))
+
+    def old_layout(self):
+        row = self.con.execute("SELECT value FROM meta WHERE key='version'").fetchone()
+        return row is None or row[0] != self.key["version"]
+
+    @contextlib.contextmanager
+    def transaction(self, begin, renew=None):
+        self.con.execute(begin)
+        try:
+            self.check_marker(self.con)
+            if renew is not None and renew():
+                self.reset()
+            self.check(self.con)
+            yield
+            self.con.execute("COMMIT")
         except BaseException:
-            con.execute("ROLLBACK")
+            if self.con.in_transaction:
+                self.con.execute("ROLLBACK")
             raise
-    private_files(name)
-    return con
+
+    def read(self):
+        """One read transaction, so that a sync by another process cannot change rows between two reads."""
+        return self.transaction("BEGIN")
+
+    def write(self, renew=None):
+        """One write transaction; `renew` tells, once the lock is held, whether to empty the index first."""
+        return self.transaction("BEGIN IMMEDIATE", renew)
+
+    def reset(self):
+        """Drop every table, create them empty and store the key, inside the caller's transaction."""
+        for pattern in ("%_vocab", "%_fts", "%"):
+            for r in self.con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE ? AND name NOT LIKE 'sqlite_%'",
+                                      (pattern,)).fetchall():
+                self.con.execute('DROP TABLE IF EXISTS "%s"' % r[0])
+        for stmt in statements(self.schema):
+            self.con.execute(stmt)
+        for r in self.con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%_fts'").fetchall():
+            self.con.execute('INSERT INTO "%s"("%s", rank) VALUES(\'hashsize\', %d)' % (r[0], r[0], FTS_BUFFER_BYTES))
+        for k, v in self.key.items():
+            set_meta(self.con, k, v)
 
 
-def private_files(name):
-    """Make the store directory and an index owner-only; exit when a mode stays open, as private_store does for the store."""
-    for p in (R.HOME, *(pathlib.Path(str(R.HOME / name) + x) for x in ("", "-wal", "-shm"))):
-        R.drop_group_other(p)
-        try:
-            mode = os.stat(str(p)).st_mode
-        except FileNotFoundError:
-            continue
-        if mode & 0o077:
-            raise SystemExit("%s is readable by group or other and cannot be made private; fix its owner or mode" % p)
-
-
-def check_identity(con, path, schema):
-    """Refuse a database that holds tables but is not this index."""
-    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
-    own = set(re.findall(r"CREATE (?:VIRTUAL )?TABLE (\w+)", schema))
-    foreign = {t for t in tables if t not in own and not re.match(r"(?:passage|turn)_fts_", t)}
-    if tables and (foreign or stored_version(con) is None):
-        raise SystemExit("refused: %s is not a search index; move it away" % path)
-
-
-def stored_version(con):
-    if not con.execute("SELECT 1 FROM sqlite_master WHERE name='meta'").fetchone():
-        return None
-    row = con.execute("SELECT value FROM meta WHERE key='version'").fetchone()
-    return row[0] if row else None
-
-
-def reset(con, schema):
-    """Drop every table of an index and create it empty but for its version, inside the caller's transaction."""
-    version = stored_version(con)
-    for pattern in ("%_vocab", "%_fts", "%"):
-        for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE ? AND name NOT LIKE 'sqlite_%'",
-                             (pattern,)).fetchall():
-            con.execute('DROP TABLE IF EXISTS "%s"' % r[0])
-    for stmt in schema.split(";\n"):
-        if stmt.strip():
-            con.execute(stmt)
-    for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%_fts'").fetchall():
-        con.execute('INSERT INTO "%s"("%s", rank) VALUES(\'hashsize\', %d)' % (r[0], r[0], FTS_BUFFER_BYTES))
-    if version is not None:
-        set_meta(con, "version", version)
+def statements(schema):
+    return [x.strip() for x in schema.split(";\n") if x.strip()]
 
 
 def meta_int(con, key):
@@ -251,9 +317,12 @@ class NeedsBuild(SystemExit):
     """The records index is absent and too long to build while a command waits."""
 
 
-class RecordsIndex:
+class RecordsIndex(Index):
+    name, schema = RECORDS_INDEX, RECORDS_SCHEMA
+
     def __init__(self, con):
-        self.live, self.con = con, open_index(RECORDS_INDEX, RECORDS_SCHEMA)
+        super().__init__()
+        self.live = con
 
     def put_passages(self, rid, change_id, at, field, text, first=1):
         """Index one field; the keys below the top level are content too (interface strings, record ids) and lead its text."""
@@ -380,15 +449,14 @@ class RecordsIndex:
         Change ids have no gaps, so an id that was not read (its change was moving between the two stores) is kept in
         `missing` and looked up again on every later sync; its record is then indexed anew."""
         t = time.monotonic()
-        self.con.execute("BEGIN IMMEDIATE")
-        try:
+        with self.write():
             since = meta_int(self.con, "change_id")
             anew = rebuild or not self.same_store(since)
             # A search stopped by its caller's time limit would roll the long build back and start over on every call.
             if inline and (anew or not since) and self.live.execute("SELECT count(*) FROM changes").fetchone()[0] > INLINE_BUILD_CHANGES:
                 raise NeedsBuild("the records index must be built first, which takes minutes: records.py index-sync --records")
             if anew:
-                reset(self.con, RECORDS_SCHEMA)
+                self.reset()
                 since = 0
             groups, top = self.new_changes(since)
             owed = self.look_up(r[0] for r in self.con.execute("SELECT change_id FROM missing"))
@@ -407,10 +475,6 @@ class RecordsIndex:
                     set_meta(self.con, "anchor", json.dumps([newest, ch["record_id"], ch["at"]]))
             set_meta(self.con, "change_id", top)
             missing = self.con.execute("SELECT count(*) FROM missing").fetchone()[0]
-            self.con.execute("COMMIT")
-        except BaseException:
-            self.con.execute("ROLLBACK")
-            raise
         return {"changes": len(seen), "records": len(groups), "change_id": top, "missing": missing, "seconds": round(time.monotonic() - t, 2)}
 
 
@@ -486,18 +550,12 @@ def scan_file(path, offset, line, marks):
         return turns, offset, line, first, last, file_marks(f, offset), restart
 
 
-class LogsIndex:
-    def __init__(self):
-        self.con = open_index(LOGS_INDEX, LOGS_SCHEMA)
+class LogsIndex(Index):
+    """The index of one transcript folder; another RECORDS_MEMORY_ROOT needs its own store or a rebuild."""
+    name, schema = LOGS_INDEX, LOGS_SCHEMA
 
-    def check_root(self, rebuild):
-        """The index belongs to one transcript folder; another RECORDS_MEMORY_ROOT needs its own store or a rebuild."""
-        root = str(R.MEMORY_ROOT.resolve())
-        row = self.con.execute("SELECT value FROM meta WHERE key='root'").fetchone()
-        if row and row[0] != root and not rebuild:
-            raise SystemExit(redact("the transcripts index was built for %s; run records.py index-sync --logs --rebuild to index %s" % (row[0], root)))
-        if row is None or row[0] != root:
-            set_meta(self.con, "root", root)
+    def source(self):
+        return {"root": str(R.MEMORY_ROOT.resolve())}
 
     def pending(self):
         """(path, stat, known row) of every transcript that appeared or changed since the last sync."""
@@ -519,11 +577,10 @@ class LogsIndex:
         """Index new transcript lines, one commit per file, newest files first; `seconds` bounds the work of one call."""
         t = time.monotonic()
         if rebuild:
-            self.con.execute("BEGIN IMMEDIATE")
-            reset(self.con, LOGS_SCHEMA)
-            self.con.execute("COMMIT")
-        self.check_root(rebuild)
-        todo = sorted(self.pending(), key=lambda x: -x[1].st_mtime_ns)
+            with self.write(renew=lambda: True):
+                pass
+        with self.read():
+            todo = sorted(self.pending(), key=lambda x: -x[1].st_mtime_ns)
         done, turns, failed = 0, 0, []
         # The same size with a new time is a rewrite, never growth: marks that cannot match make scan_file start over.
         args = [(p, row["offset"], row["lines"], None if st.st_size == row["size"] else row["marks"]) if row else (p, 0, 0, None)
@@ -542,12 +599,10 @@ class LogsIndex:
 
     def store(self, path, st, row, res):
         new, offset, lines, first, last, marks, restart = res
-        self.con.execute("BEGIN IMMEDIATE")
-        try:
+        with self.write():
             cur = self.con.execute("SELECT * FROM file WHERE path=?", (path,)).fetchone()
             if ((cur["offset"], cur["marks"]) if cur else None) != ((row["offset"], row["marks"]) if row else None):
-                self.con.execute("ROLLBACK")  # another process indexed these lines first
-                return 0
+                return 0  # another process indexed these lines first
             if cur is None:
                 rel = os.path.relpath(path, str(R.MEMORY_ROOT)).split(os.sep)
                 stem = rel[-1][:-len(".jsonl")]
@@ -567,11 +622,6 @@ class LogsIndex:
             self.con.execute("UPDATE file SET offset=?, lines=?, first_at=coalesce(first_at,?), last_at=coalesce(?,last_at), "
                              "size=?, mtime_ns=?, marks=? WHERE id=?",
                              (offset, lines, first, last, st.st_size, st.st_mtime_ns, marks, fid))
-            self.con.execute("COMMIT")
-        except BaseException:
-            if self.con.in_transaction:
-                self.con.execute("ROLLBACK")
-            raise
         return len(new)
 
 
@@ -631,7 +681,12 @@ def term_hits(con, fts, vocab, term):
 
 
 def clean_terms(terms):
-    out = [t for t in (" ".join(x.split()) for x in terms) if t]
+    """The search terms without repetitions; case does not count, as in the index."""
+    once = {}
+    for t in (" ".join(x.split()) for x in terms):
+        if t:
+            once.setdefault(t.lower(), t)
+    out = list(once.values())
     bad = [t for t in out if len(t) < 2]
     if bad or not out:
         raise SystemExit("refused: a search term needs at least 2 characters: %s" % " ".join(bad))
@@ -672,19 +727,6 @@ def keep_matching(groups, terms, any_term):
     return full, note
 
 
-class Snapshot:
-    """One read transaction, so that a sync by another process cannot change rows between two reads."""
-
-    def __init__(self, con):
-        self.con = con
-
-    def __enter__(self):
-        self.con.execute("BEGIN")
-
-    def __exit__(self, *exc):
-        self.con.execute("COMMIT")
-
-
 def try_sync(index, **kw):
     """Sync before a search; a busy index is searched as it is, with a note."""
     try:
@@ -699,7 +741,7 @@ def cmd_search(con, a):
     terms = clean_terms(a.terms)
     ix = RecordsIndex(con)
     try_sync(ix, inline=True)
-    with Snapshot(ix.con):
+    with ix.read():
         search_records(con, a, terms, ix.con)
 
 
@@ -781,7 +823,7 @@ def synced_logs(seconds=20):
 def cmd_log_search(con, a):
     terms = clean_terms(a.terms)
     ix = synced_logs(a.sync_seconds)
-    with Snapshot(ix.con):
+    with ix.read():
         search_logs(a, terms, ix.con)
 
 
@@ -821,8 +863,10 @@ def search_logs(a, terms, c):
 def cmd_log_read(con, a):
     """Print transcript turns around a line verbatim, tool results included, secrets masked."""
     session, _, agent = a.session.partition("/")
-    rows = synced_logs().con.execute("SELECT * FROM file WHERE session_id LIKE ? AND %s" % ("agent=?" if agent else "agent IS NULL"),
-                                   (session + "%", agent) if agent else (session + "%",)).fetchall()
+    ix = synced_logs()
+    with ix.read():
+        rows = ix.con.execute("SELECT * FROM file WHERE session_id LIKE ? AND %s" % ("agent=?" if agent else "agent IS NULL"),
+                              (session + "%", agent) if agent else (session + "%",)).fetchall()
     if len(rows) != 1:
         raise SystemExit("%d transcripts match %s; give the full session id" % (len(rows), a.session))
     if not os.path.exists(rows[0]["path"]):
@@ -863,63 +907,121 @@ log      file(id, path, project, session_id, agent, lines, first_at, last_at); t
          turn_fts holds no text: use turn_text(turn.id)"""
 
 
+BLANK = r"(?:\s|--[^\n]*(?:\n|$)|/\*.*?\*/)*"
+EXPLAIN = re.compile(BLANK + r"explain\b(?:" + BLANK + r"query\b" + BLANK + r"plan\b)?", re.I | re.S)
+
+
+def allow(action, arg1, arg2, dbname, trigger):
+    """Authorizer of read-only SQL: nothing but reading tables and calling functions."""
+    ok = (action in READ_ACTIONS or (action == sqlite3.SQLITE_FUNCTION and arg2 != "load_extension")
+          or (action == sqlite3.SQLITE_PRAGMA and arg1 == "data_version" and arg2 is None))  # FTS5 reads it on every query
+    return sqlite3.SQLITE_OK if ok else sqlite3.SQLITE_DENY
+
+
+def open_stores():
+    """A connection to the store as `main` and to the archive, where there is one, as `archive`."""
+    db = sqlite3.connect(R.db_path().resolve().as_uri() + "?mode=ro", uri=True, isolation_level=None, timeout=R.BUSY_MS / 1000)
+    archive = R.HOME / getattr(R, "ARCHIVE_NAME", "records-archive.sqlite3")
+    if archive.exists():
+        db.execute("ATTACH ? AS archive", (archive.resolve().as_uri() + "?mode=rw",))
+    return db
+
+
+def run_sql(db, query, count):
+    """(cursor, up to `count` rows, or all when negative) of one statement; exits with a plain message when SQLite refuses it."""
+    try:
+        cur = db.execute(query)
+        return cur, cur.fetchall() if count < 0 else cur.fetchmany(count)
+    except sqlite3.Warning as e:
+        raise SystemExit("refused: %s" % e)
+    except sqlite3.DatabaseError as e:
+        why = "stopped after %g s; narrow the query" % SQL_SECONDS if "interrupted" in str(e) else str(e)
+        raise SystemExit("sql: %s%s" % (why, "\n" + SQL_HELP if "no such" in why else ""))
+
+
+def databases_read(query):
+    """Names of the databases a statement reads, as SQLite resolves them, found without opening an index file.
+
+    The statement is compiled and not run. Empty copies of both indexes stand in for them, attached in the order of
+    cmd_sql(), so every name resolves to the same database there. Two reports are joined: the authorizer names the database
+    of every column, also in a join that SQLite leaves out, but not that of an unqualified count(*); the compiled program
+    begins with one Transaction per database it opens. SQLite does not promise the format of that program. Should it change,
+    an index that goes unreported is not attached and the query fails with "no such table"; it is never read unsynced."""
+    db, used = open_stores(), set()
+    for name, schema in (("idx", RECORDS_SCHEMA), ("log", LOGS_SCHEMA)):
+        db.execute("ATTACH ':memory:' AS %s" % name)
+        for stmt in statements(schema):
+            db.execute(re.sub(r"^(CREATE (?:VIRTUAL TABLE|TABLE|INDEX)) ", r"\1 %s." % name, stmt))
+    db.create_function("turn_text", 1, lambda turn: None)
+
+    names = {r[0]: r[1] for r in db.execute("PRAGMA database_list")}
+
+    def note(action, arg1, arg2, dbname, trigger):
+        if action == sqlite3.SQLITE_READ:
+            used.add(dbname)
+        elif action == sqlite3.SQLITE_FUNCTION and arg2 == "turn_text":
+            used.add("log")
+        return allow(action, arg1, arg2, dbname, trigger)
+
+    db.set_authorizer(note)
+    _, program = run_sql(db, "EXPLAIN " + EXPLAIN.sub("", query, count=1) if EXPLAIN.match(query) else "EXPLAIN " + query, -1)
+    used.update(names.get(p1) for _, op, p1, *_ in program if op == "Transaction")
+    db.close()
+    return used
+
+
+def unique_names(columns):
+    """Column names with _2, _3 … added to repeated ones, since a JSON object holds each name once."""
+    names, taken, following = [], set(), {}
+    for base in columns:
+        name, n = base, following.get(base, 2)
+        while name in taken:
+            name, n = "%s_%d" % (base, n), n + 1
+        following[base] = n
+        taken.add(name)
+        names.append(name)
+    return names
+
+
 def cmd_sql(con, a):
-    """Run one read-only statement over both stores and both indexes.
+    """Run one read-only statement over both stores and the indexes it names; an index it does not name is not opened.
 
     Masking guards against printing a credential by accident; a query can still take one apart, as any file read could."""
     if not a.query:
         say(SQL_HELP)
         return
-    try:
-        try_sync(RecordsIndex(con), inline=True)
-    except NeedsBuild as e:
-        if re.search(r"\bidx\b", a.query, re.I):
-            raise
-        say("note: %s" % e, file=sys.stderr)
-    synced_logs()
-    db = sqlite3.connect(R.db_path().resolve().as_uri() + "?mode=ro", uri=True, isolation_level=None, timeout=R.BUSY_MS / 1000)
-    for name, file in (("archive", getattr(R, "ARCHIVE_NAME", "records-archive.sqlite3")), ("idx", RECORDS_INDEX), ("log", LOGS_INDEX)):
-        if (R.HOME / file).exists():
-            db.execute("ATTACH ? AS %s" % name, ((R.HOME / file).resolve().as_uri() + "?mode=rw",))
+    used, indexes = databases_read(a.query), []
+    if "idx" in used:
+        indexes.append(("idx", RecordsIndex(con), ("passage_fts", "passage_vocab")))
+        try_sync(indexes[-1][1], inline=True)
+    if "log" in used:
+        indexes.append(("log", synced_logs(), ("turn_fts", "turn_vocab")))
+    db = open_stores()
+    for name, ix, _ in indexes:
+        db.execute("ATTACH ? AS %s" % name, (ix.path.resolve().as_uri() + "?mode=rw",))
     db.execute("PRAGMA query_only=ON")
-    reader = sqlite3.connect((R.HOME / LOGS_INDEX).resolve().as_uri() + "?mode=rw", uri=True)
-    reader.row_factory = sqlite3.Row
+    db.execute("BEGIN")
+    for name, ix, virtual in indexes:
+        ix.check(db, name)
+        for t in virtual:
+            db.execute("SELECT * FROM %s.%s LIMIT 0" % (name, t))  # connects it before the authorizer refuses its setup
 
     def text_of(turn):
-        r = reader.execute("SELECT t.*, f.path FROM turn t JOIN file f ON f.id=t.file_id WHERE t.id=?", (turn,)).fetchone()
+        c = db.cursor()
+        c.row_factory = sqlite3.Row
+        r = c.execute("SELECT t.*, f.path FROM log.turn t JOIN log.file f ON f.id=t.file_id WHERE t.id=?", (turn,)).fetchone()
         return turn_text(r) if r else None
 
-    def allow(action, arg1, arg2, dbname, trigger):
-        ok = (action in READ_ACTIONS or (action == sqlite3.SQLITE_FUNCTION and arg2 != "load_extension")
-              or (action == sqlite3.SQLITE_PRAGMA and arg1 == "data_version" and arg2 is None))  # FTS5 reads it on every query
-        return sqlite3.SQLITE_OK if ok else sqlite3.SQLITE_DENY
-
     db.create_function("turn_text", 1, text_of)
-    for t in ("idx.passage_fts", "idx.passage_vocab", "log.turn_fts", "log.turn_vocab"):
-        db.execute("SELECT * FROM %s LIMIT 0" % t)  # connects the virtual tables before the authorizer refuses their setup
     end = time.monotonic() + SQL_SECONDS
     db.set_authorizer(allow)
     db.set_progress_handler(lambda: time.monotonic() > end, 100000)
     # The handler runs between SQLite's steps only; one long function call is ended by the system, which harms no reader.
     signal.signal(signal.SIGALRM, signal.SIG_DFL)
     signal.alarm(int(SQL_SECONDS) + 5)
-    try:
-        cur = db.execute(a.query)
-        rows = cur.fetchmany(a.limit + 1)
-    except sqlite3.Warning as e:
-        raise SystemExit("refused: %s" % e)
-    except sqlite3.DatabaseError as e:
-        why = "stopped after %g s; narrow the query" % SQL_SECONDS if "interrupted" in str(e) else str(e)
-        raise SystemExit("sql: %s%s" % (why, "\n" + SQL_HELP if "no such" in why else ""))
+    cur, rows = run_sql(db, a.query, a.limit + 1)
     signal.alarm(0)
-    names = []
-    for d in cur.description or ():
-        base = name = redact(d[0])
-        n = 1
-        while name in names:
-            n += 1
-            name = "%s_%d" % (base, n)
-        names.append(name)
+    names = unique_names(redact(d[0]) for d in cur.description or ())
 
     def cell(v):
         v = v.decode("utf-8", "replace") if isinstance(v, bytes) else v
