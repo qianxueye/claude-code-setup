@@ -106,27 +106,36 @@ class Index:
             if left and not os.path.lexists(str(self.path)):
                 self.refuse(left[0], "is left over from a deleted index; delete it too")
             self.create()
-        for p in (self.path, *side):
+        for p in side:
             try:
-                st = os.lstat(str(p))
-                for _ in range(20 if p == self.path else 0):  # create() of another process gives the index a second name for a moment
-                    if st.st_nlink == 1:
-                        break
-                    time.sleep(0.05)
-                    st = os.lstat(str(p))
+                self.check_file(p, os.lstat(str(p)))
             except FileNotFoundError:
                 continue
-            if not stat.S_ISREG(st.st_mode):
-                self.refuse(p, "is a link or not a file; an index must be a file of its own")
-            if st.st_nlink != 1:
-                self.refuse(p, "has a second name (hard link); an index must be a file of its own, so delete the name that is not needed")
-            if st.st_uid != os.getuid() or st.st_mode & 0o077:
-                self.refuse(p, "must belong to you and be closed to group and other (chmod 600)")
-        with open(str(self.path), "rb") as f:
-            head = f.read(100)
+        # One descriptor serves every check of the index itself, so nothing can take its place between them.
+        try:
+            fd = os.open(str(self.path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError as e:
+            self.refuse(self.path, "cannot be opened as a file of its own: %s" % e.strerror)
+        try:
+            for _ in range(20):  # create() of another process gives the index a second name for a moment
+                if os.fstat(fd).st_nlink == 1:
+                    break
+                time.sleep(0.05)
+            self.check_file(self.path, os.fstat(fd))
+            head = os.read(fd, 100)
+        finally:
+            os.close(fd)
         # The marker is in the file from its birth and never changes, so the header is right even while a WAL holds newer pages.
         if head[:16] != b"SQLite format 3\0" or int.from_bytes(head[68:72], "big") != MARKERS[self.name]:
             self.refuse(self.path, "is not a search index; move it away")
+
+    def check_file(self, path, st):
+        if not stat.S_ISREG(st.st_mode):
+            self.refuse(path, "is a link or not a file; an index must be a file of its own")
+        if st.st_nlink != 1:
+            self.refuse(path, "has a second name (hard link); an index must be a file of its own, so delete the name that is not needed")
+        if st.st_uid != os.getuid() or st.st_mode & 0o077:
+            self.refuse(path, "must belong to you and be closed to group and other (chmod 600)")
 
     def create(self):
         """Build an empty index under a temporary name and publish it whole; a file that appears meanwhile stays."""
