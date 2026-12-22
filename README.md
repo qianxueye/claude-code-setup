@@ -92,6 +92,12 @@
   - `memory-update` 换正文时必须同时给 `--description`；原说明仍然成立时加 `--keep-description`。`--label` 改链接文字。
   - `records.py check` 会报告没有 description 的索引条目，以及旧格式里残留的说明文字；用 `memory-index --normalize` 改成新格式。
   - `memory-index --check` 在 MEMORY.md 超过字节或行数预算的 80% 时多输出一行 `WARNING`，退出码不变；可以放进每日任务，提前提醒清理索引。
+- 检索（`records_search.py`，须与 `records.py` 放在同一目录；需要 SQLite 3.43 及以上，带 FTS5）：
+  - `records.py search 词…`：全文检索全部记录，按相关度排序，给出字段、行号和片段。每个词按子串匹配，至少 2 个字符，中文可用。`--history` 连同后来被改掉的文字一起搜，结果带变更号；`read <id> --line N [--at 变更号]` 读那一段。
+  - `records.py log-search 词…`：检索 Claude Code 的原始会话日志（用户文字、助手文字、工具输入），`log-read <会话> --line N` 读前后几行，含工具结果。默认不搜子 agent，加 `--subagents` 才搜。
+  - `records.py sql "SELECT …"`：只读 SQL，可同时查记录库和两个索引；只打开语句用到的索引；不带语句时列出可查的表。
+  - 两个索引文件 `records-index.sqlite3`、`transcripts-index.sqlite3` 放在库目录里，由记录库和会话日志派生，可以随时删除（连同同名的 `-wal`、`-shm`）。文件带有专用标记；同名但没有标记的文件、链接，或同组和他人可访问的文件，一律拒绝使用，不会改动。换用另一个 `RECORDS_MEMORY_ROOT` 时，日志索引要用 `index-sync --logs --rebuild` 重建。每次检索前自动补齐；首次构建较慢，先运行 `records.py index-sync --jobs 3`，之后可放进每日任务。日志索引不另存原文，会话日志被删除后只能知道它曾经命中。
+  - 输出会遮盖形似凭据的文字。索引可能含敏感内容，权限为 0600，不要导出或公开。
 - 路径默认在家目录下，可用环境变量覆盖：`RECORDS_HOME`（默认 `~/records-store`）、`RECORDS_MEMORY_ROOT`（默认 `~/.claude/projects`）、`RECORDS_DEFAULT_SLUG`（默认由当前目录推出）。写入时要设 `RECORDS_ACTOR`。队列任务防重号：`RECORDS_QUEUE_TASKS`（逗号分隔的任务记录 id，默认空，即不检查）列出的记录在 `task-add`/`task-update` 时，若有两行以同一个条目 id 开头就拒绝；行首格式由 `RECORDS_QUEUE_ITEM_RE` 指定（默认 `^\s*-?\s*(\S+)\. \[`，与欠账守卫示例来源读取队列行的写法相同，第 1 组为条目 id）。`RECORDS_NO_REF_REPOS`（逗号分隔的 Codex 仓库键，默认空）列出的仓库里，分支已删除的运行也可按已合并的 PR 关闭。
 - `records.py queue-archive <队列记录 id> [--apply] [--age-hours N]`：把队列记录里超过 `--age-hours`（默认 24，普通配置）没有变化、且没有被 `[wait]` 行指向的 `[done]` 行，原样移到 `<id>-archive` 记录；默认只打印计划，加 `--apply` 才在一个事务里写两条记录。归档记录应写进环境变量 `RECORDS_LIVING_TASKS`（逗号分隔），否则会被当作可关闭的任务。
 - 权限：库目录 0700，数据库和 `-wal`/`-shm` 0600，打开已有的库时也会收紧到这个权限；生成的 Markdown 一律是 0400；从旧版本升级后运行一次 `records.py render`，把内容没变的旧文件也收紧到 0400，`check` 会报告仍能被其他用户读取的生成文件。`backup` 先写临时文件并校验，目标已存在时拒绝，不会覆盖。`--dry-run` 和不带 `--apply` 的命令以只读方式打开库，不建库也不迁移。
