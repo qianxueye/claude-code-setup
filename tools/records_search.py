@@ -113,6 +113,13 @@ class Index:
                 continue
             if not stat.S_ISREG(st.st_mode):
                 self.refuse(p, "is a link or not a file; an index must be a file of its own")
+            for _ in range(20 if p == self.path else 0):  # create() of another process gives the index a second name for a moment
+                if st.st_nlink == 1:
+                    break
+                time.sleep(0.05)
+                st = os.lstat(str(p))
+            if st.st_nlink != 1:
+                self.refuse(p, "has a second name (hard link); an index must be a file of its own, so delete the name that is not needed")
             if st.st_uid != os.getuid() or st.st_mode & 0o077:
                 self.refuse(p, "must belong to you and be closed to group and other (chmod 600)")
         with open(str(self.path), "rb") as f:
@@ -159,6 +166,9 @@ class Index:
             raise SystemExit(redact("the transcripts index was built for %s; run records.py index-sync --logs --rebuild to index %s"
                                     % (held.get("root"), self.key.get("root"))))
 
+    def check_ready(self, con, db="main"):
+        """Stop a reader when the index cannot answer yet, for instance while another process builds it."""
+
     def old_layout(self):
         row = self.con.execute("SELECT value FROM meta WHERE key='version'").fetchone()
         return row is None or row[0] != self.key["version"]
@@ -178,9 +188,12 @@ class Index:
                 self.con.execute("ROLLBACK")
             raise
 
+    @contextlib.contextmanager
     def read(self):
         """One read transaction, so that a sync by another process cannot change rows between two reads."""
-        return self.transaction("BEGIN")
+        with self.transaction("BEGIN"):
+            self.check_ready(self.con)
+            yield
 
     def write(self, renew=None):
         """One write transaction; `renew` tells, once the lock is held, whether to empty the index first."""
@@ -434,14 +447,20 @@ class RecordsIndex(Index):
             self.put_current(rid, last["kind"], before, last)
         return seen
 
-    def same_store(self, since):
+    def same_store(self, since, con=None, db="main"):
         """Whether the newest indexed change is still the one the store holds; false after an older copy was put back."""
-        row = self.con.execute("SELECT value FROM meta WHERE key='anchor'").fetchone()
+        row = (con or self.con).execute("SELECT value FROM %s.meta WHERE key='anchor'" % db).fetchone()
         if not since or row is None:
             return not since
         i, rid, at = json.loads(row[0])
         ch = self.look_up([i]).get(i)
         return ch is not None and [ch["record_id"], ch["at"]] == [rid, at]
+
+    def check_ready(self, con, db="main"):
+        """An index that was never filled, or was made from another state of the store, would answer with nothing or with old rows."""
+        row = con.execute("SELECT value FROM %s.meta WHERE key='change_id'" % db).fetchone()
+        if row is None or not self.same_store(int(row[0]), con, db):
+            raise NeedsBuild("the records index is not built yet, or another process is building it; try again later or run: records.py index-sync --records")
 
     def sync(self, rebuild=False, inline=False):
         """Bring the index up to the store's newest change; returns counts. inline: a search is waiting for it.
@@ -561,7 +580,7 @@ class LogsIndex(Index):
         """(path, stat, known row) of every transcript that appeared or changed since the last sync."""
         known = {r["path"]: r for r in self.con.execute("SELECT * FROM file")}
         out = []
-        for base, _, names in os.walk(str(R.MEMORY_ROOT)):
+        for base, _, names in os.walk(self.key["root"]):
             for n in names:
                 if n.endswith(".jsonl"):
                     p = os.path.join(base, n)
@@ -604,7 +623,7 @@ class LogsIndex(Index):
             if ((cur["offset"], cur["marks"]) if cur else None) != ((row["offset"], row["marks"]) if row else None):
                 return 0  # another process indexed these lines first
             if cur is None:
-                rel = os.path.relpath(path, str(R.MEMORY_ROOT)).split(os.sep)
+                rel = os.path.relpath(path, self.key["root"]).split(os.sep)
                 stem = rel[-1][:-len(".jsonl")]
                 sub = len(rel) > 2
                 fid = self.con.execute("INSERT INTO file(path,project,session_id,agent) VALUES(?,?,?,?)",
@@ -907,8 +926,22 @@ log      file(id, path, project, session_id, agent, lines, first_at, last_at); t
          turn_fts holds no text: use turn_text(turn.id)"""
 
 
-BLANK = r"(?:\s|--[^\n]*(?:\n|$)|/\*.*?\*/)*"
-EXPLAIN = re.compile(BLANK + r"explain\b(?:" + BLANK + r"query\b" + BLANK + r"plan\b)?", re.I | re.S)
+BLANK = re.compile(r"[\s;]+|--[^\n]*|/\*.*?(?:\*/|\Z)", re.S)  # one piece of space, empty statement or comment
+
+
+def bare_statement(query):
+    """The statement without what may stand before it: space, empty statements, comments, EXPLAIN or EXPLAIN QUERY PLAN."""
+    at = 0
+    for word in (None, "explain", "query", "plan"):
+        if word:
+            if query[at:at + len(word)].lower() != word:
+                break
+            at += len(word)
+        m = BLANK.match(query, at)
+        while m:
+            at = m.end()
+            m = BLANK.match(query, at)
+    return query[at:]
 
 
 def allow(action, arg1, arg2, dbname, trigger):
@@ -964,7 +997,7 @@ def databases_read(query):
         return allow(action, arg1, arg2, dbname, trigger)
 
     db.set_authorizer(note)
-    _, program = run_sql(db, "EXPLAIN " + EXPLAIN.sub("", query, count=1) if EXPLAIN.match(query) else "EXPLAIN " + query, -1)
+    _, program = run_sql(db, "EXPLAIN " + bare_statement(query), -1)
     used.update(names.get(p1) for _, op, p1, *_ in program if op == "Transaction")
     db.close()
     return used
@@ -990,7 +1023,11 @@ def cmd_sql(con, a):
     if not a.query:
         say(SQL_HELP)
         return
+    # A progress handler runs between SQLite's steps only; whatever takes longer is ended by the system, which harms no reader.
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.alarm(int(SQL_SECONDS) + 5)
     used, indexes = databases_read(a.query), []
+    signal.alarm(0)
     if "idx" in used:
         indexes.append(("idx", RecordsIndex(con), ("passage_fts", "passage_vocab")))
         try_sync(indexes[-1][1], inline=True)
@@ -1003,6 +1040,7 @@ def cmd_sql(con, a):
     db.execute("BEGIN")
     for name, ix, virtual in indexes:
         ix.check(db, name)
+        ix.check_ready(db, name)
         for t in virtual:
             db.execute("SELECT * FROM %s.%s LIMIT 0" % (name, t))  # connects it before the authorizer refuses its setup
 
@@ -1016,8 +1054,6 @@ def cmd_sql(con, a):
     end = time.monotonic() + SQL_SECONDS
     db.set_authorizer(allow)
     db.set_progress_handler(lambda: time.monotonic() > end, 100000)
-    # The handler runs between SQLite's steps only; one long function call is ended by the system, which harms no reader.
-    signal.signal(signal.SIGALRM, signal.SIG_DFL)
     signal.alarm(int(SQL_SECONDS) + 5)
     cur, rows = run_sql(db, a.query, a.limit + 1)
     signal.alarm(0)
