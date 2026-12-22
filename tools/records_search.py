@@ -28,6 +28,7 @@ SNIPPET_CHARS = 160
 SQL_SECONDS = float(os.environ.get("RECORDS_SQL_SECONDS") or 20)
 VARIANTS_PER_QUERY = 200
 FTS_BUFFER_BYTES = 32 << 20  # new index entries held in memory before they are written
+INLINE_BUILD_CHANGES = 5000  # a search builds an absent index itself only for a store up to this many changes
 MARK_BYTES = 1024      # bytes hashed at the head and at the indexed end of a transcript to notice that it was rewritten
 END = "\n\n"  # closes every indexed text, so a two-character word at its end still starts a trigram
 
@@ -318,8 +319,8 @@ class RecordsIndex:
         ch = self.look_up([i]).get(i)
         return ch is not None and [ch["record_id"], ch["at"]] == [rid, at]
 
-    def sync(self, rebuild=False):
-        """Bring the index up to the store's newest change; returns counts.
+    def sync(self, rebuild=False, inline=False):
+        """Bring the index up to the store's newest change; returns counts. inline: a search is waiting for it.
 
         Change ids have no gaps, so an id that was not read (its change was moving between the two stores) is kept in
         `missing` and looked up again on every later sync; its record is then indexed anew."""
@@ -327,7 +328,11 @@ class RecordsIndex:
         self.con.execute("BEGIN IMMEDIATE")
         try:
             since = meta_int(self.con, "change_id")
-            if rebuild or not self.same_store(since):
+            anew = rebuild or not self.same_store(since)
+            # A search stopped by its caller's time limit would roll the long build back and start over on every call.
+            if inline and (anew or not since) and self.live.execute("SELECT count(*) FROM changes").fetchone()[0] > INLINE_BUILD_CHANGES:
+                raise SystemExit("the records index must be built first, which takes minutes: records.py index-sync --records")
+            if anew:
                 reset(self.con, RECORDS_SCHEMA)
                 since = 0
             groups, top = self.new_changes(since)
@@ -626,7 +631,7 @@ def try_sync(index, **kw):
 def cmd_search(con, a):
     terms = clean_terms(a.terms)
     ix = RecordsIndex(con)
-    try_sync(ix)
+    try_sync(ix, inline=True)
     with Snapshot(ix.con):
         search_records(con, a, terms, ix.con)
 
@@ -791,7 +796,7 @@ def cmd_sql(con, a):
     if not a.query:
         print(SQL_HELP)
         return
-    try_sync(RecordsIndex(con))
+    try_sync(RecordsIndex(con), inline=True)
     LogsIndex()
     db = sqlite3.connect(R.db_path().resolve().as_uri() + "?mode=ro", uri=True, isolation_level=None, timeout=R.BUSY_MS / 1000)
     for name, file in (("archive", getattr(R, "ARCHIVE_NAME", "records-archive.sqlite3")), ("idx", RECORDS_INDEX), ("log", LOGS_INDEX)):
