@@ -109,15 +109,15 @@ class Index:
         for p in (self.path, *side):
             try:
                 st = os.lstat(str(p))
+                for _ in range(20 if p == self.path else 0):  # create() of another process gives the index a second name for a moment
+                    if st.st_nlink == 1:
+                        break
+                    time.sleep(0.05)
+                    st = os.lstat(str(p))
             except FileNotFoundError:
                 continue
             if not stat.S_ISREG(st.st_mode):
                 self.refuse(p, "is a link or not a file; an index must be a file of its own")
-            for _ in range(20 if p == self.path else 0):  # create() of another process gives the index a second name for a moment
-                if st.st_nlink == 1:
-                    break
-                time.sleep(0.05)
-                st = os.lstat(str(p))
             if st.st_nlink != 1:
                 self.refuse(p, "has a second name (hard link); an index must be a file of its own, so delete the name that is not needed")
             if st.st_uid != os.getuid() or st.st_mode & 0o077:
@@ -459,7 +459,8 @@ class RecordsIndex(Index):
     def check_ready(self, con, db="main"):
         """An index that was never filled, or was made from another state of the store, would answer with nothing or with old rows."""
         row = con.execute("SELECT value FROM %s.meta WHERE key='change_id'" % db).fetchone()
-        if row is None or not self.same_store(int(row[0]), con, db):
+        since = int(row[0]) if row else 0
+        if not (self.same_store(since, con, db) if since else row and not self.live.execute("SELECT 1 FROM changes LIMIT 1").fetchone()):
             raise NeedsBuild("the records index is not built yet, or another process is building it; try again later or run: records.py index-sync --records")
 
     def sync(self, rebuild=False, inline=False):
