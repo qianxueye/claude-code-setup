@@ -106,34 +106,40 @@ class Index:
             if left and not os.path.lexists(str(self.path)):
                 self.refuse(left[0], "is left over from a deleted index; delete it too")
             self.create()
-        for p in side:
-            try:
-                self.check_file(p, os.lstat(str(p)))
-            except FileNotFoundError:
-                continue
-        # One descriptor serves every check of the index itself, so nothing can take its place between them.
         try:
             fd = os.open(str(self.path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except OSError as e:
             self.refuse(self.path, "cannot be opened as a file of its own: %s" % e.strerror)
         try:
-            for _ in range(20):  # create() of another process gives the index a second name for a moment
-                if os.fstat(fd).st_nlink == 1:
-                    break
-                time.sleep(0.05)
-            self.check_file(self.path, os.fstat(fd))
+            st = os.fstat(fd)
+            self.check_file(self.path, st)
             head = os.read(fd, 100)
         finally:
             os.close(fd)
         # The marker is in the file from its birth and never changes, so the header is right even while a WAL holds newer pages.
         if head[:16] != b"SQLite format 3\0" or int.from_bytes(head[68:72], "big") != MARKERS[self.name]:
             self.refuse(self.path, "is not a search index; move it away")
+        # The marker tells whose the index is, whatever other names the file has. Side files carry none, so theirs must be the only one.
+        for p in side:
+            try:
+                sst = os.lstat(str(p))
+            except FileNotFoundError:
+                continue
+            self.check_file(p, sst)
+            if sst.st_nlink != 1:
+                self.refuse(p, "has a second name (hard link); delete the name that is not needed")
+        # SQLite opens by name: the name must still lead to the file checked above. Against another program of the same user that
+        # swaps files after this, only the owner-only store directory helps; such a program could change the store itself.
+        try:
+            now = os.lstat(str(self.path))
+        except FileNotFoundError:
+            now = None
+        if now is None or (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+            self.refuse(self.path, "was replaced meanwhile; run the command again")
 
     def check_file(self, path, st):
         if not stat.S_ISREG(st.st_mode):
             self.refuse(path, "is a link or not a file; an index must be a file of its own")
-        if st.st_nlink != 1:
-            self.refuse(path, "has a second name (hard link); an index must be a file of its own, so delete the name that is not needed")
         if st.st_uid != os.getuid() or st.st_mode & 0o077:
             self.refuse(path, "must belong to you and be closed to group and other (chmod 600)")
 
