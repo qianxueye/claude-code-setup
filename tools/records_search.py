@@ -18,7 +18,8 @@ R = None  # the records.py module, set by its search_tool()
 
 RECORDS_INDEX = "records-index.sqlite3"
 LOGS_INDEX = "transcripts-index.sqlite3"
-VERSION = "1"  # raise it when a table or the indexed text changes; a different stored value rebuilds the index
+# Raise a version when a table or the indexed text changes; an index with another version is built again.
+VERSIONS = {RECORDS_INDEX: "2", LOGS_INDEX: "1"}
 # Plain configuration, none of it decides behaviour beyond output size and speed.
 PASSAGE_CHARS = 1500   # a passage closes at the first line end after this many characters
 PASSAGE_OVERLAP = 80   # characters repeated when one long line is cut into several passages
@@ -60,30 +61,58 @@ CREATE VIRTUAL TABLE turn_vocab USING fts5vocab(turn_fts, 'row');
 # ---------------------------------------------------------------- index files
 
 def open_index(name, schema):
-    """Open an index file read-write, owner-only, creating or replacing it when its version differs."""
-    R.HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
+    """Open an index file read-write, owner-only, creating it, or emptying it when its version differs.
+
+    A file that is not one of these indexes, or a link to another file, is refused: emptying it could destroy a source."""
     path = R.HOME / name
+    if path.is_symlink():
+        raise SystemExit("refused: %s is a link; an index must be a file of its own" % path)
+    R.HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
         os.close(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     except FileExistsError:
         pass
+    private_files(name)
     con = sqlite3.connect(str(path), timeout=R.BUSY_MS / 1000, isolation_level=None)
     con.row_factory = sqlite3.Row
+    con.execute("PRAGMA busy_timeout=%d" % R.BUSY_MS)
+    check_identity(con, path, schema)
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA synchronous=NORMAL")
     con.execute("PRAGMA cache_size=-131072")
-    if stored_version(con) != VERSION:
+    if stored_version(con) != VERSIONS[name]:
         con.execute("BEGIN IMMEDIATE")
         try:
-            if stored_version(con) != VERSION:
+            if stored_version(con) != VERSIONS[name]:
                 reset(con, schema)
+                set_meta(con, "version", VERSIONS[name])
             con.execute("COMMIT")
         except BaseException:
             con.execute("ROLLBACK")
             raise
-    for suffix in ("", "-wal", "-shm"):
-        R.drop_group_other(pathlib.Path(str(path) + suffix))
+    private_files(name)
     return con
+
+
+def private_files(name):
+    """Make the store directory and an index owner-only; exit when a mode stays open, as private_store does for the store."""
+    for p in (R.HOME, *(pathlib.Path(str(R.HOME / name) + x) for x in ("", "-wal", "-shm"))):
+        R.drop_group_other(p)
+        try:
+            mode = os.stat(str(p)).st_mode
+        except FileNotFoundError:
+            continue
+        if mode & 0o077:
+            raise SystemExit("%s is readable by group or other and cannot be made private; fix its owner or mode" % p)
+
+
+def check_identity(con, path, schema):
+    """Refuse a database that holds tables but is not this index."""
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+    own = set(re.findall(r"CREATE (?:VIRTUAL )?TABLE (\w+)", schema))
+    foreign = {t for t in tables if t not in own and not re.match(r"(?:passage|turn)_fts_", t)}
+    if tables and (foreign or stored_version(con) is None):
+        raise SystemExit("refused: %s is not a search index; move it away" % path)
 
 
 def stored_version(con):
@@ -94,7 +123,8 @@ def stored_version(con):
 
 
 def reset(con, schema):
-    """Drop every table of an index and create it empty, inside the caller's transaction."""
+    """Drop every table of an index and create it empty but for its version, inside the caller's transaction."""
+    version = stored_version(con)
     for pattern in ("%_vocab", "%_fts", "%"):
         for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE ? AND name NOT LIKE 'sqlite_%'",
                              (pattern,)).fetchall():
@@ -104,7 +134,8 @@ def reset(con, schema):
             con.execute(stmt)
     for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%_fts'").fetchall():
         con.execute('INSERT INTO "%s"("%s", rank) VALUES(\'hashsize\', %d)' % (r[0], r[0], FTS_BUFFER_BYTES))
-    con.execute("INSERT INTO meta VALUES('version', ?)", (VERSION,))
+    if version is not None:
+        set_meta(con, "version", version)
 
 
 def meta_int(con, key):
@@ -165,9 +196,9 @@ def passages(text):
 
 
 def added_text(old, new):
-    """Every place where new differs from old, each with up to CONTEXT_CHARS of its line on both sides."""
+    """[(line number in new, text)] for every place where new differs from old, with up to CONTEXT_CHARS of its line on both sides."""
     if old is None:
-        return new
+        return [(1, new)]
     spans, at = [], 0
     for op in R.text_delta(old, new):
         if isinstance(op, int) and op > 0:
@@ -182,12 +213,31 @@ def added_text(old, new):
         else:
             spans.append([lo, hi])
         at = end
-    return "\n".join(new[lo:hi] for lo, hi in spans)
+    out, line, pos = [], 1, 0
+    for lo, hi in spans:
+        line += new.count("\n", pos, lo)
+        pos = lo
+        out.append((line, new[lo:hi]))
+    return out
 
 
 def clean(text):
     """Text that SQLite and the terminal accept: half a surrogate pair becomes a question mark."""
     return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def masked(value):
+    """A JSON value with every string and key masked."""
+    if isinstance(value, dict):
+        return {redact(str(k)): masked(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [masked(v) for v in value]
+    return redact(value) if isinstance(value, str) else value
+
+
+def say(text, file=None):
+    """Print one line or block, masked; every line this module prints goes through here or through masked()."""
+    print(redact(text), file=file or sys.stdout)
 
 
 def redact(text):
@@ -201,21 +251,22 @@ class RecordsIndex:
     def __init__(self, con):
         self.live, self.con = con, open_index(RECORDS_INDEX, RECORDS_SCHEMA)
 
-    def put_passages(self, rid, change_id, at, field, text):
+    def put_passages(self, rid, change_id, at, field, text, first=1):
         """Index one field; the keys below the top level are content too (interface strings, record ids) and lead its text."""
         keys = field.partition(".")[2]
         for line, piece in passages(redact(keys + ": " + text if keys else text)):
             if not piece.strip():
                 continue
             c = self.con.execute("INSERT INTO passage(record_id,change_id,at,field,line,text) VALUES(?,?,?,?,?,?)",
-                                 (rid, change_id, at, clean(field), line, piece))
+                                 (rid, change_id, at, clean(field), first + line - 1, piece))
             self.con.execute("INSERT INTO passage_fts(rowid,text) VALUES(?,?)", (c.lastrowid, piece + END))
 
     def put_history(self, rid, ch, payload, before):
         old = fields_of(before)
         for field, text in fields_of(payload).items():
             if text != old.get(field):
-                self.put_passages(rid, ch["id"], ch["at"], field, added_text(old.get(field), text))
+                for line, piece in added_text(old.get(field), text):
+                    self.put_passages(rid, ch["id"], ch["at"], field, piece, line)
 
     def put_current(self, rid, kind, state, ch):
         """Replace the passages of the record's present state; they carry a NULL change_id."""
@@ -289,7 +340,7 @@ class RecordsIndex:
         try:
             versions = self.versions(rid, rows)
         except ValueError as e:  # the store's own `check` reports it too; the present state is still searchable
-            print("note: history of %s is not searchable: %s" % (rid, e), file=sys.stderr)
+            say("note: history of %s is not searchable: %s" % (rid, e), file=sys.stderr)
             self.forget(rid)
             rec = R.get_record(self.live, rid)
             if rec:
@@ -387,12 +438,17 @@ def log_blocks(d):
 
 
 def file_marks(f, offset):
-    """Hash of the first and of the last indexed bytes: equal while the file only grows."""
+    """Hash of the first and of the last indexed bytes: equal while the file only grows.
+
+    Claude Code only appends. A file that grew and was also changed in its middle is not noticed; --rebuild reads all again."""
     f.seek(0)
     h = hashlib.sha256(f.read(min(offset, MARK_BYTES)))
     f.seek(max(0, offset - MARK_BYTES))
     h.update(f.read(min(offset, MARK_BYTES)))
     return h.hexdigest()[:32]
+
+
+TURN_TYPE = re.compile(rb'"type"\s*:\s*"(?:user|assistant)"')
 
 
 def scan_file(path, offset, line, marks):
@@ -410,7 +466,7 @@ def scan_file(path, offset, line, marks):
                 break  # the session is still writing this line
             line += 1
             start, offset = offset, offset + len(raw)
-            if b'"message"' not in raw or (b'"type":"user"' not in raw and b'"type":"assistant"' not in raw):
+            if b'"message"' not in raw or not TURN_TYPE.search(raw):
                 continue
             try:
                 d = json.loads(raw)
@@ -429,6 +485,15 @@ def scan_file(path, offset, line, marks):
 class LogsIndex:
     def __init__(self):
         self.con = open_index(LOGS_INDEX, LOGS_SCHEMA)
+
+    def check_root(self, rebuild):
+        """The index belongs to one transcript folder; another RECORDS_MEMORY_ROOT needs its own store or a rebuild."""
+        root = str(R.MEMORY_ROOT.resolve())
+        row = self.con.execute("SELECT value FROM meta WHERE key='root'").fetchone()
+        if row and row[0] != root and not rebuild:
+            raise SystemExit(redact("the transcripts index was built for %s; run records.py index-sync --logs --rebuild to index %s" % (row[0], root)))
+        if row is None or row[0] != root:
+            set_meta(self.con, "root", root)
 
     def pending(self):
         """(path, stat, known row) of every transcript that appeared or changed since the last sync."""
@@ -453,9 +518,12 @@ class LogsIndex:
             self.con.execute("BEGIN IMMEDIATE")
             reset(self.con, LOGS_SCHEMA)
             self.con.execute("COMMIT")
+        self.check_root(rebuild)
         todo = sorted(self.pending(), key=lambda x: -x[1].st_mtime_ns)
         done, turns, failed = 0, 0, []
-        args = [(p, row["offset"], row["lines"], row["marks"]) if row else (p, 0, 0, None) for p, _, row in todo]
+        # The same size with a new time is a rewrite, never growth: marks that cannot match make scan_file start over.
+        args = [(p, row["offset"], row["lines"], None if st.st_size == row["size"] else row["marks"]) if row else (p, 0, 0, None)
+                for p, st, row in todo]
         for (p, st, row), res in zip(todo, scan_all(args, jobs)):
             done += 1
             if isinstance(res, Exception):
@@ -465,7 +533,7 @@ class LogsIndex:
             if seconds and time.monotonic() - t > seconds:
                 break
         for line in failed:
-            print("note: transcript not indexed: " + line, file=sys.stderr)
+            say("note: transcript not indexed: " + line, file=sys.stderr)
         return {"files": done, "files_left": len(todo) - done, "failed": len(failed), "turns": turns, "seconds": round(time.monotonic() - t, 2)}
 
     def store(self, path, st, row, res):
@@ -594,15 +662,10 @@ def group_hits(per_term, owner):
 
 
 def keep_matching(groups, terms, any_term):
-    """Owners that hold every term; when there is none, or with any_term, those that hold the most terms."""
-    full = {o: g for o, g in groups.items() if len(g) == len(terms)}
-    if full and not any_term:
-        return full, None
-    if any_term or not groups:
-        return groups, None
-    top = max(map(len, groups.values()))
-    return ({o: g for o, g in groups.items() if len(g) == top},
-            "no result holds all %d terms; showing those that hold %d" % (len(terms), top))
+    """(owners that hold every term, or any term when asked, and a note for an empty result that --any would fill)."""
+    full = groups if any_term else {o: g for o, g in groups.items() if len(g) == len(terms)}
+    note = "no result holds all %d terms; %d hold some of them: repeat with --any" % (len(terms), len(groups)) if groups and not full else None
+    return full, note
 
 
 class Snapshot:
@@ -625,7 +688,7 @@ def try_sync(index, **kw):
     except sqlite3.OperationalError as e:
         if "locked" not in str(e) and "busy" not in str(e):
             raise
-        print("note: another process is updating the index; the newest changes may be missing", file=sys.stderr)
+        say("note: another process is updating the index; the newest changes may be missing", file=sys.stderr)
 
 
 def cmd_search(con, a):
@@ -661,20 +724,22 @@ def search_records(con, a, terms, c):
         h["passages"] = []
         for i in dict.fromkeys(h.pop("rows")):
             p = c.execute("SELECT * FROM passage WHERE id=?", (i,)).fetchone()
-            h["passages"].append({"field": p["field"], "line": p["line"], "change_id": p["change_id"], "at": p["at"],
+            found = [i for i in (p["text"].lower().find(t.lower()) for t in terms) if i >= 0]
+            line = p["line"] + p["text"].count("\n", 0, min(found, default=0))
+            h["passages"].append({"field": p["field"], "line": line, "change_id": p["change_id"], "at": p["at"],
                                   "text": snippet(p["text"], terms)})
         h["label"], h["score"] = redact(h["label"]), round(h["score"], 2)
     if a.json_out:
-        R.out_json(shown)
+        R.out_json(masked(shown))
     else:
         for h in shown:
-            print("%s\t%s\t%s\t%s%s\t%s" % (h["record_id"], h["date"] or "", h["project"] or "", h["status"] or "",
+            say("%s\t%s\t%s\t%s%s\t%s" % (h["record_id"], h["date"] or "", h["project"] or "", h["status"] or "",
                                             " (archived)" if h["archived"] else "", h["label"][:160]))
             for p in h["passages"]:
-                print("    %s:%s%s  %s" % (p["field"], p["line"], " @%s" % p["change_id"] if p["change_id"] else "", p["text"]))
+                say("    %s:%s%s  %s" % (p["field"], p["line"], " @%s" % p["change_id"] if p["change_id"] else "", p["text"]))
     if note:
-        print("-- " + note, file=sys.stderr)
-    print("-- %d of %d record(s); read one with: records.py read ID --field F --line N" % (len(shown), len(hits)), file=sys.stderr)
+        say("-- " + note, file=sys.stderr)
+    say("-- %d of %d record(s); read one with: records.py read ID --field F --line N" % (len(shown), len(hits)), file=sys.stderr)
 
 
 def cmd_read(con, a):
@@ -696,17 +761,22 @@ def cmd_read(con, a):
     lines = fields[a.field].split("\n")
     first = max(1, a.line)
     for n, line in enumerate(lines[first - 1:first - 1 + a.lines], first):
-        print("%d\t%s" % (n, redact(line)))
-    print("-- %s %s lines %d-%d of %d; fields: %s" % (a.id, a.field, first, min(len(lines), first + a.lines - 1), len(lines),
+        say("%d\t%s" % (n, redact(line)))
+    say("-- %s %s lines %d-%d of %d; fields: %s" % (a.id, a.field, first, min(len(lines), first + a.lines - 1), len(lines),
                                                      ", ".join(fields)), file=sys.stderr)
+
+
+def synced_logs(seconds=20):
+    ix = LogsIndex()
+    res = try_sync(ix, seconds=seconds)
+    if res and res["files_left"]:
+        say("note: %d transcript(s) are not indexed yet; run records.py index-sync --logs" % res["files_left"], file=sys.stderr)
+    return ix
 
 
 def cmd_log_search(con, a):
     terms = clean_terms(a.terms)
-    ix = LogsIndex()
-    res = try_sync(ix, seconds=a.sync_seconds)
-    if res and res["files_left"]:
-        print("note: %d transcript(s) are not indexed yet; run records.py index-sync --logs" % res["files_left"], file=sys.stderr)
+    ix = synced_logs(a.sync_seconds)
     with Snapshot(ix.con):
         search_logs(a, terms, ix.con)
 
@@ -733,26 +803,26 @@ def search_logs(a, terms, c):
                          "text": "[transcript deleted]" if text is None else snippet(text, terms)})
         out.append({"session": r["session_id"], "agent": r["agent"], "project": r["project"], "turns": rows})
     if a.json_out:
-        R.out_json(out)
+        R.out_json(masked(out))
     else:
         for h in out:
-            print("%s%s\t%s" % (h["session"], "/" + h["agent"] if h["agent"] else "", h["project"]))
+            say("%s%s\t%s" % (h["session"], "/" + h["agent"] if h["agent"] else "", h["project"]))
             for t in h["turns"]:
-                print("    line %d  %s  %s/%s  %s" % (t["line"], (t["at"] or "")[:16], t["role"], t["block"], t["text"]))
+                say("    line %d  %s  %s/%s  %s" % (t["line"], (t["at"] or "")[:16], t["role"], t["block"], t["text"]))
     if note:
-        print("-- " + note, file=sys.stderr)
-    print("-- %d of %d transcript(s); read around a line with: records.py log-read SESSION[/AGENT] --line N" % (len(out), len(order)), file=sys.stderr)
+        say("-- " + note, file=sys.stderr)
+    say("-- %d of %d transcript(s); read around a line with: records.py log-read SESSION[/AGENT] --line N" % (len(out), len(order)), file=sys.stderr)
 
 
 def cmd_log_read(con, a):
     """Print transcript turns around a line verbatim, tool results included, secrets masked."""
     session, _, agent = a.session.partition("/")
-    rows = LogsIndex().con.execute("SELECT * FROM file WHERE session_id LIKE ? AND %s" % ("agent=?" if agent else "agent IS NULL"),
+    rows = synced_logs().con.execute("SELECT * FROM file WHERE session_id LIKE ? AND %s" % ("agent=?" if agent else "agent IS NULL"),
                                    (session + "%", agent) if agent else (session + "%",)).fetchall()
     if len(rows) != 1:
         raise SystemExit("%d transcripts match %s; give the full session id" % (len(rows), a.session))
     if not os.path.exists(rows[0]["path"]):
-        raise SystemExit("the transcript was deleted: %s" % rows[0]["path"])
+        raise SystemExit(redact("the transcript was deleted: %s" % rows[0]["path"]))
     shown = []
     with open(rows[0]["path"], "rb") as f:
         for n, raw in enumerate(f, 1):
@@ -774,7 +844,7 @@ def cmd_log_read(con, a):
                     body = redact(body if isinstance(body, str) else "\n".join(v for _, v in flatten(body)))
                     shown.append("line %d  %s  %s/%s\n%s" % (n, (d.get("timestamp") or "")[:19], d["type"], b.get("type"),
                                                              body[:a.width] + ("… (+%d characters)" % (len(body) - a.width) if len(body) > a.width else "")))
-    print("\n\n".join(shown))
+    say("\n\n".join(shown))
 
 
 # ---------------------------------------------------------------- read-only SQL
@@ -794,10 +864,10 @@ def cmd_sql(con, a):
 
     Masking guards against printing a credential by accident; a query can still take one apart, as any file read could."""
     if not a.query:
-        print(SQL_HELP)
+        say(SQL_HELP)
         return
     try_sync(RecordsIndex(con), inline=True)
-    LogsIndex()
+    synced_logs()
     db = sqlite3.connect(R.db_path().resolve().as_uri() + "?mode=ro", uri=True, isolation_level=None, timeout=R.BUSY_MS / 1000)
     for name, file in (("archive", getattr(R, "ARCHIVE_NAME", "records-archive.sqlite3")), ("idx", RECORDS_INDEX), ("log", LOGS_INDEX)):
         if (R.HOME / file).exists():
@@ -835,8 +905,12 @@ def cmd_sql(con, a):
     signal.alarm(0)
     names = []
     for d in cur.description or ():
-        n = names.count(d[0]) + sum(x.startswith(d[0] + "_") for x in names)
-        names.append("%s_%d" % (d[0], n + 1) if d[0] in names else d[0])
+        base = name = redact(d[0])
+        n = 1
+        while name in names:
+            n += 1
+            name = "%s_%d" % (base, n)
+        names.append(name)
 
     def cell(v):
         v = v.decode("utf-8", "replace") if isinstance(v, bytes) else v
@@ -845,11 +919,11 @@ def cmd_sql(con, a):
     if a.json_out:
         R.out_json([{k: cell(v) for k, v in zip(names, r)} for r in rows[:a.limit]])
     else:
-        print("\t".join(names))
+        say("\t".join(names))
         for r in rows[:a.limit]:
-            print("\t".join("" if v is None else " ".join(str(cell(v)).split())[:a.width] for v in r))
+            say("\t".join("" if v is None else " ".join(str(cell(v)).split())[:a.width] for v in r))
     if len(rows) > a.limit:
-        print("-- LIMIT REACHED: more rows exist; rerun with a higher --limit", file=sys.stderr)
+        say("-- LIMIT REACHED: more rows exist; rerun with a higher --limit", file=sys.stderr)
 
 
 def cmd_index_sync(con, a):

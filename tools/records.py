@@ -4097,6 +4097,7 @@ def connect_reader():
     query_only refuses statements that write; closing the last connection can still checkpoint what a writer left in the WAL."""
     if not db_path().exists():
         raise SystemExit("no store at %s; nothing to read" % db_path())
+    private_store(create=False)
     con = sqlite3.connect(db_path().resolve().as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=BUSY_MS / 1000)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA busy_timeout=%d" % BUSY_MS)
@@ -4368,7 +4369,7 @@ def build_parser():
         s.set_defaults(fn=lambda con, a: getattr(search_tool(), fn)(con, a), read_only=True)
         return s
 
-    s = search_command("search", "full-text search over every record, archived ones included, best match first; "
+    s = search_command("search", "full-text search over every record, best match first; "
                        "terms are substrings, all must occur in the record", "cmd_search")
     s.add_argument("terms", nargs="+", help="quote a phrase to search it as one term; at least 2 characters each")
     s.add_argument("--kind", choices=KINDS)
@@ -4388,7 +4389,7 @@ def build_parser():
     s.add_argument("--lines", type=int, default=40)
     s.add_argument("--at", type=int, help="the record as it was after this change id")
 
-    s = search_command("sql", "one read-only SQL statement over the store, its archive and the search indexes; "
+    s = search_command("sql", "one read-only SQL statement over the store and the search indexes; "
                        "without a statement it prints the tables", "cmd_sql")
     s.add_argument("query", nargs="?")
     s.add_argument("--limit", type=int, default=50)
