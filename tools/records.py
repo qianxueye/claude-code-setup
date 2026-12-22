@@ -4091,6 +4091,26 @@ CLOSURE_RULE = (
 )
 
 
+def connect_reader():
+    """The store for a command that only reads; read-write without create because a read-only open of a WAL file fails while its -shm file is absent.
+
+    query_only refuses statements that write; closing the last connection can still checkpoint what a writer left in the WAL."""
+    if not db_path().exists():
+        raise SystemExit("no store at %s; nothing to read" % db_path())
+    con = sqlite3.connect(db_path().resolve().as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=BUSY_MS / 1000)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA busy_timeout=%d" % BUSY_MS)
+    con.execute("PRAGMA query_only=ON")
+    return con
+
+
+def search_tool():
+    """The search module, loaded only by the commands that need it so that every other command stays independent of it."""
+    import records_search
+    records_search.R = sys.modules[__name__]
+    return records_search
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="records.py", description="Local records store (acceptance, ruling, copy, deferred, memory, task).")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -4343,6 +4363,63 @@ def build_parser():
     s.add_argument("--dry-run", action="store_true")
     common(s)
     s.set_defaults(fn=cmd_import)
+    def search_command(name, help_text, fn):
+        s = sub.add_parser(name, help=help_text)
+        s.set_defaults(fn=lambda con, a: getattr(search_tool(), fn)(con, a), read_only=True)
+        return s
+
+    s = search_command("search", "full-text search over every record, archived ones included, best match first; "
+                       "terms are substrings, all must occur in the record", "cmd_search")
+    s.add_argument("terms", nargs="+", help="quote a phrase to search it as one term; at least 2 characters each")
+    s.add_argument("--kind", choices=KINDS)
+    for flag in ("--project", "--status", "--decision"):
+        s.add_argument(flag)
+    s.add_argument("--since", help="date >= YYYY-MM-DD")
+    s.add_argument("--until", help="date <= YYYY-MM-DD")
+    s.add_argument("--history", action="store_true", help="also search text that later changes removed; hits show @CHANGE for read --at")
+    s.add_argument("--any", action="store_true", help="records that hold any of the terms")
+    s.add_argument("--limit", type=int, default=10)
+    s.add_argument("--json", dest="json_out", action="store_true")
+
+    s = search_command("read", "print a window of numbered lines from one field of a record", "cmd_read")
+    s.add_argument("id")
+    s.add_argument("--field", help="default: body, else the longest field")
+    s.add_argument("--line", type=int, default=1)
+    s.add_argument("--lines", type=int, default=40)
+    s.add_argument("--at", type=int, help="the record as it was after this change id")
+
+    s = search_command("sql", "one read-only SQL statement over the store, its archive and the search indexes; "
+                       "without a statement it prints the tables", "cmd_sql")
+    s.add_argument("query", nargs="?")
+    s.add_argument("--limit", type=int, default=50)
+    s.add_argument("--width", type=int, default=300, help="max chars per text column")
+    s.add_argument("--json", dest="json_out", action="store_true")
+
+    s = search_command("log-search", "full-text search over the raw Claude Code session transcripts", "cmd_log_search")
+    s.add_argument("terms", nargs="+")
+    s.add_argument("--project", help="substring of the project folder name")
+    s.add_argument("--session", help="session id or its beginning")
+    s.add_argument("--role", choices=("user", "assistant"))
+    s.add_argument("--block", choices=("text", "tool_use"))
+    s.add_argument("--since", help="YYYY-MM-DD")
+    s.add_argument("--until", help="YYYY-MM-DD")
+    s.add_argument("--subagents", action="store_true", help="also search subagent transcripts")
+    s.add_argument("--any", action="store_true")
+    s.add_argument("--limit", type=int, default=10)
+    s.add_argument("--sync-seconds", type=float, default=20, help="longest catch-up before searching")
+    s.add_argument("--json", dest="json_out", action="store_true")
+
+    s = search_command("log-read", "print transcript turns around a line, tool results included", "cmd_log_read")
+    s.add_argument("session", help="SESSION or SESSION/AGENT as log-search prints it")
+    s.add_argument("--line", type=int, required=True)
+    s.add_argument("--around", type=int, default=6, help="lines before and after")
+    s.add_argument("--width", type=int, default=2000, help="max characters per block")
+
+    s = search_command("index-sync", "bring the search indexes up to date; they are derived and can be deleted", "cmd_index_sync")
+    s.add_argument("--records", action="store_true", help="only the records index")
+    s.add_argument("--logs", action="store_true", help="only the transcripts index")
+    s.add_argument("--rebuild", action="store_true")
+    s.add_argument("--jobs", type=int, default=1, help="processes that parse transcripts")
     return p
 
 
@@ -4356,6 +4433,8 @@ def main(argv=None):
         con = sqlite3.connect(db_path().resolve().as_uri() + "?mode=rw", uri=True,
                               isolation_level=None, timeout=BUSY_MS / 1000)
         con.row_factory = sqlite3.Row
+    elif getattr(a, "read_only", False):
+        con = connect_reader()
     else:
         con = connect(readonly=dry)
     try:
