@@ -1,0 +1,12 @@
+{
+  "projects": ["*"],
+  "exempt_projects": [],
+  "read_only_agents": ["Explore", "Plan", "claude-code-guide", "statusline-setup", "web-fetch"],
+  "reasons": {
+    "result-now": "this turn needs the result to go on",
+    "session-tools": "the work needs a tool that only this session has",
+    "tool-cannot": "the dispatch tool cannot run this work; say why",
+    "owner-asked": "the owner asked for a subagent"
+  },
+  "record_pattern": "\\btask-[a-z0-9]+(?:-[a-z0-9]+)+\\b"
+}

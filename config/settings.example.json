@@ -90,6 +90,16 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "Agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 $HOME/.claude/hooks/dispatch-route-guard.py",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "SubagentStart": [
