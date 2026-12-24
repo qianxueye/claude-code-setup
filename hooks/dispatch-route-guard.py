@@ -16,7 +16,11 @@ TOOLS = os.path.expanduser("~/.claude/tools")
 CONFIG = os.environ.get("DISPATCH_ROUTE_CONFIG") or os.path.join(TOOLS, "dispatch-route-guard.json")
 REPOS = os.environ.get("DISPATCH_ROUTE_REPOS") or os.path.join(TOOLS, "local-agents-run.repos.json")
 LOG = os.environ.get("DISPATCH_ROUTE_LOG") or os.path.join(TOOLS, "dispatch-route-guard.log")
-ROUTE = re.compile(r"^[ \t>*-]*Route:[ \t]*(read-only|subagent)\b[ \t]*(?:;[ \t]*([a-z-]+)[ \t]*;[ \t]*(\S.*))?", re.M)
+RECORD = r"(?<![A-Za-z0-9._-])task-[A-Za-z0-9][A-Za-z0-9._]*(?:-[A-Za-z0-9._]+)+"
+ROUTE = re.compile(r"^[ \t>*-]*Route:[ \t]*(?:(read-only)|subagent[ \t]*;[ \t]*([^;\r\n]+?)[ \t]*;[ \t]*\S[^\r\n]*?)[ \t]*\r?$", re.M)
+SLUG = re.compile(r"(?:github\.com[/:](?:repos/)?|raw\.githubusercontent\.com/|(?<![a-z0-9._/-]))"
+                  r"([a-z0-9][a-z0-9-]*)/([a-z0-9._-]*[a-z0-9_-])")
+WORD = re.compile(r"[a-z0-9.][a-z0-9._-]*[a-z0-9]")
 
 
 def load(path):
@@ -25,31 +29,37 @@ def load(path):
 
 
 def named_projects(text, repos):
-    """Registry keys of the projects that the brief names, by GitHub slug or by a distinctive directory name (one with - or .)."""
-    slugs, names, owners, found = {}, {}, {}, set()
+    """Registry keys of the projects that the brief names.
+
+    First GitHub slugs and URLs: a fixed slug names its own entries; under an account-wide entry (`owner/<repo>`) any repository
+    of that owner counts, narrowed to the entry with a directory of that name. Then, outside those slugs, repository and
+    directory names, if they are distinctive (contain - or .). A name that several entries share names all of them.
+    """
+    slugs, names, owners, dirs = {}, {}, {}, {}
     for key, entry in repos.items():
         if not isinstance(entry, dict):
             continue
-        dirs = [os.path.basename(str(entry.get(f) or "").rstrip("/")).lower() for f in ("repo", "wt_parent", "triage_root")]
-        dirs = [d for d in dirs if "-" in d or "." in d]
-        for d in dirs:
-            names.setdefault(d, key)
-        owner, _, name = (entry.get("gh") or "").lower().partition("/")
+        dirs[key] = {os.path.basename(str(entry.get(f) or "").rstrip("/")).lower() for f in ("repo", "wt_parent", "triage_root")} - {""}
+        owner, _, name = str(entry.get("gh") or "").lower().partition("/")
         if name == "<repo>":
-            # One entry for a whole account; an entry with its own repository directory covers only that one.
-            if not any(d == os.path.basename(str(entry.get("triage_root") or "")).lower() for d in dirs):
-                owners.setdefault(owner, key)
+            owners.setdefault(owner, set()).add(key)
         elif name:
-            slugs.setdefault(owner + "/" + name, key)
-            names.setdefault(name, key)
-    low = text.lower()
-    for word in set(re.findall(r"[a-z0-9.][a-z0-9._-]*[a-z0-9]", low)):
-        if word in names:
-            found.add(names[word])
-    for owner, name in set(re.findall(r"(?<![a-z0-9._/-])([a-z0-9][a-z0-9-]*)/([a-z0-9][a-z0-9._-]*[a-z0-9])", low)):
-        key = slugs.get(owner + "/" + name) or names.get(name) or owners.get(owner)
-        if owner in owners and key:
-            found.add(key)
+            slugs.setdefault((owner, name), set()).add(key)
+        for word in dirs[key] | ({name} if name != "<repo>" else set()):
+            if "-" in word or "." in word:
+                names.setdefault(word, set()).add(key)
+    found = set()
+
+    def take(m):
+        owner, name = m.group(1), re.sub(r"\.git$", "", m.group(2))
+        keys = slugs.get((owner, name))
+        if not keys and owner in owners:
+            keys = {k for k in owners[owner] if name in dirs[k]} or owners[owner]
+        found.update(keys or ())
+        return " " if keys else m.group(0)
+
+    for word in set(WORD.findall(SLUG.sub(take, text.lower()))):
+        found |= names.get(re.sub(r"\.git$", "", word), set())
     return found
 
 
@@ -68,19 +78,19 @@ def verdict(payload, cfg, repos):
         return None, None
     route, reasons = ROUTE.search(text), cfg.get("reasons") or {}
     head = "agent=%s projects=%s " % (kind, ",".join(keys))
-    if route and route.group(1) == "read-only":
+    if route and route.group(1):
         return None, "allow " + head + "route=read-only"
     missing = []
     if not route or route.group(2) not in reasons:
         missing.append("a line `Route: subagent; <key>; <one sentence>` with one of these keys: "
                        + "; ".join("%s (%s)" % kv for kv in reasons.items()))
-    if not re.search(cfg.get("record_pattern") or r"\btask-[a-z0-9]+(?:-[a-z0-9]+)+\b", text):
+    if not re.search(cfg.get("record_pattern") or RECORD, text):
         missing.append("the id of the task record that holds the brief or the design")
     if not missing:
         return None, "allow " + head + "route=" + route.group(2)
     return ("Dispatch not sent: it names %s and may write there. Choose the route first.\n"
-            "1. Specified work: the dispatch tool (`local-agents-run.py new`, then `run --repo %s`, or `rdispatch.py run`). "
-            "It keeps a record, a run state and a collection check.\n"
+            "1. Specified work: `rdispatch.py run` with a JSON spec on stdin (repo key %s). It keeps a run state, checks the result and "
+            "hands it back for collection. A member of an open wave uses `local-agents-run.py run --wave`.\n"
             "2. A package that the owner may want to open, steer or review by itself: its own session.\n"
             "3. A subagent, only for one of the reasons below. Its brief then needs:\n- %s\n"
             "A brief that changes nothing says `Route: read-only`." % (", ".join(keys), keys[0], "\n- ".join(missing)),
@@ -96,8 +106,8 @@ def main():
         try:
             with open(LOG, "a", encoding="utf-8") as f:
                 f.write("%s %s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), str(payload.get("session_id") or "")[:8], line))
-        except OSError:
-            pass
+        except OSError as ex:  # the decision stands, only the log line is lost
+            sys.stderr.write("dispatch-route-guard: log not written: %s\n" % ex)
     if refusal:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                                  "permissionDecisionReason": refusal}}))
