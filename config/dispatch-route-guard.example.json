@@ -8,5 +8,5 @@
     "tool-cannot": "the dispatch tool cannot run this work; say why",
     "owner-asked": "the owner asked for a subagent"
   },
-  "record_pattern": "(?<![A-Za-z0-9._-])task-[A-Za-z0-9][A-Za-z0-9._]*(?:-[A-Za-z0-9._]+)+"
+  "record_pattern": "(?<![A-Za-z0-9._-])task-[A-Za-z0-9][A-Za-z0-9._-]*-[A-Za-z0-9][A-Za-z0-9._-]*"
 }

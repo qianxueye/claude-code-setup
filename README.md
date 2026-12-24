@@ -41,9 +41,9 @@
 - `work-owed-guard.py`：欠账 Stop 守卫，见下文「欠账 Stop 守卫」。
 - `dispatch-route-guard.py`：PreToolUse（Agent）守卫。派一个可能改代码的子 agent 去做登记过的项目时，说明里必须写清路线和任务记录，否则不放行，并列出三条路线：派工工具、独立会话、子 agent。
   - 说明里要有一行 `Route: subagent; <原因键>; <一句话说明>`，并写出任务记录编号。只查不改的写 `Route: read-only`；`read_only_agents` 里的 agent 类型不检查。
-  - 项目按说明里提到的仓库判断，不看会话所在目录，所以在临时目录里开的会话也管得到。先认 `账号/仓库` 和 GitHub 网址；登记为 `账号/<repo>` 的，该账号下的仓库都算。再认单独出现的仓库名和目录名，其中没有连字符或点的（如 `work`）太常见，不用来判断。
+  - 项目按说明里提到的仓库判断，不看会话所在目录，所以在临时目录里开的会话也管得到。先认 `账号/仓库` 和 GitHub 网址；登记为 `账号/<repo>` 的，该账号下的仓库都算；网址指向没登记的仓库时不算。再认单独出现的仓库名和目录名，其中没有连字符或点的（如 `work`）太常见，不用来判断。
   - 配置：`config/dispatch-route-guard.example.json` 复制为 `~/.claude/tools/dispatch-route-guard.json`。`projects` 写 `local-agents-run.repos.json` 里的键，`"*"` 表示全部；`exempt_projects` 列出已有自己检查的项目；原因键可以改，但不能含分号。没有这个文件时不检查。
-  - 只挡漏写，不判断理由是否成立；每次放行和拒绝都记在 `~/.claude/tools/dispatch-route-guard.log`，可以据此统计各原因用了多少次。
+  - 只挡漏写，不判断理由是否成立；子 agent 自己再派的、给已有 agent 续发的消息不检查；每次放行和拒绝都记在 `~/.claude/tools/dispatch-route-guard.log`，可以据此统计各原因用了多少次。
   - 出错时放行并写一行错误。临时关闭：`DISPATCH_ROUTE_GUARD=0`。
 - `remote-dispatch-guard.py`：`rdispatch.py` 周边的 hook，见下文「远程派工 rdispatch」。
 - `tests/`：hook 的测试，单独能跑。
