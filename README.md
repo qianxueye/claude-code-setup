@@ -44,7 +44,7 @@
   - 检查范围只看说明里有没有出现 `match` 列出的文字（不分大小写，`"*"` 表示全部），不看会话所在目录，也不解析网址和路径。只是顺带提到也算，所以 `match` 应写得具体，例如完整的 `账号/仓库`。
   - 配置：`config/dispatch-route-guard.example.json` 复制为 `~/.claude/tools/dispatch-route-guard.json`。没有这个文件时不检查。`dispatch_tool` 是拒绝时给出的派工工具说明；`reasons` 的键可以改，但不能含分号。
   - 只挡漏写，不判断理由是否成立；子 agent 自己再派的、给已有 agent 续发的消息不检查。每次放行和拒绝都记在 `~/.claude/tools/dispatch-route-guard.log`。
-  - 出错时放行并写一行错误。临时关闭：`DISPATCH_ROUTE_GUARD=0`。
+  - 出错时放行并显示一条警告；配置格式不对（例如没有 `match`，或 `match` 不是文字列表）也算出错。临时关闭：`DISPATCH_ROUTE_GUARD=0`。
 - `remote-dispatch-guard.py`：`rdispatch.py` 周边的 hook，见下文「远程派工 rdispatch」。
 - `tests/`：hook 的测试，单独能跑。
 
