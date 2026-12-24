@@ -1,0 +1,11 @@
+{
+  "match": ["your-account/project-a", "project-a-worktrees"],
+  "read_only_agents": ["Explore", "Plan", "claude-code-guide", "statusline-setup", "web-fetch"],
+  "dispatch_tool": "the project's dispatch tool, for example `rdispatch.py run` for a repository registered with its own path",
+  "reasons": {
+    "result-now": "this turn needs the result to go on",
+    "session-tools": "the work needs a tool that only this session has",
+    "tool-cannot": "the dispatch tool cannot run this work; say why",
+    "owner-asked": "the owner asked for a subagent"
+  }
+}

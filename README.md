@@ -39,6 +39,12 @@
   - 本仓库的 `dispatch-stop-guard.py` 没有 `register_role`，需要你自己的守卫提供该函数，并用 `STOP_GUARD_PATH` 指向它；状态目录由该守卫自己的环境变量决定。
   - 测试：`python3 -m unittest discover -s hooks/tests -p 'test_role_autoregister.py'`。
 - `work-owed-guard.py`：欠账 Stop 守卫，见下文「欠账 Stop 守卫」。
+- `dispatch-route-guard.py`：PreToolUse（Agent）守卫。派工说明里出现配置中列出的文字、而子 agent 又可能改代码时，说明里必须写清路线和任务记录，否则不放行，并列出三条路线：派工工具、独立会话、子 agent。
+  - 说明里要有且只有一行 `Route: subagent; <原因键>; <一句话说明>`，并写出任务记录编号。只查不改的写 `Route: read-only`。这一行前面不能有列表或引用符号。`read_only_agents` 里的 agent 类型不检查。
+  - 检查范围只看说明里有没有出现 `match` 列出的文字（不分大小写，`"*"` 表示全部），不看会话所在目录，也不解析网址和路径。只是顺带提到也算，所以 `match` 应写得具体，例如完整的 `账号/仓库`。
+  - 配置：`config/dispatch-route-guard.example.json` 复制为 `~/.claude/tools/dispatch-route-guard.json`。没有这个文件时不检查。`dispatch_tool` 是拒绝时给出的派工工具说明；`reasons` 的键可以改，但不能含分号。
+  - 只挡漏写，不判断理由是否成立；子 agent 自己再派的、给已有 agent 续发的消息不检查。每次放行和拒绝都记在 `~/.claude/tools/dispatch-route-guard.log`。
+  - 出错时放行并显示一条警告；配置格式不对（例如没有 `match`，或 `match` 不是文字列表）也算出错。临时关闭：`DISPATCH_ROUTE_GUARD=0`。
 - `remote-dispatch-guard.py`：`rdispatch.py` 周边的 hook，见下文「远程派工 rdispatch」。
 - `tests/`：hook 的测试，单独能跑。
 
