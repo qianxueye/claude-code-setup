@@ -934,6 +934,7 @@ def cmd_log_read(con, a):
 
 READ_ACTIONS = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, 33}  # 33 is SQLITE_RECURSIVE, unnamed in Python 3.9
 SQL_HELP = """main     records store: records(record_id, kind, project, status, decision, date, data JSON, …), changes(id, record_id, op, payload, actor, at, reason),
+         on records, id stands for record_id, and a field of data can be named like a column: SELECT id, title, quote FROM records
          views acceptance_v ruling_v copy_v deferred_v memory_v task_v. Long texts in changes are stored as diffs; use idx.passage for their words.
 archive  the same tables for archived records and old history
 idx      record(record_id, …, label, state JSON); passage(id, record_id, change_id, at, field, line, text), change_id NULL = present text;
@@ -967,12 +968,21 @@ def allow(action, arg1, arg2, dbname, trigger):
     return sqlite3.SQLITE_OK if ok else sqlite3.SQLITE_DENY
 
 
-def open_stores():
-    """A connection to the store as `main` and to the archive, where there is one, as `archive`."""
+class NoColumn(SystemExit):
+    """A statement names a column that its tables do not have."""
+
+
+def open_stores(fields=()):
+    """A connection to the store as `main` and to the archive, where there is one, as `archive`.
+
+    With `fields`, the name records leads to a temporary view that has them as columns too; the store file stays read-only."""
     db = sqlite3.connect(R.db_path().resolve().as_uri() + "?mode=ro", uri=True, isolation_level=None, timeout=R.BUSY_MS / 1000)
     archive = R.HOME / getattr(R, "ARCHIVE_NAME", "records-archive.sqlite3")
     if archive.exists():
         db.execute("ATTACH ? AS archive", (archive.resolve().as_uri() + "?mode=rw",))
+    if fields:
+        db.execute("CREATE TEMP VIEW records AS SELECT r.*, %s FROM main.records r" % ", ".join(
+            "r.record_id AS id" if f == "id" else "json_extract(r.data, '$.%s') AS \"%s\"" % (f, f) for f in fields))
     return db
 
 
@@ -984,11 +994,32 @@ def run_sql(db, query, count):
     except sqlite3.Warning as e:
         raise SystemExit("refused: %s" % e)
     except sqlite3.DatabaseError as e:
+        column = re.match(r"no such column: (?:\w+\.)*(\w+)", str(e))
+        if column:
+            error = NoColumn("sql: %s\n%s" % (e, SQL_HELP))
+            error.column = column.group(1).lower()
+            raise error
         why = "stopped after %g s; narrow the query" % SQL_SECONDS if "interrupted" in str(e) else str(e)
         raise SystemExit("sql: %s%s" % (why, "\n" + SQL_HELP if "no such" in why else ""))
 
 
-def databases_read(query):
+def data_fields(con, query):
+    """The names in a statement that are no columns but can be read from a record: id, and fields that some record has.
+
+    SQLite reports them one by one. A name that no record has stays an error, so a typing mistake never reads as empty."""
+    fields = []
+    while True:
+        try:
+            return fields, databases_read(query, fields)
+        except NoColumn as e:
+            f = e.column
+            if f in fields or f != "id" and not con.execute("SELECT 1 FROM records WHERE instr(data, ?) AND json_type(data, ?) IS NOT NULL LIMIT 1",
+                                                            ('"%s"' % f, "$." + f)).fetchone():
+                raise
+            fields.append(f)
+
+
+def databases_read(query, fields=()):
     """Names of the databases a statement reads, as SQLite resolves them, found without opening an index file.
 
     The statement is compiled and not run. Empty copies of both indexes stand in for them, attached in the order of
@@ -996,7 +1027,7 @@ def databases_read(query):
     of every column, also in a join that SQLite leaves out, but not that of an unqualified count(*); the compiled program
     begins with one Transaction per database it opens. SQLite does not promise the format of that program. Should it change,
     an index that goes unreported is not attached and the query fails with "no such table"; it is never read unsynced."""
-    db, used = open_stores(), set()
+    db, used = open_stores(fields), set()
     for name, schema in (("idx", RECORDS_SCHEMA), ("log", LOGS_SCHEMA)):
         db.execute("ATTACH ':memory:' AS %s" % name)
         for stmt in statements(schema):
@@ -1042,14 +1073,17 @@ def cmd_sql(con, a):
     # A progress handler runs between SQLite's steps only; whatever takes longer is ended by the system, which harms no reader.
     signal.signal(signal.SIGALRM, signal.SIG_DFL)
     signal.alarm(int(SQL_SECONDS) + 5)
-    used, indexes = databases_read(a.query), []
+    (fields, used), indexes = data_fields(con, a.query), []
     signal.alarm(0)
+    named = [f for f in fields if f != "id"]
+    if named:
+        say("note: read from data, empty where a record has no such field: " + ", ".join(named), file=sys.stderr)
     if "idx" in used:
         indexes.append(("idx", RecordsIndex(con), ("passage_fts", "passage_vocab")))
         try_sync(indexes[-1][1], inline=True)
     if "log" in used:
         indexes.append(("log", synced_logs(), ("turn_fts", "turn_vocab")))
-    db = open_stores()
+    db = open_stores(fields)
     for name, ix, _ in indexes:
         db.execute("ATTACH ? AS %s" % name, (ix.path.resolve().as_uri() + "?mode=rw",))
     db.execute("PRAGMA query_only=ON")
