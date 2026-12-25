@@ -47,7 +47,8 @@ def segments(command):
             continue
         cur = []
         for t in tokens:
-            if t in OPS or set(t) <= set("();|&"):  # shlex joins neighbours, as in ");"
+            # shlex joins neighbouring separators, as in ");"; an empty or option value token is not one
+            if t in OPS or (t and set(t) <= set("();|&") and not (cur and cur[-1] in MERGE_OPTS_WITH_ARG)):
                 if cur:
                     yield cur
                 cur = []
