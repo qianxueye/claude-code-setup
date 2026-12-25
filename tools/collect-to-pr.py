@@ -42,6 +42,7 @@ BUDGET_KINDS = ("main-red", "p0", "migration-step")
 # hold_ruling (when set) is cited as ruling:<id> so the work source honours the [later] line
 BUDGET_DEFAULTS = {"window_h": 24, "per_window": 12, "min_lines": 40, "exclude_prefixes": ["batch/"], "count_from": None,
                    "hold_tag": "pr-budget-hold", "hold_ruling": ""}
+WEB_RUNNER_DIR = "webadmin"  # the one directory node-check.py web builds and tests
 LIST_LIMIT = 300  # plain configuration: most PRs one budget count reads; a full page refuses
 WATCH_TIMEOUT_S = 120  # plain configuration: seconds the work-owed report refresh may run
 
@@ -89,7 +90,27 @@ def load_config(key):
         cfg.update(data.get("*", {}))
         cfg.update(data.get(key, {}))
     cfg["pr_budget"] = {**BUDGET_DEFAULTS, **(cfg.get("pr_budget") or {})}
+    if "push_checks" in cfg:  # never ignored silently: a configured check would look enforced
+        raise Stop("push_checks is not supported: push checks were withdrawn pending a redesign and nothing would run them; remove the key", 2)
+    _check_test_config(cfg)
     return cfg
+
+
+def _check_test_config(cfg):
+    """Exit 2 on a present but malformed src_roots, web_dir or scan_tests; an absent key takes its documented default.
+
+    Presence and type are checked apart, so a falsy value of the wrong type (scan_tests: {}, web_dir: false) is an error, never "off"."""
+    rules = {"src_roots": ([], lambda v: isinstance(v, list) and all(isinstance(r, str) and r for r in v), "a list of directory names"),
+             "web_dir": (None, lambda v: v is None or v == WEB_RUNNER_DIR,
+                         "null or %s (node-check.py web tests only %s/)" % (WEB_RUNNER_DIR, WEB_RUNNER_DIR)),
+             "scan_tests": (None, lambda v: v is None or (isinstance(v, dict) and set(v) == {"marker", "args"} and isinstance(v["marker"], str)
+                                                          and bool(v["marker"]) and isinstance(v["args"], list) and all(isinstance(a, str) for a in v["args"])),
+                            'null or {"marker": text, "args": [strings]}')}
+    for key, (default, ok, want) in rules.items():
+        if key not in cfg:
+            cfg[key] = default
+        elif not ok(cfg[key]):
+            raise Stop("%s is %s; it must be %s" % (key, json.dumps(cfg[key]), want), 2)
 
 
 def is_ancestor(a, b):
@@ -236,7 +257,7 @@ def decide_new(args, cfg, gh, head):
     raise Stop(problem)
 
 
-def source_tests(base, branch, tests_dir, cap=40):
+def source_tests(base, branch, tests_dir, cap=40, src_roots=()):
     """Changed test files, direct importers of changed modules and neighbours of changed test helpers; over the cap, in that order."""
     changed = git("diff", "--name-only", "%s...%s" % (base, branch)).splitlines()
     edited, neighbours = set(), set()
@@ -252,7 +273,8 @@ def source_tests(base, branch, tests_dir, cap=40):
     for f in changed:
         if not f.endswith(".py") or f.startswith(tests_dir + "/") or not os.path.exists(f):
             continue
-        mod = f[:-3].replace("/", ".")
+        rel = next((f[len(r) + 1:] for r in src_roots if f.startswith(r + "/")), f)  # tests import app.x, not src.app.x
+        mod = rel[:-3].replace("/", ".")
         if mod.endswith(".__init__"):
             mod = mod[: -len(".__init__")]
         pkg, _, name = mod.rpartition(".")
@@ -271,27 +293,69 @@ def source_tests(base, branch, tests_dir, cap=40):
     return chosen
 
 
-def ensure_tests(args, cfg, base, head):
-    common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
-    for kind in cfg["marker_dirs"]:
-        if os.path.exists(os.path.join(common, kind, head)):
-            return "skipped, %s marker exists for %s" % (kind, head[:7])
-    if args.tests == ["auto"]:
-        files = source_tests(base, args.branch, cfg["tests_dir"], cfg["max_test_files"])
-        if not files:
-            raise Stop("no test file maps to the changed files; pass --tests <files...> explicitly")
-    else:
-        files = args.tests
-    # test_cmd: a repository whose tests run here with its own command instead of on a build node through node-check
+def changed_paths(base, head):
+    """Paths changed in base...head, read NUL-delimited so quoted (non-ASCII) names stay exact."""
+    return [f for f in git("diff", "-z", "--name-only", "%s...%s" % (base, head)).split("\0") if f]
+
+
+def _test_cmd(cfg):
+    """The pytest command prefix: test_cmd runs tests here with the repository's own command, otherwise node-check on a build node."""
     local = cfg.get("test_cmd")
-    cmd = (shlex.split(local) if isinstance(local, str) else list(local)) + files if local else tool("COLLECT_NODE_CHECK") + ["test", "--clean", "pytest"] + files
+    return (shlex.split(local) if isinstance(local, str) else list(local)) if local else tool("COLLECT_NODE_CHECK") + ["test", "--clean", "pytest"]
+
+
+def ensure_tests(args, cfg, base, head):
+    """Targeted pytest (skipped by a pass marker), the web check on changed web files and the scan step; a marker skips pytest only."""
+    top = git("rev-parse", "--show-toplevel")
+    common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    marked = next((k for k in cfg["marker_dirs"] if os.path.exists(os.path.join(common, k, head))), None)  # read before any run writes one
+    wd = cfg["web_dir"]
+    web = [f for f in changed_paths(base, args.branch) if wd and f.startswith(wd + "/") and os.path.exists(os.path.join(top, f))]
+    files = []
+    if not marked:
+        files = source_tests(base, args.branch, cfg["tests_dir"], cfg["max_test_files"], cfg["src_roots"]) if args.tests == ["auto"] else args.tests
+        if not files and not web:
+            raise Stop("no test file maps to the changed files; pass --tests <files...> explicitly")
+    parts = ["skipped pytest, %s marker exists for %s" % (marked, head[:7])] if marked else []
+    if web:
+        wcmd = tool("COLLECT_NODE_CHECK") + ["web", "--files"] + web
+        if DRY:
+            print("[dry-run] " + " ".join(shlex.quote(c) for c in wcmd))
+        else:
+            w = subprocess.run(wcmd, capture_output=True, text=True)
+            if w.returncode:
+                raise Stop("web tests failed:\n" + (w.stdout + w.stderr)[-1500:], 4)
+        parts.append("web %s, %d changed file(s)" % ("dry run" if DRY else "passed", len(web)))
+    if files:
+        cmd = _test_cmd(cfg) + files
+        if DRY:
+            print("[dry-run] " + " ".join(shlex.quote(c) for c in cmd))
+        else:
+            p = subprocess.run(cmd, capture_output=True, text=True)
+            if p.returncode:
+                raise Stop("tests failed:\n" + (p.stdout + p.stderr)[-1500:], 4)
+        parts.append("%s, %d file(s)" % ("dry run" if DRY else "passed", len(files)))
+    return "; ".join(parts) + scan_tests(cfg)
+
+
+def scan_tests(cfg):
+    """Run the member precheck's whole-tree scan step (plain configuration: scan_tests), which targeted selection never picks."""
+    sc = cfg["scan_tests"]
+    if sc is None:
+        return ""
+    top = git("rev-parse", "--show-toplevel")
+    files = sorted(os.path.relpath(os.path.join(d, f), top) for d, _, fs in os.walk(os.path.join(top, cfg["tests_dir"]))
+                   for f in fs if TEST_FILE.match(f) and sc["marker"] in open(os.path.join(d, f), encoding="utf-8", errors="replace").read())
+    if not files:  # pytest with no file would collect the whole suite, or exit 5 under -m
+        return "; scan step: no test file carries %s" % sc["marker"]
+    cmd = _test_cmd(cfg) + sc["args"] + files
     if DRY:
-        print("[dry-run] " + " ".join(shlex.quote(c) for c in cmd))
-        return "dry run, %d file(s)" % len(files)
-    p = subprocess.run(cmd, capture_output=True, text=True)
+        print("[dry-run] scan step, %d file(s)" % len(files))
+        return ""
+    p = subprocess.run(cmd, capture_output=True, text=True, cwd=top)  # the files are relative to the worktree root
     if p.returncode:
-        raise Stop("tests failed:\n" + (p.stdout + p.stderr)[-1500:], 4)
-    return "passed, %d file(s)" % len(files)
+        raise Stop("scan tests failed:\n" + (p.stdout + p.stderr)[-1500:], 4)
+    return "; scan step passed, %d file(s)" % len(files)
 
 
 def queue_line(cfg, qid):
@@ -477,6 +541,10 @@ def publish(args):
         used = check_pr_budget(args, cfg, gh, base, head, getattr(args, "is_wave", False))
         if used:
             body = body.rstrip("\n") + ("\n\n开 PR 例外：%s\n" if cfg["pr_text_chinese"] else "\n\nPR budget exception: %s\n") % used[0]
+    top = git("rev-parse", "--show-toplevel")
+    absent = [] if args.tests == ["auto"] else [f for f in args.tests if not os.path.exists(os.path.join(top, f.split("::")[0]))]
+    if absent:
+        raise Stop("--tests names path(s) absent in the worktree: %s" % " ".join(absent), 2)
     tests = ensure_tests(args, cfg, base, head)
     if args.into_pr:
         num, url = args.into_pr, "(existing PR)"
