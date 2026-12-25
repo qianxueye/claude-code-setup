@@ -101,7 +101,7 @@
 - 检索（`records_search.py`，须与 `records.py` 放在同一目录；需要 SQLite 3.43 及以上，带 FTS5）：
   - `records.py search 词…`：全文检索全部记录，按相关度排序，给出字段、行号和片段。每个词按子串匹配，至少 2 个字符，中文可用。`--history` 连同后来被改掉的文字一起搜，结果带变更号；`read <id> --line N [--at 变更号]` 读那一段。
   - `records.py log-search 词…`：检索 Claude Code 的原始会话日志（用户文字、助手文字、工具输入），`log-read <会话> --line N` 读前后几行，含工具结果。默认不搜子 agent，加 `--subagents` 才搜。
-  - `records.py sql "SELECT …"`：只读 SQL，可同时查记录库和两个索引；只打开语句用到的索引；不带语句时列出可查的表。
+  - `records.py sql "SELECT …"`：只读 SQL，可同时查记录库和两个索引；只打开语句用到的索引；不带语句时列出可查的表。查 `records` 时可以把 `data` 里的字段当列名写，`id` 等同于 `record_id`，例如 `SELECT id, title, quote FROM records`；没有任何记录用过的名字仍然报错。这样写的字段也会出现在同一语句的 `SELECT *` 里；不能与 `NATURAL JOIN` 同用。
   - 两个索引文件 `records-index.sqlite3`、`transcripts-index.sqlite3` 放在库目录里，由记录库和会话日志派生，可以随时删除（连同同名的 `-wal`、`-shm`）。文件带有专用标记；同名但没有标记的文件、链接，或同组和他人可访问的文件，一律拒绝使用，不会改动。换用另一个 `RECORDS_MEMORY_ROOT` 时，日志索引要用 `index-sync --logs --rebuild` 重建。每次检索前自动补齐；首次构建较慢，先运行 `records.py index-sync --jobs 3`，之后可放进每日任务。日志索引不另存原文，会话日志被删除后只能知道它曾经命中。
   - 输出会遮盖形似凭据的文字。索引可能含敏感内容，权限为 0600，不要导出或公开。
 - 路径默认在家目录下，可用环境变量覆盖：`RECORDS_HOME`（默认 `~/records-store`）、`RECORDS_MEMORY_ROOT`（默认 `~/.claude/projects`）、`RECORDS_DEFAULT_SLUG`（默认由当前目录推出）。写入时要设 `RECORDS_ACTOR`。队列任务防重号：`RECORDS_QUEUE_TASKS`（逗号分隔的任务记录 id，默认空，即不检查）列出的记录在 `task-add`/`task-update` 时，若有两行以同一个条目 id 开头就拒绝；行首格式由 `RECORDS_QUEUE_ITEM_RE` 指定（默认 `^\s*-?\s*(\S+)\. \[`，与欠账守卫示例来源读取队列行的写法相同，第 1 组为条目 id）。`RECORDS_NO_REF_REPOS`（逗号分隔的 Codex 仓库键，默认空）列出的仓库里，分支已删除的运行也可按已合并的 PR 关闭。
