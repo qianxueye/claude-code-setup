@@ -47,7 +47,7 @@ def segments(command):
             continue
         cur = []
         for t in tokens:
-            if t in OPS:
+            if t in OPS or set(t) <= set("();|&"):  # shlex joins neighbours, as in ");"
                 if cur:
                     yield cur
                 cur = []
@@ -117,14 +117,225 @@ def target_base(sub, args, names):
     return None
 
 
+BASE, TOPIC, UNKNOWN = "base", "topic", "unknown"  # what a merge argument brings in
+SHORT_WITH_ARG = {"merge": "mFsX", "pull": "mFsXoj", "fetch": "oj", "branch": "u", "tag": "mFu", "update-ref": "m"}
+LONG_WITH_ARG = {"--message", "--file", "--strategy", "--strategy-option", "--into-name", "--cleanup", "--depth", "--deepen", "--upload-pack",
+                 "--shallow-since", "--shallow-exclude", "--refmap", "--server-option", "--negotiation-tip", "--jobs", "--filter"}
+
+
+def operands(sub, args):
+    """Arguments that are not options, option values or shell redirections; "-" is kept."""
+    out, i = [], 0
+    while i < len(args):
+        a, step = args[i], 1
+        if a and set(a) <= set("<>&"):  # a redirection: drop its target, and the descriptor number before it
+            if out and i and args[i - 1].isdigit() and out[-1] == args[i - 1]:
+                out.pop()
+            step = 2
+        elif a.startswith("--"):
+            step = 2 if a in LONG_WITH_ARG else 1
+        elif a.startswith("-") and a != "-":
+            for n, c in enumerate(a[1:], 2):
+                if c == "S" or c in SHORT_WITH_ARG.get(sub, ""):
+                    step = 2 if c != "S" and n == len(a) else 1  # a value attached to the option is part of this token
+                    break
+        else:
+            out.append(a)
+        i += step
+    return out
+
+
+def expands(text):
+    """True when the shell changes text before git sees it."""
+    return "$" in text or "`" in text
+
+
+def short_ref(name):
+    return re.sub(r"^(refs/)?(heads|remotes|tags)/", "", name)
+
+
+def base_refs(repo, names):
+    """Full names of the local and origin base refs that exist, origin first."""
+    want = ["refs/remotes/origin/" + n for n in sorted(names)] + ["refs/heads/" + n for n in sorted(names)]
+    have = set(git_out(repo, "for-each-ref", "--format=%(refname)", *want).stdout.split())
+    return [r for r in want if r in have]
+
+
+def is_ancestor(repo, old, new):
+    p = git_out(repo, "merge-base", "--is-ancestor", old, new)
+    if p.returncode not in (0, 1):
+        raise RuntimeError(p.stderr.strip() or "merge-base failed")
+    return p.returncode == 0
+
+
+def worst(kinds):
+    return BASE if BASE in kinds else UNKNOWN if UNKNOWN in kinds else TOPIC
+
+
+class Resolver:
+    """Tell what a merge or pull brings in from what its arguments resolve to.
+    The hook runs before the command, so refs that an earlier part of the same command moves are read from that part, or are UNKNOWN."""
+
+    def __init__(self, names):
+        self.names = names
+        self.fetched = {}  # repo -> operands of the last fetch or pull there, None when they do not tell what it fetched
+        self.written = {}  # short ref name -> (repo, remote, refspec) that writes it, None when it cannot be told
+        self.moved = self.switched = False
+
+    def note(self, repo, sub, args):
+        """Record what an earlier git command of the same shell command does to refs."""
+        ops = operands(sub, args)
+        if sub in ("fetch", "pull"):
+            self.moved = True
+            self.fetched[repo] = None if {"--all", "--multiple", "-m", "-a", "--append"} & set(args) and sub == "fetch" else ops
+            for spec in ops[1:]:
+                if ":" in spec:
+                    self.written[short_ref(spec.split(":", 1)[1])] = (repo, ops[0], spec)
+        elif sub == "remote" and "update" in ops:
+            self.moved = True
+            self.fetched[repo] = None
+        elif sub in ("branch", "tag", "update-ref"):
+            self.written.update((short_ref(o), None) for o in ops[:1])
+        elif sub in ("checkout", "switch"):
+            self.switched = True
+
+    def config(self, repo, key):
+        return git_out(repo, "config", "--get", key).stdout.strip()
+
+    def full_name(self, repo, name):
+        return git_out(repo, "rev-parse", "--symbolic-full-name", "--verify", "-q", name).stdout.strip()
+
+    def named_base(self, ref):
+        """True when ref spells the local or origin base, whatever it points at now."""
+        name = re.sub(r"^(refs/)?(heads/|remotes/(?=origin/))", "", ref)
+        return (name[len("origin/"):] if name.startswith("origin/") else name) in self.names
+
+    def commit_kind(self, repo, sha, base_named=False):
+        """BASE when sha is on a base's first-parent chain and not yet in HEAD.
+        base_named: sha was fetched from a branch with a base name, so a descendant of the known base counts too."""
+        if is_ancestor(repo, sha, "HEAD"):
+            return TOPIC
+        for ref in base_refs(repo, self.names):
+            if sha in git_out(repo, "rev-list", "--first-parent", ref, "--not", "HEAD").stdout.split() or (base_named and is_ancestor(repo, ref, sha)):
+                return BASE
+        return TOPIC
+
+    def is_origin(self, repo, remote):
+        def url(r):
+            p = git_out(repo, "remote", "get-url", r)
+            u = re.sub(r"^\w+://", "", p.stdout.strip() if p.returncode == 0 else r)
+            return re.sub(r"(\.git)?/*$", "", re.sub(r"^[^@/]+@", "", u).replace(":", "/")).casefold()
+        return remote == "origin" or url(remote) == url("origin")
+
+    def spec_kind(self, repo, remote, spec):
+        """Kind of what refspec brings from remote."""
+        src = spec.lstrip("+").split(":", 1)[0]
+        if expands(src) or expands(remote) or "*" in src or src.startswith("refs/tags/"):
+            return UNKNOWN
+        if remote == ".":
+            return self.arg_kind(repo, src or "HEAD")
+        name = re.sub(r"^(refs/)?heads/", "", src)
+        if name in ("", "HEAD", "@"):
+            return BASE if self.is_origin(repo, remote) and self.named_base(self.full_name(repo, "refs/remotes/origin/HEAD")) else UNKNOWN
+        if name in self.names:
+            return BASE if self.is_origin(repo, remote) else UNKNOWN
+        if re.fullmatch(r"[0-9a-f]{40,64}", name):
+            known = git_out(repo, "rev-parse", "--verify", "-q", name + "^{commit}")
+            return self.commit_kind(repo, known.stdout.strip()) if known.returncode == 0 else UNKNOWN
+        return TOPIC
+
+    def upstream(self, repo):
+        """(remote, ref) the current branch pulls from, else None."""
+        branch = git_out(repo, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip()
+        remote, ref = (self.config(repo, "branch.%s.%s" % (branch, k)) for k in ("remote", "merge"))
+        return (remote, ref) if remote and ref else None
+
+    def fetch_head_kind(self, repo):
+        """Kind of FETCH_HEAD: from the fetch in this command, else from every for-merge line of the file, as git merge reads it."""
+        if repo in self.fetched:
+            ops = self.fetched[repo]
+            if ops is None:
+                return UNKNOWN
+            if len(ops) > 1:
+                return worst([self.spec_kind(repo, ops[0], s) for s in ops[1:]])
+            up = self.upstream(repo)
+            return self.spec_kind(repo, *up) if up and ops in ([], [up[0]]) else UNKNOWN
+        path = os.path.join(repo, git_out(repo, "rev-parse", "--git-path", "FETCH_HEAD").stdout.strip())
+        if not os.path.isfile(path):
+            return TOPIC
+        with open(path, encoding="utf-8", errors="replace") as f:
+            rows = [line.rstrip("\n").split("\t", 2) for line in f]
+        return worst([self.commit_kind(repo, r[0], any(r[2].startswith("branch '%s' of " % n) for n in self.names))
+                      for r in rows if len(r) == 3 and not r[1]])
+
+    def arg_kind(self, repo, arg):
+        """Kind of one git merge argument."""
+        if expands(arg):
+            return UNKNOWN
+        arg = "@{-1}" if arg == "-" else arg
+        if self.switched and arg.startswith("@{-"):
+            return UNKNOWN
+        root = re.split(r"[~^]|@\{(?=[\dhmy])", arg, maxsplit=1)[0]  # the ref before ~n, ^{commit} or @{n}
+        if arg == "FETCH_HEAD" or (root == "FETCH_HEAD" and repo in self.fetched):
+            return self.fetch_head_kind(repo)
+        full = self.full_name(repo, arg)
+        if self.named_base(arg) or self.named_base(full):
+            return BASE
+        if short_ref(root) in self.written:
+            source = self.written[short_ref(root)]
+            return self.spec_kind(*source) if source else UNKNOWN
+        if self.moved and root and root != arg and self.arg_kind(repo, root) == BASE:
+            return BASE
+        # the base name on a remote other than origin: judged by its commit, unknown when this command may move it
+        remote, _, name = short_ref(full or arg).partition("/")
+        tracking = remote in git_out(repo, "remote").stdout.split()
+        other_base = tracking and name in self.names
+        p = git_out(repo, "rev-parse", "--verify", "-q", arg + "^{commit}")
+        if p.returncode != 0:
+            return UNKNOWN if self.moved and (other_base or not tracking) else TOPIC
+        kind = self.commit_kind(repo, p.stdout.strip(), other_base)
+        return UNKNOWN if kind == TOPIC and other_base and self.moved else kind
+
+    def rebases(self, repo, args):
+        """True when this pull rebases instead of merging."""
+        value = None
+        for a in args:
+            if a in ("--rebase", "-r"):
+                value = "true"
+            elif a.startswith("--rebase="):
+                value = a.split("=", 1)[1]
+            elif a == "--no-rebase":
+                value = "false"
+        if value is None:
+            branch = git_out(repo, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip()
+            value = self.config(repo, "branch.%s.rebase" % branch) or self.config(repo, "pull.rebase")
+        return value.lower() not in ("", "false", "no", "off", "0")
+
+    def kind(self, repo, sub, args):
+        """Kind of everything a merge or pull brings in."""
+        ops = operands(sub, args)
+        if sub == "merge":
+            if {"--abort", "--continue", "--quit"} & set(args):
+                return TOPIC
+            return worst([self.arg_kind(repo, a) for a in ops or ["@{upstream}"]])
+        if self.rebases(repo, args):
+            return TOPIC
+        if len(ops) > 1:
+            return worst([self.spec_kind(repo, ops[0], s) for s in ops[1:]])
+        if ops and expands(ops[0]):
+            return UNKNOWN
+        up = self.upstream(repo)
+        return self.spec_kind(repo, *up) if up and ops in ([], [up[0]]) else TOPIC
+
+
 def git_out(cwd, *args):
     p = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=remaining(20))
     return p
 
 
-def base_merge_sha(cwd, base):
-    """Return the sha of a merge of base into HEAD within BASE..HEAD, else None."""
-    p = git_out(cwd, "rev-list", "--merges", "--parents", "%s..HEAD" % base)
+def base_merge_sha(cwd, base, landed=()):
+    """Return the sha of a merge of base into HEAD within BASE..HEAD, else None. Merges reachable from a ref in landed are left out."""
+    p = git_out(cwd, "rev-list", "--merges", "--parents", "HEAD", "--not", base, *landed)
     if p.returncode != 0:
         raise RuntimeError(p.stderr.strip() or "rev-list failed")
     for line in p.stdout.splitlines():
@@ -220,6 +431,7 @@ def ruling_gap(rid, evidence, repo, branch):
 def check(command, cwd):
     """Return a block message, or None to allow."""
     names = bases()
+    resolver = Resolver(names)
     cur = cwd
     for seg in segments(command):
         env, tokens = split_env(seg)
@@ -231,14 +443,27 @@ def check(command, cwd):
             continue
         cdir, sub, args = parsed
         base = target_base(sub, args, names)
-        if not base:
-            continue
         repo = os.path.normpath(os.path.join(cur, os.path.expanduser(cdir))) if cdir else cur
         try:
             branch = git_out(repo, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip()
-            if branch in names:
+            kind = BASE if base else TOPIC
+            # a command word that opens a backtick is nearly always an example in a text, not a command
+            if sub in ("merge", "pull") and not base and branch not in names and not tokens[0].startswith("`"):
+                kind = resolver.kind(repo, sub, args)
+            resolver.note(repo, sub, args)
+            refs = base_refs(repo, names) if kind != TOPIC else []
+            if branch in names or kind == TOPIC or not (base or refs):
                 continue
-            sha = base_merge_sha(repo, base)
+            hint = ""
+            if not base:
+                base = short_ref(refs[0])
+                hint = "`git %s` brings in %s: " % (" ".join([sub, *operands(sub, args)]), base)
+                if kind == UNKNOWN:
+                    hint = ("what `git %s` brings in cannot be told before the command runs, so it counts as a merge of %s. For the base write "
+                            "`git merge %s`; for another branch write its name, or run the fetch in a command of its own first. As a base merge: "
+                            % (" ".join([sub, *operands(sub, args)]), base, base))
+            # a merge of the other copy of the base (local against origin) counts too, unless it already landed
+            sha = base_merge_sha(repo, base) or next(filter(None, (base_merge_sha(repo, r, [base]) for r in refs)), None)
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
             print("main-merge-guard: allowed, git check failed: %s" % exc, file=sys.stderr)
             continue
@@ -248,8 +473,8 @@ def check(command, cwd):
                                  env.get(EVIDENCE_VAR) or os.environ.get(EVIDENCE_VAR, ""), repo, branch)
                 if not gap:
                     continue
-                return "%s=1 refused for a second merge of %s at %s: %s" % (ALLOW_VAR, base, sha[:12], gap)
-            return ("this branch already merged %s at %s without landing; merge the base only once, at the land "
+                return hint + "%s=1 refused for a second merge of %s at %s: %s" % (ALLOW_VAR, base, sha[:12], gap)
+            return hint + ("this branch already merged %s at %s without landing; merge the base only once, at the land "
                     "step just before the push. Land it, or fold it into the tree it conflicts with. To override "
                     "under an Owner ruling that names this branch or its PR, prefix the command with %s=1 %s=<ruling id>; under a "
                     "standing ruling add %s=<task id> of the coordinator's evidence record." % (base, sha[:12], ALLOW_VAR, RULING_VAR, EVIDENCE_VAR))
