@@ -160,6 +160,36 @@ def load_config(path: str = CONFIG_PATH) -> Dict[str, Any]:
     return cfg
 
 
+MERGE_BASE_SUB = re.compile(r"\$\(git merge-base(?: [\w./@^~-]+){1,3}\)")  # the one substitution a static verify_cmd may hold
+
+
+def static_verify_refusal(cfg: Dict[str, Any], repo: Any, cmd: str) -> Optional[str]:
+    """Why a review_first verify_cmd is not the repository's configured static acceptance, or None; repos.<repo>.static_verify_cmds lists the allowed command prefixes."""
+    prefixes = ((cfg.get("repos") or {}).get(repo) or {}).get("static_verify_cmds")
+    if not prefixes:
+        return "rdispatch.json repos.%s.static_verify_cmds lists no static acceptance command" % repo
+    if not isinstance(prefixes, list) or not all(isinstance(x, str) and x.strip() for x in prefixes):
+        return "rdispatch.json repos.%s.static_verify_cmds must be a JSON list of non-empty command prefixes" % repo
+    if re.search(r"py\.?test", cmd):
+        return "it runs pytest"
+    flat = MERGE_BASE_SUB.sub("MERGE_BASE", cmd)
+    if re.search(r"[;|`\n<>]|\$[({]|(?<!&)&(?!&)", flat):
+        return "it chains commands with ; | &, a newline, a redirection or a substitution other than $(git merge-base A B)"
+    static = 0
+    for seg in (s.strip().lstrip("(").rstrip(")").strip() for s in flat.split("&&")):
+        if not seg or re.fullmatch(r"cd\s+\S+", seg):
+            continue
+        if not any(seg == p.strip() or seg.startswith(p if p.endswith(("/", " ")) else p + " ") for p in prefixes):
+            return "`%s` is not one of the configured static commands" % seg[:80]
+        static += 1
+    return None if static else "it runs no configured static command"
+
+
+def review_first(cfg: Dict[str, Any], repo: Any) -> bool:
+    """rdispatch.json repos.<repo>.review_first: no pytest in a run's verify or brief before the head's clean review verdict."""
+    return bool(((cfg.get("repos") or {}).get(repo) or {}).get("review_first"))
+
+
 def limit_clause(spec: Dict[str, Any]) -> str:
     """The brief's time and step limit sentence; a null cap is not mentioned."""
     t, m = spec["timeout_sec"], spec["max_turns"]
@@ -526,6 +556,11 @@ def validate_spec(spec: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
     if not out["repo"]:
         raise Refuse("spec.repo is required (rdispatch.json sets no default_repo)")
     out["effective_level"] = level
+    out["review_first"] = review_first(cfg, out["repo"])
+    if out["review_first"]:
+        why = "spec.red_test is a test" if spec.get("red_test") else static_verify_refusal(cfg, out["repo"], spec["verify_cmd"])
+        if why:
+            raise Refuse("spec.verify_cmd must be a static check before the head's clean review verdict: %s" % why)
     if "fallback_provider" in spec:
         fb = spec["fallback_provider"]
         if not (cfg["providers"].get(spec.get("provider") or "") or {}).get("rungs"):
@@ -636,7 +671,7 @@ def change_checks(spec: Dict[str, Any], cfg: Dict[str, Any], base_sha: str) -> s
     q, b = shlex.quote, shlex.quote(base_sha)
     L = ['CC="$TMPDIR/rdispatch-change"; rm -rf "$CC"; mkdir -p "$CC"',
          '{ git diff --name-only --no-renames %s; git ls-files -o --exclude-standard; } > "$CC/changed" 2>/dev/null' % b]
-    if cc.get("surface_test"):
+    if cc.get("surface_test") and not review_first(cfg, spec.get("repo")):
         t = q(cc["surface_test"])
         L += ['if [ -f %s ]; then { grep -oE "\\"[^\\"]+\\"|\'[^\']+\'" %s | sed \'s/^.//;s/.$//\'; echo %s; } > "$CC/surface"' % (t, t, t),
               '  if grep -qxF -f "$CC/surface" "$CC/changed"; then echo "rdispatch: the change touches a file %s pins; running it"; %s %s || exit $?; fi' % (t, cc["pytest"], t),
@@ -660,7 +695,7 @@ def verify_script(spec: Dict[str, Any], cfg: Dict[str, Any], base_sha: str) -> s
     ext = change_checks(spec, cfg, base_sha)
     # a subshell keeps verify_cmd's cd, exec or exit 0 from skipping the change checks, which run from the checkout root
     body = '(\n%s%s\n)\nrc=$?; [ "$rc" = 0 ] || exit "$rc"\n%s' % (first, spec["verify_cmd"], ext) if ext else first + spec["verify_cmd"]
-    if not spec.get("red_test"):
+    if not spec.get("red_test") or review_first(cfg, spec.get("repo")):
         return body
     q = shlex.quote
     ids = " ".join(q(i) for i in spec["red_test"])
@@ -1114,6 +1149,9 @@ def task_body(spec: Dict[str, Any], att: Dict[str, Any], context: List[str]) -> 
     L += ["## Acceptance",
           "After you exit, the dispatcher runs this command in your checkout, outside your sandbox, and accepts the change only on exit code 0:",
           "`%s`" % spec["verify_cmd"],
+          *(["Do not run pytest or any test suite: tests run only after the pushed head's review passes."
+             + (" Check with mypy --strict on the changed files and the repository's static checks." if spec.get("run_checks", True) else "")]
+            if spec.get("review_first") else []),
           *(["Run it yourself before you finish. Do not weaken tests or checks to make it pass unless a step says so."] if spec.get("run_checks", True) else
             ["Run no tests and no checks: no test suites, linters or structure checks, even where the repository's own instructions ask for them. "
              "The dispatcher runs the acceptance command after you exit."]), "",
@@ -1138,9 +1176,10 @@ def task_body(spec: Dict[str, Any], att: Dict[str, Any], context: List[str]) -> 
           "Before you finish, write `report.json` in the directory that holds this task file (task.md), one JSON object of this shape:",
           "`%s`" % REPORT_SHAPE,
           "changed: one entry per changed place, with its file, the line and why. red: per red test, its outcome on the base code "
-          "(failed, with the assertion line as evidence_line); an empty list without red tests. green: the last test command you ran and its "
-          "pass and fail counts; cmd \"\" and zeros if you ran none. pins_to_rerecord: hash pins your change makes stale. not_done: what you left "
-          "undone. A missing or invalid report.json fails the attempt.", "",
+          "(failed, with the assertion line as evidence_line); an empty list without red tests. %s; cmd \"\" and zeros if you ran none. "
+          "pins_to_rerecord: hash pins your change makes stale. not_done: what you left undone. A missing or invalid report.json fails the attempt."
+          % ("green: the last static check you ran (mypy --strict or the repository's static checks) and its pass and fail counts" if spec.get("review_first")
+             else "green: the last test command you ran and its pass and fail counts"), "",
           "## Final message", "At most 10 lines: what changed and the acceptance command's result."]
     return "\n".join(L) + "\n"
 
