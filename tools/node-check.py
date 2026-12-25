@@ -12,6 +12,7 @@ import sys
 import time
 
 TOOLS = os.path.dirname(os.path.realpath(__file__))
+CONFIG_PATH = os.environ.get("NODE_CHECK_CONFIG") or os.path.join(TOOLS, "node-check.json")  # repos: per clone name, go and npm test kinds
 LOG_DIR = os.path.join(TOOLS, "node-check-logs")
 HOOKS = os.path.join(TOOLS, "git-hooks", os.environ.get("NODE_CHECK_REPO", "repo"))
 LOCAL_NODE = os.environ.get("NODE_CHECK_LOCAL", "local")
@@ -358,7 +359,7 @@ def slot_key(key, slot):
     return "%s.s%d" % (key, slot) if slot else key
 
 
-def acquire(hosts, want, wait_s, key):
+def acquire(hosts, want, wait_s, key, need=None):
     """Return (name, home, holder Popen, slot) for the first free slot on a reachable node, retrying until wait_s."""
     if want and want not in hosts:
         fail("unknown node %r; next: use one of %s" % (want, ", ".join(NODES)))
@@ -366,7 +367,8 @@ def acquire(hosts, want, wait_s, key):
     first = True
     while True:
         unreachable, busy, ranked = [], [], []
-        for n in ([want] if want else [x for x in NODES if (x != LOCAL_NODE or LOCAL_AUTO) and x in hosts and x not in drained()]):
+        for n in ([want] if want else [x for x in NODES if (x != LOCAL_NODE or LOCAL_AUTO) and x in hosts and x not in drained()
+                                       and (not need or hosts[x].get(need))]):
             load, err = probe_load(n, hosts)
             if load is None:
                 unreachable.append("%s (%s)" % (n, err))
@@ -389,6 +391,8 @@ def acquire(hosts, want, wait_s, key):
                 return n, home, p, int(slot)
             p.wait()
             busy.append("%s (%s)" % (n, line or "no answer"))
+        if not ranked and not busy and need and not unreachable:
+            fail("no build node has %s (host flag \"%s\" in %s); next: set it on a node with the toolchain, or --node" % (need, need, cl.HOSTS_PATH), 3)
         if not ranked and not busy:
             fail("no build node reachable: %s; next: ssh <node> true" % "; ".join(unreachable), 3)
         if time.time() >= deadline:
@@ -650,6 +654,58 @@ def script_web(files, specs):
     return "\n".join(L) + "\n"
 
 
+REPO_KINDS = ("go", "npm")
+NPM_STAMP = ('ensure_npm() { ( cd "$W/$1" || exit 1; h=$(shasum -a 256 package-lock.json | cut -c1-16)\n'
+             '  if [ ! -d node_modules ] || [ "$(cat node_modules/.nc-stamp 2>/dev/null)" != "$h" ]; then echo "== npm ci ($1)"; '
+             'npm ci --no-audit --no-fund || exit 1; echo "$h" > node_modules/.nc-stamp; fi ) || exit 1; }\n')
+
+
+def repo_kind_config(repo, kind):
+    """The node-check.json repos.<clone name>.<kind> entry, or exit naming the missing setting."""
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            entry = ((json.load(f).get("repos") or {}).get(repo) or {}).get(kind)
+    except (OSError, ValueError) as e:
+        fail("cannot read %s: %s" % (CONFIG_PATH, e))
+    if not isinstance(entry, dict):
+        fail("repo %s has no %s test kind in %s repos; next: add one" % (repo, kind, CONFIG_PATH))
+    return entry
+
+
+def _under_dir(path, d):
+    """path relative to package dir d when it lies under it, else None; d "." takes every path."""
+    if d in (".", ""):
+        return path
+    return path[len(d) + 1:] if path.startswith(d.rstrip("/") + "/") else ("." if path == d else None)
+
+
+def script_repo_test(kind, args, cfg):
+    """go: `go test -race` in the module dir; npm: per package dir, npm ci when the lock changed, typecheck, then npm test."""
+    q = shlex.quote
+    if kind == "go":
+        d = cfg.get("dir") or "."
+
+        def pkg(a):
+            r = None if a.startswith("-") else _under_dir(a[2:] if a.startswith("./") else a, d)
+            return a if r is None else r if r.startswith(("./", "/")) or r == "." else "./" + r
+        pkgs = [pkg(a) for a in args] or ["./..."]
+        return "cd %s || exit 1\ngo version || exit 1\ngo test -race %s\n" % (q(d), " ".join(map(q, pkgs)))
+    dirs = cfg.get("dirs") or ["."]
+    groups = {d: [] for d in dirs} if not args else {}
+    for a in args:
+        d = max((d for d in dirs if _under_dir(a, d) is not None), key=len, default=None)
+        if d is None:
+            fail("%s is under none of the npm package dirs %s" % (a, ", ".join(dirs)))
+        groups.setdefault(d, []).append(_under_dir(a, d))
+    L = [NPM_STAMP.rstrip("\n"), "rc=0"]
+    for d, files in groups.items():
+        files = [f for f in files if f != "."]
+        L += ["ensure_npm %s" % q(d), "echo '== %s: npm run typecheck'" % d,
+              "( cd %s && npm run typecheck --if-present ) || rc=1" % q(d), "echo '== %s: npm test'" % d,
+              "( cd %s && npm test%s ) || rc=1" % (q(d), (" -- " + " ".join(map(q, files))) if files else "")]
+    return "\n".join(L + ["exit $rc"]) + "\n"
+
+
 def script_test(kind, args):
     a = " ".join(map(shlex.quote, args))
     strip = " ".join(shlex.quote(x[len("webadmin/"):] if x.startswith("webadmin/") else x) for x in args)
@@ -871,7 +927,7 @@ def main():
     w.add_argument("--files", nargs="*", help="repo-relative files; default is the staged webadmin files")
     t = sub.add_parser("test", parents=[common], help="test pytest|vitest|playwright ARGS...")
     t.add_argument("--clean", action="store_true", help="test the committed HEAD only, without uncommitted changes")
-    t.add_argument("kind", choices=("pytest", "vitest", "playwright"))
+    t.add_argument("kind", choices=("pytest", "vitest", "playwright") + REPO_KINDS)
     t.add_argument("args", nargs=argparse.REMAINDER)
     sub.add_parser("status", help="node reachability, load and lock")
     c = sub.add_parser("clean", help="remove node work dirs older than --days")
@@ -929,14 +985,20 @@ def main():
         body, dirty = script_web(files, sel.stdout.split()), True
     else:
         rest = [a for a in args.args if a != "--"] if args.args[:1] == ["--"] else args.args
-        body, dirty = script_test(args.kind, rest), not args.clean
+        if args.kind in REPO_KINDS:
+            body, dirty = script_repo_test(args.kind, rest, repo_kind_config(repo, args.kind)), not args.clean
+        else:
+            body, dirty = script_test(args.kind, rest), not args.clean
 
     os.makedirs(LOG_DIR, exist_ok=True)
     log_path = args.log or os.path.join(LOG_DIR, "%s-%s-%s.log" % (time.strftime("%Y%m%d-%H%M%S"), args.cmd, key))
     start = time.time()
     global RUN
     RUN = RunRecord(args.cmd if args.cmd != "test" else args.kind, top, sha, dirty and dirty_tree, log_path, args.wait, args.stall_sec)
-    name, home, holder, slot = acquire(hosts, args.node, args.wait, key)
+    if args.cmd == "test" and args.kind == "go":
+        name, home, holder, slot = acquire(hosts, args.node, args.wait, key, need="go")
+    else:
+        name, home, holder, slot = acquire(hosts, args.node, args.wait, key)
     RUN.save(state="running", node=name, node_at=time.time())
     host = hosts[name]
     rc, tail, info = 1, [], {"marker": None, "summary": None, "junit": None, "ssh_rc": 1}
