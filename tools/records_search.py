@@ -982,7 +982,7 @@ def open_stores(fields=()):
         db.execute("ATTACH ? AS archive", (archive.resolve().as_uri() + "?mode=rw",))
     if fields:
         db.execute("CREATE TEMP VIEW records AS SELECT r.*, %s FROM main.records r" % ", ".join(
-            "r.record_id AS id" if f == "id" else "json_extract(r.data, '$.%s') AS \"%s\"" % (f, f) for f in fields))
+            "r.record_id AS id" if f == "id" else "json_extract(r.data, '$.\"%s\"') AS \"%s\"" % (f, f) for f in fields))
     return db
 
 
@@ -994,28 +994,43 @@ def run_sql(db, query, count):
     except sqlite3.Warning as e:
         raise SystemExit("refused: %s" % e)
     except sqlite3.DatabaseError as e:
-        column = re.match(r"no such column: (?:\w+\.)*(\w+)", str(e))
+        column = re.match(r"no such column: (.+?)(?: - should this be .*)?$", str(e), re.S)
         if column:
             error = NoColumn("sql: %s\n%s" % (e, SQL_HELP))
-            error.column = column.group(1).lower()
+            error.column = column.group(1).strip('"')
             raise error
         why = "stopped after %g s; narrow the query" % SQL_SECONDS if "interrupted" in str(e) else str(e)
         raise SystemExit("sql: %s%s" % (why, "\n" + SQL_HELP if "no such" in why else ""))
 
 
-def data_fields(con, query):
-    """The names in a statement that are no columns but can be read from a record: id, and fields that some record has.
+def data_field(con, name):
+    """What a missing column stands for: id, or a field that some record has, spelled as asked or else in lower case; or None."""
+    short = name.rpartition(".")[2]  # without the table name; a field whose own name has a dot is tried first
+    if short.lower() == "id":
+        return "id"
+    for f in dict.fromkeys((name, short, short.lower())):
+        if not re.search(r"[\"'\\\x00-\x1f]", f) and con.execute(
+                "SELECT 1 FROM records WHERE instr(data, ?) AND json_type(data, ?) IS NOT NULL LIMIT 1",
+                ('"%s"' % f if f.isascii() else "", '$."%s"' % f)).fetchone():
+            return f
+    return None
 
-    SQLite reports them one by one. A name that no record has stays an error, so a typing mistake never reads as empty."""
+
+def data_fields(con, query):
+    """The names in a statement that are no columns but can be read from a record, and the databases it reads.
+
+    SQLite reports them one by one. A name that no record has stays an error, so a typing mistake never reads as empty.
+    NATURAL JOIN is refused: the added columns would silently become join conditions."""
     fields = []
     while True:
         try:
             return fields, databases_read(query, fields)
         except NoColumn as e:
-            f = e.column
-            if f in fields or f != "id" and not con.execute("SELECT 1 FROM records WHERE instr(data, ?) AND json_type(data, ?) IS NOT NULL LIMIT 1",
-                                                            ('"%s"' % f, "$." + f)).fetchone():
+            f = data_field(con, e.column)
+            if f is None or f.lower() in (x.lower() for x in fields):
                 raise
+            if re.search(r"\bnatural\b", query, re.I):
+                raise SystemExit("sql: no such column: %s; it can be read from data, but not in a NATURAL JOIN: use JOIN … USING" % e.column)
             fields.append(f)
 
 
@@ -1077,7 +1092,7 @@ def cmd_sql(con, a):
     signal.alarm(0)
     named = [f for f in fields if f != "id"]
     if named:
-        say("note: read from data, empty where a record has no such field: " + ", ".join(named), file=sys.stderr)
+        say("note: read from data, empty where a record has no such field, also shown by SELECT *: " + ", ".join(named), file=sys.stderr)
     if "idx" in used:
         indexes.append(("idx", RecordsIndex(con), ("passage_fts", "passage_vocab")))
         try_sync(indexes[-1][1], inline=True)
