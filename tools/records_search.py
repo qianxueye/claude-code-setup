@@ -982,7 +982,7 @@ def open_stores(fields=()):
         db.execute("ATTACH ? AS archive", (archive.resolve().as_uri() + "?mode=rw",))
     if fields:
         db.execute("CREATE TEMP VIEW records AS SELECT r.*, %s FROM main.records r" % ", ".join(
-            "r.record_id AS id" if f == "id" else "json_extract(r.data, '$.\"%s\"') AS \"%s\"" % (f, f) for f in fields))
+            "r.record_id AS id" if f == "id" else "json_extract(r.data, '$.\"%s\"') AS \"%s\"" % (f.replace("'", "''"), f) for f in fields))
     return db
 
 
@@ -1003,35 +1003,53 @@ def run_sql(db, query, count):
         raise SystemExit("sql: %s%s" % (why, "\n" + SQL_HELP if "no such" in why else ""))
 
 
-def data_field(con, name):
-    """What a missing column stands for: id, or a field that some record has, spelled as asked or else in lower case; or None."""
-    short = name.rpartition(".")[2]  # without the table name; a field whose own name has a dot is tried first
-    if short.lower() == "id":
-        return "id"
-    for f in dict.fromkeys((name, short, short.lower())):
-        if not re.search(r"[\"'\\\x00-\x1f]", f) and con.execute(
-                "SELECT 1 FROM records WHERE instr(data, ?) AND json_type(data, ?) IS NOT NULL LIMIT 1",
-                ('"%s"' % f if f.isascii() else "", '$."%s"' % f)).fetchone():
-            return f
-    return None
+NOT_CODE = re.compile(r"""'[^']*'|"[^"]*"|`[^`]*`|\[[^\]]*\]|--[^\n]*|/\*.*?(?:\*/|\Z)""", re.S)  # literals, quoted names and comments
+NATURAL = re.compile(r"\bnatural\s+(?:(?:left|right|full|inner|outer|cross)\s+)*join\b", re.I)
+
+
+def has_field(con, name):
+    """Whether some record has this field, spelled exactly so."""
+    return not re.search(r'["\\\x00-\x1f]', name) and con.execute(
+        "SELECT 1 FROM records WHERE instr(data, ?) AND json_type(data, ?) IS NOT NULL LIMIT 1",
+        ('"%s"' % name if name.isascii() else "", '$."%s"' % name)).fetchone() is not None
+
+
+def data_field(con, column):
+    """Yield what a missing column may stand for: id, or a field that some record has, spelled as asked or else in lower case.
+
+    SQLite reports r.x and [r.x] alike, so the name is tried first without what may be its table, then whole."""
+    parts = column.split(".")
+    for name in [".".join(parts[i:]) for i in range(1, len(parts))] + [column]:
+        if name.lower() == "id":
+            yield "id"
+        else:
+            f = next((f for f in (name, name.lower()) if has_field(con, f)), None)
+            if f:
+                yield f
 
 
 def data_fields(con, query):
     """The names in a statement that are no columns but can be read from a record, and the databases it reads.
 
-    SQLite reports them one by one. A name that no record has stays an error, so a typing mistake never reads as empty.
-    NATURAL JOIN is refused: the added columns would silently become join conditions."""
-    fields = []
+    SQLite reports them one by one and judges each candidate: one that leaves the same name missing is taken back.
+    A name that no record has stays an error, so a typing mistake never reads as empty."""
+    fields, candidates = [], {}
     while True:
         try:
             return fields, databases_read(query, fields)
         except NoColumn as e:
-            f = data_field(con, e.column)
-            if f is None or f.lower() in (x.lower() for x in fields):
-                raise
-            if re.search(r"\bnatural\b", query, re.I):
-                raise SystemExit("sql: no such column: %s; it can be read from data, but not in a NATURAL JOIN: use JOIN … USING" % e.column)
-            fields.append(f)
+            missing = e
+        if missing.column in candidates:
+            fields.pop()
+        f = next(candidates.setdefault(missing.column, data_field(con, missing.column)), None)
+        if f is None or f.lower() in (x.lower() for x in fields):
+            raise missing
+        if NATURAL.search(NOT_CODE.sub(" ", query)):  # the added columns would silently become join conditions
+            raise SystemExit("sql: no such column: %s; it can be read from data, but not in a NATURAL JOIN: use JOIN … USING" % missing.column)
+        other = [x for x in set(re.findall(re.escape(f), query, re.I)) - {f} if f != "id" and has_field(con, x)]
+        if other:  # SQLite would read both from one column
+            raise SystemExit("sql: %s and %s are different fields, but SQL column names ignore case: use json_extract(data, '$.%s')" % (f, other[0], f))
+        fields.append(f)
 
 
 def databases_read(query, fields=()):
