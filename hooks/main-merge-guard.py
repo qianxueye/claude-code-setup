@@ -182,6 +182,7 @@ class Resolver:
         self.fetched = {}  # repo -> operands of the last fetch or pull there, None when they do not tell what it fetched
         self.written = {}  # short ref name -> (repo, remote, refspec) that writes it, None when it cannot be told
         self.moved = self.switched = False
+        self.resolving = set()  # (repo, refspec) of the local fetches being followed
 
     def note(self, repo, sub, args):
         """Record what an earlier git command of the same shell command does to refs."""
@@ -234,7 +235,14 @@ class Resolver:
         if expands(src) or expands(remote) or "*" in src or src.startswith("refs/tags/"):
             return UNKNOWN
         if remote == ".":
-            return self.arg_kind(repo, src or "HEAD")
+            key = (repo, spec)
+            if key in self.resolving:  # the fetch reads what it writes, as in topic:topic: judge the refs as they are now
+                return Resolver(self.names).arg_kind(repo, src or "HEAD")
+            self.resolving.add(key)
+            try:
+                return self.arg_kind(repo, src or "HEAD")
+            finally:
+                self.resolving.discard(key)
         name = re.sub(r"^(refs/)?heads/", "", src)
         if name in ("", "HEAD", "@"):
             return BASE if self.is_origin(repo, remote) and self.named_base(self.full_name(repo, "refs/remotes/origin/HEAD")) else UNKNOWN
@@ -458,15 +466,18 @@ def check(command, cwd):
             hint = ""
             if not base:
                 base = short_ref(refs[0])
-                hint = "`git %s` brings in %s: " % (" ".join([sub, *operands(sub, args)]), base)
+                # the operands stay out of the message: a remote URL may carry credentials
+                hint = "this `git %s` brings in %s: " % (sub, base)
                 if kind == UNKNOWN:
-                    hint = ("what `git %s` brings in cannot be told before the command runs, so it counts as a merge of %s. For the base write "
+                    hint = ("what this `git %s` brings in cannot be told before the command runs, so it counts as a merge of %s. For the base write "
                             "`git merge %s`; for another branch write its name, or run the fetch in a command of its own first. As a base merge: "
-                            % (" ".join([sub, *operands(sub, args)]), base, base))
+                            % (sub, base, base))
             # a merge of the other copy of the base (local against origin) counts too, unless it already landed
             sha = base_merge_sha(repo, base) or next(filter(None, (base_merge_sha(repo, r, [base]) for r in refs)), None)
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
-            print("main-merge-guard: allowed, git check failed: %s" % exc, file=sys.stderr)
+            # the text of a timeout holds the git arguments, which may include a remote URL
+            why = exc if isinstance(exc, RuntimeError) else type(exc).__name__
+            print("main-merge-guard: allowed, git check failed: %s" % why, file=sys.stderr)
             continue
         if sha:
             if env.get(ALLOW_VAR) == "1" or os.environ.get(ALLOW_VAR) == "1":
@@ -496,7 +507,7 @@ def main():
     try:
         msg = check(command, data.get("cwd") or os.getcwd())
     except Exception as exc:  # noqa: BLE001 - an unexpected error must block, not let the merge through
-        msg = "main-merge-guard: refused, the check failed: %r" % exc
+        msg = "main-merge-guard: refused, the check failed: %s" % type(exc).__name__
     if msg:
         print(msg, file=sys.stderr)
         return 2
