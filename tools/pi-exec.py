@@ -58,54 +58,55 @@ def sbpl(s: str) -> str:
 
 # local-agents-run.py builds the Codex profile with the same text of these two functions.
 def steps(path):
-    """The places the system passes on its way to `path`, each with the place it leads to, the end last; None if it cannot get there.
+    """The places the system passes on its way to `path`, the end last, and the links among them; None if it cannot get there.
 
     A part that does not exist yet is passed; more than 40 links, `..` after a missing part and every other error of the system end the walk."""
-    todo, at, seen, inside, links = os.path.join(os.getcwd(), path).split("/")[::-1], "/", [], [], 0
+    todo, at, seen, links = os.path.join(os.getcwd(), path).split("/")[::-1], "/", [], []
     while todo:
         part = todo.pop()
         place = {"": at, ".": at, "..": os.path.dirname(at)}.get(part, os.path.join(at, part))
-        seen.append([place, place])
+        seen.append(place)
         try:
             target = os.readlink(os.path.join(at, part))
         except OSError as e:
             if e.errno != errno.EINVAL and (e.errno != errno.ENOENT or part in (".", "..")):
                 return None
             at = place
-        else:
-            links += 1
-            if links > 40:
-                return None
-            inside.append((seen[-1], len(todo)))
-            todo += target.split("/")[::-1]
-            at = "/" if target.startswith("/") else at
-        while inside and len(todo) <= inside[-1][1]:  # every part of that link's target is walked
-            inside.pop()[0][1] = at
-    return seen + [[at, at]]
+            continue
+        links.append(place)
+        if len(links) > 40:
+            return None
+        todo += target.split("/")[::-1]
+        at = "/" if target.startswith("/") else at
+    return seen + [at], links
 
 
 def protect(roots, closed, reopened):
-    """The writable, closed and reopened folders, each at the end of its walk; a closed one also by its own spelling and by every link that stands for it.
+    """The writable, closed and reopened folders, each at the end of its walk; a closed one also by its own spelling, with every link on the way to it.
 
-    A root that passes a closed folder or does not resolve is dropped, a closed folder that does not resolve raises.
+    The sandbox judges the real path, so a closed link cannot be replaced while the folders beside its target stay writable. It keeps the folders above a closed
+    name in place too; a closed folder that passes any other place, or does not resolve, raises. A root that passes a closed folder or does not resolve is dropped.
     A reopened folder is opened by its path under the end of the closed one, never by the end of a link, so a link put there later opens nothing."""
     ends, shut, free, back = {}, set(), set(), set()
     for r in (os.path.join(os.getcwd(), r) for r in closed):
         walk = steps(r)
         if not walk:
             raise ValueError("the closed folder %s does not resolve" % r)
-        ends[r] = walk[-1][0]
-        shut.update([r], (p for p, end in walk if end.lower() == ends[r].lower()))
+        ends[r] = walk[0][-1]
+        names = [r, ends[r]] + walk[1]
+        if not all((p + "/").startswith(ends[r] + "/") or any((n + "/").startswith(p.rstrip("/") + "/") for n in names) for p in walk[0]):
+            raise ValueError("the way to the closed folder %s can be changed" % r)
+        shut.update(names)
     for r in roots:
         walk = steps(r)
         if not walk:
             sys.stderr.write("sandbox: %s does not resolve and is not writable\n" % r)
-        elif not any((p.lower() + "/").startswith(c.lower() + "/") for p, _ in walk for c in shut):
-            free.add(walk[-1][0])
+        elif not any((p.lower() + "/").startswith(c.lower() + "/") for p in walk[0] for c in ends.values()):
+            free.add(walk[0][-1])
     for r in (os.path.join(os.getcwd(), r) for r in reopened):
         path = next((ends[c] + r[len(c):] for c in ends if r.startswith(c + "/")), None)
         walk = path and steps(path)
-        if walk and walk[-1][0] == path:
+        if walk and walk[0][-1] == path:
             back.add(path)
         else:
             sys.stderr.write("sandbox: %s is a link or does not resolve and stays closed\n" % r)
