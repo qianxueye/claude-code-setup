@@ -3040,7 +3040,10 @@ def webapp_env_lines(task: str, src: str) -> List[str]:
         '%s >>"$D/sync.log" 2>&1 || envfail "uv sync rc=$?"' % WEB_PY_SYNC,
         'TOOLS=%s:"$MORE:$TOOLS"' % shlex.quote(src + "/.venv/bin"),
         # The repository refuses to start PostgreSQL inside the Codex sandbox, so the server runs here and tests get its DSN.
-        '[ -d "$D/pg" ] || initdb -D "$D/pg" -U codex --auth=trust -E UTF8 >>"$D/sync.log" 2>&1 || envfail "initdb"',
+        # A superuser can have the server run a program outside the sandbox, so the run's only login is a role without those rights.
+        'if [ ! -d "$D/pg" ]; then initdb -D "$D/pg" -U codex --auth=trust -E UTF8 && postgres --single -D "$D/pg" postgres '
+        '<<< "CREATE ROLE app_test LOGIN CREATEDB CREATEROLE" && echo "host all app_test 127.0.0.1/32 trust" > "$D/pg/pg_hba.conf"; fi '
+        '>>"$D/sync.log" 2>&1 || envfail "initdb"',
         # Hash start, then probe upward inside the range; a lost bind race retries the next port (3 starts at most).
         'off=$(( $(cksum <<< %s | cut -d" " -f1) %% %d )); n=0; starts=0; port=""' % (shlex.quote(task), PG_PORT_SPAN),
         'while [ -z "$port" ]; do\n'
@@ -3052,8 +3055,8 @@ def webapp_env_lines(task: str, src: str) -> List[str]:
         '  if pg_ctl -D "$D/pg" -w -t 30 -l "$D/pg.log" -o "-p $p -h 127.0.0.1 -k \'\' -c fsync=off -c full_page_writes=off '
         '-c synchronous_commit=off -c max_connections=200" start >>"$D/sync.log" 2>&1; then port=$p; fi\n'
         'done' % (PG_PORT_SPAN, PG_PORT_BASE, PG_PORT_BASE + PG_PORT_SPAN - 1, PG_PORT_BASE, PG_PORT_SPAN),
-        'createdb -h 127.0.0.1 -p $port -U codex app_test >>"$D/sync.log" 2>&1 || envfail "createdb"',
-        'export TEST_PG_DSN="postgresql+asyncpg://codex@127.0.0.1:$port/app_test"',
+        'createdb -h 127.0.0.1 -p $port -U app_test app_test >>"$D/sync.log" 2>&1 || envfail "createdb"',
+        'export TEST_PG_DSN="postgresql+asyncpg://app_test@127.0.0.1:$port/app_test"',
     ]
 
 
