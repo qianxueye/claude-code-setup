@@ -63,6 +63,7 @@ def line_segments(command):
 
 # a heredoc opener: the dash, then the end word in single quotes, in double quotes or bare
 HEREDOC = re.compile(r"""<<(-?)[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|([^\s;&|()<>'"]+))""")
+MARK_RE = re.compile(r"\x00(\d+)\x00")
 
 
 class Context:
@@ -86,20 +87,27 @@ def _arithmetic_end(text, i):
     return None
 
 
-def _after_heredoc(command, i, delim, strip):
-    """Return the position after the heredoc body that starts at i."""
+def _heredoc_body(command, i, delim, strip):
+    """Return (body, position after it) for the heredoc that starts at i."""
+    body = []
     while i < len(command):
-        line, _, _ = command[i:].partition("\n")
-        i += len(line) + 1
+        line, sep, _ = command[i:].partition("\n")
+        i += len(line) + len(sep)
         if (line.lstrip("\t") if strip else line) == delim:
-            return i
+            return "".join(body), i
+        body.append(line + sep)
     raise ValueError("unclosed heredoc")
 
 
-def clean(command):
-    """Return (text, subs): no comments or heredoc bodies, and each substitution moved to subs, with its number between NULs in its place.
+def _shift_markers(text, offset):
+    """Add offset to every substitution marker number in text."""
+    return MARK_RE.sub(lambda m: "\x00%d\x00" % (int(m.group(1)) + offset), text)
+
+
+def clean(command, body=False):
+    """Return (text, subs): no comments or heredoc bodies, and each substitution or subshell in subs, marked by number between NULs.
     Raises ValueError when a quote, parenthesis, substitution or heredoc is never closed."""
-    stack, subs, pending, i = [Context("plain")], [], [], 0
+    stack, subs, pending, i = [Context("body" if body else "plain")], [], [], 0
 
     def substitution(kind):
         stack[-1].add("\x00%d\x00" % len(subs))
@@ -112,11 +120,12 @@ def clean(command):
         if done.number is None:
             stack[-1].add('"%s"' % text if done.kind == '"' else "(%s)" % text)
         else:
-            subs[done.number] = text
+            subs[done.number] = (done.kind == "(", text)
 
     while i < len(command):
         top, c = stack[-1], command[i]
-        arithmetic = command.startswith(("$((", "(("), i) and _arithmetic_end(command, i + (c == "$"))
+        arithmetic = (top.kind != "body" and command.startswith(("$((", "(("), i)
+                      and _arithmetic_end(command, i + (c == "$")))
         if c == "\\":
             if command[i + 1 : i + 2] != "\n":
                 top.add(command[i : i + 2])
@@ -124,11 +133,14 @@ def clean(command):
         elif arithmetic and (c == "$" or top.kind != '"'):
             top.add(command[i:arithmetic])
             i = arithmetic
-        elif command.startswith("$(", i):
-            substitution("(")
+        elif command.startswith("$(", i) and not (top.kind == "body" and command.startswith("$((", i)):
+            substitution("$(")
             i += 2
         elif c == "`":
             close() if top.kind == "`" else substitution("`")
+            i += 1
+        elif top.kind == "body":
+            top.add(c, c in " \t\r;|&\n")
             i += 1
         elif c == '"' or top.kind == '"':
             if c != '"':
@@ -143,9 +155,11 @@ def clean(command):
             top.add(command[i:end])
             i = end
         elif c == "(":
-            stack.append(Context("("))
+            stack[-1].add(";\x00%d\x00;" % len(subs), True)
+            stack.append(Context("(", len(subs)))
+            subs.append(None)
             i += 1
-        elif c == ")" and top.kind == "(":
+        elif c == ")" and top.kind in ("(", "$("):
             close()
             i += 1
         elif command.startswith("<<<", i):
@@ -154,7 +168,8 @@ def clean(command):
         elif HEREDOC.match(command, i):
             opener = HEREDOC.match(command, i)
             word = opener[4].replace("\\", "") if opener[4] else opener[2] or opener[3] or ""
-            pending.append((word, opener[1]))
+            quoted = opener[2] is not None or opener[3] is not None or "\\" in (opener[4] or "")
+            pending.append((word, opener[1], quoted))
             top.add(opener[0])
             i = opener.end()
         elif c == "#" and top.word_start:
@@ -163,8 +178,15 @@ def clean(command):
             top.add(c, c in " \t\r;|&\n")
             i += 1
             if c == "\n":
-                for delim, strip in pending:
-                    i = _after_heredoc(command, i, delim, strip)
+                for delim, strip, quoted in pending:
+                    body_text, i = _heredoc_body(command, i, delim, strip)
+                    if quoted:
+                        continue
+                    cleaned, body_subs = clean(body_text, body=True)
+                    offset = len(subs)
+                    subs.extend((plain, _shift_markers(text, offset)) for plain, text in body_subs)
+                    for m in MARK_RE.finditer(cleaned):
+                        top.add("\x00%d\x00\n" % (int(m.group(1)) + offset), True)
                 pending.clear()
     if len(stack) != 1:
         raise ValueError("unclosed quote, parenthesis or substitution")
@@ -173,18 +195,20 @@ def clean(command):
 
 LEADING = {"then", "do", "else", "elif", "if", "while", "until", "!", "{"}
 SUB_BEGIN, SUB_END = object(), object()
-SUB_RE = re.compile(r"\x00(\d+)\x00")
 
 
 def segments_text(text, subs):
-    """Yield the segments of a cleaned text; those of a substitution come before the segment that holds it, between its marks."""
+    """Yield the segments of a cleaned text; those of a substitution or subshell come before their segment, between marks."""
     lex = shlex.shlex(text, posix=True, punctuation_chars="();<>|&\n")
     lex.whitespace, lex.whitespace_split, lex.commenters = " \t\r", True, ""
     for seg in _groups(list(lex)):
-        for number in SUB_RE.findall(" ".join(seg)):
-            yield SUB_BEGIN
-            yield from segments_text(subs[int(number)], subs)
-            yield SUB_END
+        for token in seg:
+            for m in MARK_RE.finditer(token):
+                yield SUB_BEGIN
+                yield from segments_text(subs[int(m.group(1))][1], subs)
+                yield SUB_END
+        seg = [MARK_RE.sub(lambda m: "" if subs[int(m.group(1))][0] else "$()", t) for t in seg]
+        seg = [t for t in seg if t]
         while seg and seg[0] in LEADING:
             seg.pop(0)
         if seg:
@@ -196,7 +220,7 @@ def segments(command):
     try:
         yield from list(segments_text(*clean(command.replace("\x00", ""))))
     except ValueError:
-        yield from line_segments(command)
+        yield from line_segments(command.replace("\x00", ""))
 
 
 # plain configuration: commands that run git subcommands, including the signing wrapper
@@ -350,8 +374,7 @@ class Resolver:
 
     def named_base(self, ref):
         """True when ref spells the local or origin base, whatever it points at now."""
-        name = re.sub(r"^(refs/)?(heads/|remotes/(?=origin/))", "", ref)
-        return (name[len("origin/"):] if name.startswith("origin/") else name) in self.names
+        return base_spelled(ref, self.names)
 
     def commit_kind(self, repo, sha, base_named=False):
         """BASE when sha is on a base's first-parent chain and not yet in HEAD.
@@ -448,18 +471,11 @@ class Resolver:
 
     def rebases(self, repo, args):
         """True when this pull rebases instead of merging."""
-        value = None
-        for a in args:
-            if a in ("--rebase", "-r"):
-                value = "true"
-            elif a.startswith("--rebase="):
-                value = a.split("=", 1)[1]
-            elif a == "--no-rebase":
-                value = "false"
+        value = rebase_option(args)
         if value is None:
             branch = git_out(repo, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip()
             value = self.config(repo, "branch.%s.rebase" % branch) or self.config(repo, "pull.rebase")
-        return value.lower() not in ("", "false", "no", "off", "0")
+        return rebases_with(value)
 
     def kind(self, repo, sub, args):
         """Kind of everything a merge or pull brings in."""
@@ -588,7 +604,7 @@ def expand_var(text, variables):
         if "$" in text[last : m.start()]:
             return None
         name = m.group(1) or m.group(2)
-        val = variables[name] if name in variables else os.environ.get(name)
+        val = variables[name] if name in variables else (None if name in ("PWD", "OLDPWD") else os.environ.get(name))
         if val is None:
             return None
         out.append(text[last : m.start()] + val)
@@ -621,12 +637,76 @@ def folder(text, cur, unknown, variables):
     return (os.path.normpath(os.path.join(cur, val)), False) if not unknown else (None, True)
 
 
+def base_spelled(ref, names):
+    """True when ref spells a base name in any local or origin form."""
+    name = re.sub(r"^(refs/)?(heads/|remotes/(?=origin/))", "", ref)
+    return (name[len("origin/"):] if name.startswith("origin/") else name) in names
+
+
+def ff_only(sub, args):
+    """True when the last of --ff-only, --ff and --no-ff is a real --ff-only option."""
+    opts = PULL_OPTS_WITH_ARG if sub == "pull" else MERGE_OPTS_WITH_ARG
+    value, skip = False, False
+    for a in args:
+        if skip:
+            skip = False
+        elif a in opts:
+            skip = True
+        elif a == "--ff-only":
+            value = True
+        elif a in ("--ff", "--no-ff"):
+            value = False
+    return value
+
+
+def rebase_option(args):
+    """Return the value of the last --rebase or --no-rebase option of a pull, None without one."""
+    value, skip = None, False
+    for a in args:
+        if skip:
+            skip = False
+        elif a in PULL_OPTS_WITH_ARG:
+            skip = True
+        elif a in ("--rebase", "-r"):
+            value = "true"
+        elif a.startswith("--rebase="):
+            value = a.split("=", 1)[1]
+        elif a == "--no-rebase":
+            value = "false"
+    return value
+
+
+def rebases_with(value):
+    """True when a rebase option or setting with this value makes a pull rebase."""
+    return value.lower() not in ("", "false", "no", "off", "0")
+
+
+def unknown_blocks(sub, args, names):
+    """True when a merge or pull in an unreadable folder must be refused without the repository."""
+    if sub == "merge" and {"--abort", "--continue", "--quit"} & set(args):
+        return False
+    if sub == "pull" and rebases_with(rebase_option(args) or ""):
+        return False
+    if ff_only(sub, args):
+        return False
+    ops = operands(sub, args)
+    if not ops:
+        return True
+    for a in ops:
+        root = re.split(r"[~^]|@\{", a, maxsplit=1)[0]
+        if expands(a) or "@{" in a or base_spelled(a, names) or base_spelled(root, names):
+            return True
+        if root == "FETCH_HEAD" or re.fullmatch(r"[0-9a-fA-F]{7,64}", root):
+            return True
+    return False
+
+
 def check(command, cwd):
     """Return a block message, or None to allow."""
     names = bases()
     resolver = Resolver(names)
     cur, unknown = cwd, False
-    variables, saved = {}, []
+    variables, saved = {"PWD": cwd, "OLDPWD": None}, []
     for seg in segments(command):
         if seg is SUB_BEGIN:
             saved.append((cur, unknown, dict(variables))); continue
@@ -635,7 +715,15 @@ def check(command, cwd):
         assign(seg, variables)
         env, tokens = split_env(seg)
         if tokens and tokens[0] == "cd" and len(tokens) > 1:
-            cur, unknown = folder(tokens[1], cur, unknown, variables)
+            arg = tokens[1]
+            old = None if unknown else cur
+            if arg == "-":
+                dest = variables.get("OLDPWD")
+                cur, unknown = (dest, False) if dest is not None else (None, True)
+            else:
+                cur, unknown = folder(arg, cur, unknown, variables)
+            variables["OLDPWD"] = None if unknown or old is None else old
+            variables["PWD"] = None if unknown else cur
             continue
         parsed = parse_git(tokens)
         if not parsed:
@@ -644,7 +732,7 @@ def check(command, cwd):
         base = target_base(sub, args, names)
         repo, repo_unknown = (cur, unknown) if cdir is None else folder(cdir, cur, unknown, variables)
         if repo_unknown:
-            if sub in ("merge", "pull") and base and "--ff-only" not in args:
+            if sub in ("merge", "pull") and unknown_blocks(sub, args, names):
                 return "the folder of this `git %s` cannot be read before the command runs, so it cannot be checked; write out the folder as a path." % sub
             continue
         try:
