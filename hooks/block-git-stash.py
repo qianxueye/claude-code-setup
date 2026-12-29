@@ -20,8 +20,9 @@ BYPASS_REFUSAL = ("已拒绝：不得跳过签名或钩子（--no-gpg-sign、--n
 
 # A quoted text is one step of these patterns and never read twice, so the time grows with the length also when a quote is left open.
 DOUBLE = r"""\"[^"\\]*(?:\\.[^"\\]*)*\""""
-SPOTS = re.compile(r"""\\.|['"`]|[$<>]\(""", re.S)
-INSIDE = {"(": re.compile(r"\\.|'[^']*'?|" + DOUBLE + "?|[()]", re.S), "`": re.compile(r"\\.|`", re.S)}
+ANSI = r"\$'[^'\\]*(?:\\.[^'\\]*)*'"
+SPOTS = re.compile(ANSI + r"""|\\.|['"`]|[$<>]\(""", re.S)
+INSIDE = {"(": re.compile(ANSI + r"|\\.|'[^']*'?|" + DOUBLE + "?|[()]", re.S), "`": re.compile(r"\\.|`", re.S)}
 
 
 def masked(cmd):
@@ -34,7 +35,9 @@ def masked(cmd):
         spot, i = m.group(0), m.end()
         if spot[0] == "\\":
             continue
-        if spot == '"':
+        if spot[:2] == "$'":
+            i = m.start() + 1 if double else i  # no quote of its own in double quotes
+        elif spot == '"':
             double = not double
         elif spot == "`" or spot[-1] == "(" and (spot[0] == "$" or not double):
             depth, start = 1, i
@@ -64,7 +67,7 @@ RAW_STASH = re.compile(r"(^|[\s;&|(`'\"])git(\s+(-[Cc]\s+\S+|--\S+|-\S+))*\s+sta
 
 
 # `(#qN)` is a glob flag of zsh; every other `#` starts a comment at the start of a word.
-SCAN = re.compile(r"""\\.|['"`\n)}]|\(#[^\s()]+\)|[$<>]?\(|\$\{|#|<<<?""", re.S)
+SCAN = re.compile(ANSI + r"""|\\.|['"`\n)}]|\(#[^\s()]+\)|[$<>]?\(|\$\{|#|<<<?""", re.S)
 BODY_LINE = {True: re.compile(r"[^\n]*"), False: re.compile(r"[^\\\n]*(?:\\.[^\\\n]*)*", re.S)}
 
 
@@ -81,7 +84,8 @@ def closing_line(text, i, header):
 
 
 def split_heredocs(cmd):
-    """Command text with continued lines joined and without comments and heredoc bodies, plus the bodies that a shell reads as commands."""
+    """Command text with continued lines joined and without comments and heredoc bodies, plus the bodies that a shell reads as commands.
+    A header becomes `<<<` when its body is read, so that no later line closes it if the text is split again."""
     if not re.search(r"#|<<|\\\n", cmd):
         return cmd, []
     ends = {line.lstrip("\t") for line in (cmd + "\n" + cmd.replace("\\\n", "")).split("\n")} if "<<" in cmd else set()
@@ -141,15 +145,26 @@ def split_heredocs(cmd):
         elif spot == "<<":
             headers.append(size + at - kept)
         elif spot == "\n" and headers:
-            text = "".join(line) + cmd[kept:i]
+            text, copied = "".join(line) + cmd[kept:i], 0
             for header in headers:
                 closed = body(text, header, cmd, i)
-                i = closed[1] if closed else i  # no closing line: not a heredoc, keep the lines as commands
-            out.append(text)
+                if closed:  # else not a heredoc, keep the lines as commands
+                    out += [text[copied:header], "<"]
+                    copied, i = header, closed[1]
+            out.append(text[copied:])
             line, size, headers, kept = [], 0, [], i
     text = "".join(out + line) + cmd[kept:]
-    for m in re.finditer("<<", text):  # what is left stands in quotes, for another shell
-        body(text, m.start(), text, text.find("\n", m.end()) + 1 or len(text))
+    end = i = 0
+    for at in (m.start() for m in re.finditer("<<", text)):  # those in quotes, for another shell
+        if end <= at < i:
+            continue
+        if at >= end:
+            end = text.find("\n", at)
+            if end < 0:
+                break
+            i = end + 1
+        closed = body(text, at, text, i)
+        i = closed[1] if closed else i
     return text, shell_bodies
 
 
@@ -172,12 +187,14 @@ QUERY_OPTIONS = {
 }
 
 
-PIECE = r"""\\.|'[^']*'|""" + DOUBLE
+PIECE = ANSI + r"""|\\.|'[^']*'|""" + DOUBLE
 TOKEN = re.compile(r"""[ \t\r]+|([;&|()\n]+)|((?:""" + PIECE + r"""|[^ \t\r\n;&|()'"\\])+)|(.)""", re.S)
 
 
 def unquoted(m):
     piece = m.group(0)
+    if piece[0] == "$":
+        return re.sub(r"\\(.)", r"\1", piece[2:-1], flags=re.S)
     return piece[1:] if piece[0] == "\\" else piece[1:-1] if piece[0] == "'" else re.sub(r'\\(["\\])', r"\1", piece[1:-1])
 
 
@@ -286,7 +303,7 @@ ZSH_MODIFIERS = set("aAcefFghlPqQrstuwW")  # p and x change nothing outside hist
 def mark(m):
     """The match with a mark behind each variable; the mark stays with the argument when the command is split."""
     piece = m.group(0)
-    return piece + "\0" if piece[0] == "$" else re.sub(r"\\.|" + UNBRACED, mark, piece, flags=re.S) if piece[0] == '"' else piece
+    return piece + "\0" if piece[0] == "$" and piece[1] != "'" else re.sub(r"\\.|" + UNBRACED, mark, piece, flags=re.S) if piece[0] == '"' else piece
 
 
 def modifier_hits(cmd):
