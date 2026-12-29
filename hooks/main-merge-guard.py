@@ -47,10 +47,14 @@ class NotRead(ValueError):
     """The command does not close what it opens, or holds a dollar quote; nothing in it is judged by its words."""
 
 
+def unquoted(command):
+    """The command without quotes, backslashes and line continuations."""
+    return re.sub(r"\$?[\"']|\\", "", command.replace("\\\n", ""))
+
+
 def names_merge(command):
-    """True when git and a later merge or pull stand anywhere in a command, its quotes taken out."""
-    plain = re.sub(r"\\\n|[\"'\\]", lambda m: " " if len(m[0]) > 1 else "", command)
-    return bool(re.search(r"(?s)\bgit\b.*?(?<![\w./-])(?:merge|pull)(?![\w./-])", plain))
+    """True when git and a later merge or pull stand anywhere in a command."""
+    return bool(re.search(r"(?s)\bgit\b.*?(?<![\w./-])(?:merge|pull)(?![\w./-])", unquoted(command)))
 
 
 # a heredoc opener: the dash, then the end word, any part of which may be quoted
@@ -369,10 +373,14 @@ def spelled(args, *names):
     return any(len(a) > 3 and n.startswith(a) if n.startswith("--") else re.match(r"-\w*" + n, a) for a in args for n in names)
 
 
+# an argument that the shell passes on as it is written
+LITERAL = re.compile(r"[\w./:@=+-]+")
+
+
 def dry_run(sub, args):
-    """True when this fetch or pull surely changes nothing."""
+    """True when this fetch or pull surely changes nothing: every argument is literal, and none takes the dry run back."""
     parsed = exact("pull", args) if sub in ("fetch", "pull") else None
-    return bool(parsed) and "--dry-run" in [n for n, _ in parsed[0]] and not any(a.startswith("--no-d") or expands(a) for a in args)
+    return bool(parsed) and "--dry-run" in [n for n, _ in parsed[0]] and all(LITERAL.fullmatch(a) and not a.startswith("--no-d") for a in args)
 
 
 def is_control(options, ops):
@@ -886,7 +894,7 @@ def main():
     if data.get("tool_name", "Bash") != "Bash":
         return 0
     command = (data.get("tool_input") or {}).get("command") or ""
-    if "merge" not in command and "pull" not in command:
+    if not re.search("merge|pull", unquoted(command)):
         return 0
     try:
         msg = check(command, data.get("cwd") or os.getcwd())
