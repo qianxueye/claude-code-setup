@@ -35,11 +35,13 @@ def bases():
     return {n.split("/", 1)[1] if n.startswith("origin/") else n for n in names}
 
 
-def _groups(tokens):
+def _groups(tokens, fallback=False):
     cur = []
     for t in tokens:
         # shlex joins neighbouring separators, as in ");"; an empty or option value token is not one
-        if t in OPS or (t and set(t) <= set("();|&\n") and not (cur and cur[-1] in MERGE_OPTS_WITH_ARG)):
+        sep = t == "\x02" if not fallback else (
+            t in OPS or (t and set(t) <= set("();|&\n") and not (cur and cur[-1] in MERGE_OPTS_WITH_ARG)))
+        if sep:
             if cur:
                 yield cur
             cur = []
@@ -55,7 +57,18 @@ def line_segments(command):
         lex = shlex.shlex(line, posix=True, punctuation_chars=True)
         lex.whitespace_split = True
         try:
-            yield from _groups(list(lex))
+            tokens = []
+            for t in lex:
+                if re.fullmatch(r"&>>?|<<<|<<|<>|>>|>\||[<>]&|[<>]", t):
+                    if tokens and tokens[-1].isdigit():
+                        tokens.pop()
+                    tokens.append("\x01")
+                else:
+                    tokens.append(t)
+            for seg in _groups(tokens, True):
+                seg = strip_redirections(seg)
+                if seg:
+                    yield seg
         except ValueError:
             continue
 
@@ -63,6 +76,7 @@ def line_segments(command):
 # a heredoc opener: the dash, then the end word in single quotes, in double quotes or bare
 HEREDOC = re.compile(r"""<<(-?)[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|([^\s;&|()<>'"]+))""")
 MARK_RE = re.compile(r"\x00(\d+)\x00")
+REDIRECTION = re.compile(r"&>>?|<<<|<>|>>|>\||[<>]&|[<>]")
 
 
 class Context:
@@ -121,19 +135,40 @@ def clean(command, body=False):
         else:
             subs[done.number] = (done.kind == "(", text)
 
+    def add_subs(cleaned, inner_subs):
+        offset = len(subs)
+        subs.extend((plain, _shift_markers(text, offset)) for plain, text in inner_subs)
+        return _shift_markers(cleaned, offset)
+
     while i < len(command):
         top, c = stack[-1], command[i]
-        arithmetic = (top.kind != "body" and command.startswith(("$((", "(("), i)
-                      and _arithmetic_end(command, i + (c == "$")))
+        arith_end, arith_sub = None, False
+        if top.kind != "body":
+            if command.startswith("$((", i):
+                arith_sub = True
+                arith_end = _arithmetic_end(command, i + 1)
+            elif command.startswith("((", i) and top.kind != '"' and top.word_start:
+                arith_end = _arithmetic_end(command, i)
         if c == "\\":
             if command[i + 1 : i + 2] != "\n":
                 top.add(command[i : i + 2])
             i += 2
-        elif arithmetic and (c == "$" or top.kind != '"'):
-            top.add(command[i:arithmetic])
-            i = arithmetic
+        elif arith_end is not None:
+            inner = command[i + (3 if arith_sub else 2) : arith_end - 2]
+            cleaned, inner_subs = clean(inner, body=True)
+            processed = add_subs(re.sub(r"[();|&<>\n]+", " \x02 ", cleaned), inner_subs)
+            if arith_sub:
+                num = len(subs)
+                subs.append(("$(", processed))
+                top.add("\x00%d\x00" % num)
+            else:
+                top.add(" \x02 " + processed + " \x02 ", True)
+            i = arith_end
         elif command.startswith("$(", i) and not (top.kind == "body" and command.startswith("$((", i)):
             substitution("$(")
+            i += 2
+        elif command.startswith(("<(", ">("), i) and top.kind not in ('"', "body"):
+            substitution(command[i : i + 2])
             i += 2
         elif c == "`":
             close() if top.kind == "`" else substitution("`")
@@ -154,39 +189,57 @@ def clean(command, body=False):
             top.add(command[i:end])
             i = end
         elif c == "(":
-            stack[-1].add(";\x00%d\x00;" % len(subs), True)
+            top.add(" \x02 \x00%d\x00 \x02 " % len(subs), True)
             stack.append(Context("(", len(subs)))
             subs.append(None)
             i += 1
-        elif c == ")" and top.kind in ("(", "$("):
+        elif c == ")" and top.kind in ("(", "$(", "<(", ">("):
             close()
             i += 1
+        elif c == ")":
+            top.add(" \x02 ", True)
+            i += 1
         elif command.startswith("<<<", i):
-            top.add("<<<")
+            top.add(" \x01 ", True)
             i += 3
         elif HEREDOC.match(command, i):
             opener = HEREDOC.match(command, i)
             word = opener[4].replace("\\", "") if opener[4] else opener[2] or opener[3] or ""
             quoted = opener[2] is not None or opener[3] is not None or "\\" in (opener[4] or "")
             pending.append((word, opener[1], quoted))
-            top.add(opener[0])
+            top.add(" \x01 x ", True)
             i = opener.end()
-        elif c == "#" and top.word_start:
-            i = command.find("\n", i) if "\n" in command[i:] else len(command)
         else:
-            top.add(c, c in " \t\r;|&\n")
-            i += 1
-            if c == "\n":
-                for delim, strip, quoted in pending:
-                    body_text, i = _heredoc_body(command, i, delim, strip)
-                    if quoted:
-                        continue
-                    cleaned, body_subs = clean(body_text, body=True)
-                    offset = len(subs)
-                    subs.extend((plain, _shift_markers(text, offset)) for plain, text in body_subs)
-                    for m in MARK_RE.finditer(cleaned):
-                        top.add("\x00%d\x00\n" % (int(m.group(1)) + offset), True)
-                pending.clear()
+            red_end = None
+            m = REDIRECTION.match(command, i)
+            if m is None and top.word_start and command[i].isdigit():
+                digits = re.match(r"[0-9]+", command[i:])
+                if digits:
+                    m = REDIRECTION.match(command, i + digits.end())
+            if m is not None:
+                red_end = m.end()
+            if red_end is not None:
+                top.add(" \x01 ", True)
+                i = red_end
+            elif c in ";|&\n":
+                top.add(" \x02 ", True)
+                i += 1
+                if c == "\n":
+                    for delim, strip, quoted in pending:
+                        body_text, i = _heredoc_body(command, i, delim, strip)
+                        if quoted:
+                            continue
+                        cleaned, body_subs = clean(body_text, body=True)
+                        offset = len(subs)
+                        subs.extend((plain, _shift_markers(text, offset)) for plain, text in body_subs)
+                        for m in MARK_RE.finditer(cleaned):
+                            top.add("\x00%d\x00 \x02 " % (int(m.group(1)) + offset), True)
+                    pending.clear()
+            elif c == "#" and top.word_start:
+                i = command.find("\n", i) if "\n" in command[i:] else len(command)
+            else:
+                top.add(c, c in " \t\r")
+                i += 1
     if len(stack) != 1:
         raise ValueError("unclosed quote, parenthesis or substitution")
     return "".join(stack[0].out), subs
@@ -198,7 +251,7 @@ SUB_BEGIN, SUB_END = object(), object()
 
 def segments_text(text, subs):
     """Yield the segments of a cleaned text; those of a substitution or subshell come before their segment, between marks."""
-    lex = shlex.shlex(text, posix=True, punctuation_chars="();<>|&\n")
+    lex = shlex.shlex(text, posix=True, punctuation_chars=False)
     lex.whitespace, lex.whitespace_split, lex.commenters = " \t\r", True, ""
     for seg in _groups(list(lex)):
         for token in seg:
@@ -208,6 +261,7 @@ def segments_text(text, subs):
                 yield SUB_END
         plain = {"\x00%d\x00" % n for n, s in enumerate(subs) if s and s[0]}  # subshells stand alone, between separators
         seg = [MARK_RE.sub("$()", t) for t in seg if t not in plain]
+        seg = strip_redirections(seg)
         while seg and seg[0] in LEADING:
             seg.pop(0)
         if seg:
@@ -216,10 +270,11 @@ def segments_text(text, subs):
 
 def segments(command):
     """Yield token lists, one per simple command, and the marks of substitutions. What cannot be read whole is read line by line."""
+    command = re.sub(r"[\x00-\x02]", "", command)
     try:
-        yield from list(segments_text(*clean(command.replace("\x00", ""))))
+        yield from list(segments_text(*clean(command)))
     except ValueError:
-        yield from line_segments(command.replace("\x00", ""))
+        yield from line_segments(command)
 
 
 # plain configuration: commands that run git subcommands, including the signing wrapper
@@ -270,12 +325,10 @@ LONG_WITH_ARG = {"--message", "--file", "--strategy", "--strategy-option", "--in
 
 
 def strip_redirections(args):
-    """Remove shell redirections with their targets and the descriptor numbers before them."""
+    """Drop each redirection marker word and the word after it."""
     out, words = [], iter(args)
     for a in words:
-        if a and set(a) <= set("<>&|"):
-            if out and out[-1].isdigit():
-                out.pop()
+        if a == "\x01":
             next(words, None)
         else:
             out.append(a)
@@ -284,7 +337,7 @@ def strip_redirections(args):
 
 def operands(sub, args):
     """Arguments of a git command that writes refs, without options and their values; "-" is kept."""
-    out, words = [], iter(strip_redirections(args))
+    out, words = [], iter(args)
     for a in words:
         if not a.startswith("-") or a == "-":
             out.append(a)
@@ -297,28 +350,38 @@ def operands(sub, args):
 FLAGS = {"--ff-only", "--ff", "--no-ff", "--quiet", "--verbose", "--edit", "--no-edit", "--commit", "--no-commit", "--squash", "--no-squash", "--stat",
          "--no-stat", "--log", "--no-log", "--verify", "--no-verify", "--gpg-sign", "--no-gpg-sign", "--progress", "--no-progress", "--autostash",
          "--no-autostash", "--signoff", "--no-signoff", "--allow-unrelated-histories"}
-FLAGS_OF = {"merge": FLAGS | {"--abort", "--continue", "--quit"},
-            "pull": FLAGS | {"-r", "--rebase", "--no-rebase", "--tags", "--no-tags", "--prune", "--all", "--force"}}
-WITH_VALUE = {"--message", "--file", "--strategy", "--strategy-option", "--into-name", "--cleanup"}
-OPTIONAL_VALUE = {"--log", "--gpg-sign", "--rebase"}
+FLAGS_OF = {
+    "merge": FLAGS | {"--abort", "--continue", "--quit"},
+    "pull": FLAGS | {"-r", "--rebase", "--no-rebase", "--tags", "--no-tags", "--prune", "--all", "--force",
+                     "--append", "--dry-run", "--keep", "--unshallow", "--update-shallow", "--ipv4", "--ipv6",
+                     "--show-forced-updates", "--no-show-forced-updates", "--set-upstream", "--recurse-submodules",
+                     "--no-recurse-submodules"},
+}
+WITH_VALUE = {"merge": {"--message", "--file", "--strategy", "--strategy-option", "--into-name", "--cleanup"},
+              "pull": {"--message", "--file", "--strategy", "--strategy-option", "--into-name", "--cleanup",
+                       "--depth", "--deepen", "--shallow-since", "--shallow-exclude", "--upload-pack", "--refmap",
+                       "--server-option", "--negotiation-tip"}}
+OPTIONAL_VALUE = {"merge": {"--log", "--gpg-sign"}, "pull": {"--log", "--gpg-sign", "--rebase"}}
+EQ_VALUE = {"pull": {"--jobs"}}
 SHORT_OPTIONS = re.compile(r"-[qven]*(?:S.*|([mFsX])(.*))?", re.S)
 
 
 def exact(sub, args):
     """Return (options, operands) of a merge or pull when every option is known as it is written, else None."""
-    options, ops, words = [], [], iter(strip_redirections(args))
+    options, ops, words = [], [], iter(args)
     for a in words:
         name, eq, value = a.partition("=")
         short = SHORT_OPTIONS.fullmatch(a)
+        value_options = (FLAGS_OF[sub] & OPTIONAL_VALUE[sub]) | WITH_VALUE[sub] | EQ_VALUE.get(sub, set())
         if a == "--":
             ops.extend(words)
         elif not a.startswith("-") or a == "-":
             ops.append(a)
         elif a in FLAGS_OF[sub]:
             options.append((a, None))
-        elif eq and name in FLAGS_OF[sub] & OPTIONAL_VALUE | WITH_VALUE:
+        elif eq and name in value_options:
             options.append((name, value))
-        elif a in WITH_VALUE or (short and short[1] and not short[2]):
+        elif a in WITH_VALUE[sub] or (short and short[1] and not short[2]):
             if next(words, None) is None:
                 return None
         elif not short:
@@ -328,7 +391,7 @@ def exact(sub, args):
 
 def words_of(args):
     """Every word of a merge or pull that may be an operand when an option is not known."""
-    return [a for a in strip_redirections(args) if not a.startswith("-") or a == "-"]
+    return [a for a in args if not a.startswith("-") or a == "-"]
 
 
 def is_control(options, ops):
@@ -780,6 +843,7 @@ def check(command, cwd):
             if sub in ("merge", "pull") and unknown_blocks(sub, args, names):
                 return "the folder of this `git %s` cannot be read before the command runs, so it cannot be checked; write out the folder as a path." % sub
             continue
+        repo = os.path.realpath(repo)
         try:
             branch = git_out(repo, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip()
             kind = BASE if base else TOPIC
