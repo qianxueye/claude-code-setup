@@ -55,28 +55,49 @@ def sbpl(s: str) -> str:
     return '"%s"' % s.replace("\\", "\\\\").replace('"', '\\"')
 
 
+# local-agents-run.py builds the Codex profile with the same text of these two functions.
 def steps(path):
-    """The real path, then every spelling of the path while its links are followed one at a time."""
-    seen, path = [os.path.realpath(path)], os.path.abspath(path)
-    while path not in seen[1:]:
-        seen.append(path)
-        parts = path.split("/")
-        for i in range(2, len(parts) + 1):
-            link = "/".join(parts[:i])
-            if os.path.islink(link):
-                path = os.path.normpath("/".join([os.path.join(os.path.dirname(link), os.readlink(link))] + parts[i:]))
-                break
-    return seen
+    """The places the system passes on its way to `path`, in its order and with the end last; None past 40 links."""
+    todo, at, seen, links = os.path.join(os.getcwd(), path).split("/")[::-1], "/", [], 0
+    while todo:
+        part = todo.pop()
+        if part in ("", "."):
+            continue
+        at = os.path.dirname(at) if part == ".." else os.path.join(at, part)
+        seen.append(at)
+        if os.path.islink(at):
+            links += 1
+            if links > 40:
+                return None
+            target = os.readlink(at)
+            todo += target.split("/")[::-1]
+            at = "/" if target.startswith("/") else os.path.dirname(at)
+    return seen + [at]
 
 
 def protect(roots, closed, reopened):
-    """The writable, closed and reopened folders with links resolved: a root that lies in or leads through a closed folder is dropped, a reopened link too."""
-    closed = {s for r in closed for s in steps(r)}
-    inside = lambda p: any((p.lower() + "/").startswith(c.lower() + "/") for c in closed)  # noqa: E731
-    roots = {os.path.realpath(r) for r in roots if not any(map(inside, steps(r)))}
-    for r in filter(os.path.islink, reopened):
-        sys.stderr.write("pi-exec: %s is a link to %s and is not reopened\n" % (r, os.path.realpath(r)))
-    return sorted(roots), sorted(closed), sorted(os.path.realpath(r) for r in reopened if not os.path.islink(r))
+    """The writable, closed and reopened folders, each at the end of its walk; a closed one also by its own spelling and by every link that stands for it.
+
+    A root that passes a closed folder or does not resolve is dropped, a reopened link stays closed, a closed folder that does not resolve raises."""
+    shut, free, back = set(), set(), set()
+    for r in closed:
+        walk = steps(r)
+        if not walk:
+            raise ValueError("the closed folder %s does not resolve" % r)
+        shut.update([os.path.join(os.getcwd(), r)], (p for p in walk if steps(p)[-1] == walk[-1]))
+    for r in roots:
+        walk = steps(r)
+        if not walk:
+            sys.stderr.write("sandbox: %s does not resolve and is not writable\n" % r)
+        elif not any((p.lower() + "/").startswith(c.lower() + "/") for p in walk for c in shut):
+            free.add(walk[-1])
+    for r in reopened:
+        walk = steps(r)
+        if not walk or os.path.islink(r):
+            sys.stderr.write("sandbox: %s is a link or does not resolve and stays closed\n" % r)
+        else:
+            back.add(walk[-1])
+    return sorted(free), sorted(shut), sorted(back)
 
 
 def profile(roots, closed, reopened, keydir: str, home: str) -> str:
@@ -218,7 +239,10 @@ def main() -> int:
                                    for k in ("writable_roots", "read_only_roots", "reopened_roots"))
     except ValueError:
         die_env("writable_roots, read_only_roots or reopened_roots is not JSON")
-    roots, closed, reopened = protect(roots + [a.cwd, "/tmp", os.environ.get("TMPDIR") or "/tmp"], closed, reopened)
+    try:
+        roots, closed, reopened = protect(roots + [a.cwd, "/tmp", os.environ.get("TMPDIR") or "/tmp"], closed, reopened)
+    except ValueError as e:
+        die_env(str(e))
     agent_dir = os.path.join(rdir, "pi-agent")
     os.makedirs(agent_dir, exist_ok=True)
     proxy = None

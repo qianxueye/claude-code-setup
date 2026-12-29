@@ -3023,9 +3023,9 @@ SWIFTPM_CACHE = "~/Library/Caches/org.swift.swiftpm"
 READ_ONLY_ROOTS = (SWIFTPM_CACHE, "~/.swiftpm")
 REOPENED_ROOTS = (SWIFTPM_CACHE + "/manifests",)
 # Prints a git config that points git at the cached copy (argv 2) of each package the checkout (argv 1) pins and the cache holds, spelled with and without .git.
-# file:// because a plain path hard-links. git matches prefixes, so an address that goes on with a further character of a name is mapped to itself, which leaves it alone.
+# file:// because a plain path hard-links. git matches prefixes, so an address that goes on with any further character is mapped to itself, which leaves it alone.
 PINNED_PACKAGES_PY = r'''
-import glob, json, os, re, string, subprocess, sys
+import glob, json, os, re, subprocess, sys
 src, cache = sys.argv[1], os.path.realpath(sys.argv[2])
 env = dict(os.environ, PATH="/usr/bin:/bin")
 git = lambda *a: subprocess.run(("/usr/bin/git",) + a, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -3043,8 +3043,8 @@ for name in os.fsdecode(git("-C", src, "-c", "core.fsmonitor=false", "ls-files",
         with open(os.path.join(src, name), encoding="utf-8") as f:
             doc = json.load(f)
         for p in doc.get("pins") or (doc.get("object") or {}).get("pins") or []:
-            url = short(p.get("location") or p.get("repositoryURL") or "")
-            names, revs = pins.setdefault(url.lower(), (set(), set()))
+            url = p.get("location") or p.get("repositoryURL") or ""
+            names, revs = pins.setdefault(short(url).lower(), (set(), set()))
             names.add(url)
             revs.add((p.get("state") or {}).get("revision") or "")
     except (OSError, ValueError, AttributeError, TypeError):
@@ -3052,10 +3052,10 @@ for name in os.fsdecode(git("-C", src, "-c", "core.fsmonitor=false", "ls-files",
 for key, (names, revs) in pins.items():
     for repo, origin in held.get(key, []) if key else []:
         if all(git("-C", repo, "cat-file", "-e", r + "^{commit}").returncode == 0 for r in revs):
-            found.update({u + end: "file://" + repo for u in names | {origin} for end in ("", ".git")})
+            found.update({u: "file://" + repo for n in names | {origin} for u in (n, short(n), short(n) + ".git")})
             break
 for url in list(found):
-    for c in string.ascii_letters + string.digits + "-_.~%+":
+    for c in map(chr, range(0x21, 0x7f)):
         found.setdefault(url + c, url + c)
 quote = lambda t: '"%s"' % t.replace("\\", "\\\\").replace('"', '\\"')
 for url, to in found.items():
@@ -3068,33 +3068,60 @@ PINNED_PACKAGES_SH = """pins() {
   /usr/bin/python3 -I -c %s %s %s > "$D/packages.gitconfig" || return
   export GIT_CONFIG_KEY_3=include.path GIT_CONFIG_VALUE_3="$D/packages.gitconfig" GIT_CONFIG_COUNT=4
 }"""
-# Prints the Codex permission profile from the checkout (argv 1) and three lists: writable, closed and reopened folders. Links are resolved here, on the node.
-# A root that lies in or leads through a closed folder is dropped, a reopened link too.
+# Prints the Codex permission profile from the checkout (argv 1) and three lists: writable, closed and reopened folders. Links are followed here, on the node.
+# steps() and protect() are the text of pi-exec.py.
 CODEX_PROFILE_PY = r'''
 import json, os, sys
+
+
 def steps(path):
-    seen, path = [os.path.realpath(path)], os.path.abspath(path)
-    while path not in seen[1:]:
-        seen.append(path)
-        parts = path.split("/")
-        for i in range(2, len(parts) + 1):
-            link = "/".join(parts[:i])
-            if os.path.islink(link):
-                path = os.path.normpath("/".join([os.path.join(os.path.dirname(link), os.readlink(link))] + parts[i:]))
-                break
-    return seen
-roots, closed, reopened = map(json.loads, sys.argv[2:5])
-closed = {s for r in closed for s in steps(r)}
-inside = lambda p: any((p.lower() + "/").startswith(c.lower() + "/") for c in closed)
+    """The places the system passes on its way to `path`, in its order and with the end last; None past 40 links."""
+    todo, at, seen, links = os.path.join(os.getcwd(), path).split("/")[::-1], "/", [], 0
+    while todo:
+        part = todo.pop()
+        if part in ("", "."):
+            continue
+        at = os.path.dirname(at) if part == ".." else os.path.join(at, part)
+        seen.append(at)
+        if os.path.islink(at):
+            links += 1
+            if links > 40:
+                return None
+            target = os.readlink(at)
+            todo += target.split("/")[::-1]
+            at = "/" if target.startswith("/") else os.path.dirname(at)
+    return seen + [at]
+
+
+def protect(roots, closed, reopened):
+    """The writable, closed and reopened folders, each at the end of its walk; a closed one also by its own spelling and by every link that stands for it.
+
+    A root that passes a closed folder or does not resolve is dropped, a reopened link stays closed, a closed folder that does not resolve raises."""
+    shut, free, back = set(), set(), set()
+    for r in closed:
+        walk = steps(r)
+        if not walk:
+            raise ValueError("the closed folder %s does not resolve" % r)
+        shut.update([os.path.join(os.getcwd(), r)], (p for p in walk if steps(p)[-1] == walk[-1]))
+    for r in roots:
+        walk = steps(r)
+        if not walk:
+            sys.stderr.write("sandbox: %s does not resolve and is not writable\n" % r)
+        elif not any((p.lower() + "/").startswith(c.lower() + "/") for p in walk for c in shut):
+            free.add(walk[-1])
+    for r in reopened:
+        walk = steps(r)
+        if not walk or os.path.islink(r):
+            sys.stderr.write("sandbox: %s is a link or does not resolve and stays closed\n" % r)
+        else:
+            back.add(walk[-1])
+    return sorted(free), sorted(shut), sorted(back)
+
+
+roots, closed, reopened = protect(*map(json.loads, sys.argv[2:5]))
 fs = {":root": "read", ":slash_tmp": "write", ":tmpdir": "write"}
-fs.update({os.path.realpath(r): "write" for r in roots if not any(map(inside, steps(r)))})
-fs.update({c: "read" for c in closed})
-for r in reopened:
-    if os.path.islink(r):
-        print("sandbox: %s is a link to %s and is not reopened" % (r, os.path.realpath(r)), file=sys.stderr)
-    else:
-        fs[os.path.realpath(r)] = "write"
-fs[os.path.realpath(sys.argv[1]) + "/.git"] = "read"
+for access, folders in (("write", roots), ("read", closed), ("write", reopened), ("read", [os.path.realpath(sys.argv[1]) + "/.git"])):
+    fs.update((r, access) for r in folders)
 print("permissions.run.filesystem={%s}" % ",".join("%s=%s" % (json.dumps(k), json.dumps(v)) for k, v in fs.items()))
 '''
 PINNED_NOTE = ("Swift packages pinned in Package.resolved come from a read-only copy on this node; the shared package cache cannot be written. "
@@ -3166,10 +3193,11 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
         closed.append(rdir + "/packages.gitconfig")
         L += ["mkdir -p " + " ".join(shlex.quote(r) for r in reopened),
               PINNED_PACKAGES_SH % (shlex.quote(PINNED_PACKAGES_PY), shlex.quote(src), shlex.quote(remote_path(SWIFTPM_CACHE, home))), 'pins 2> "$D/stderr.log"']
-    if mac and getattr(a, "engine", "codex") != "pi":
+    profile = mac and getattr(a, "engine", "codex") != "pi"
+    if profile:
         L.append('profile=$(/usr/bin/python3 -I -c %s %s 2>> "$D/stderr.log")'
                  % (shlex.quote(CODEX_PROFILE_PY), " ".join(shlex.quote(x) for x in [src] + [json.dumps(r) for r in (roots, closed, reopened)])))
-        sandbox = """-c 'default_permissions="run"' -c "$profile" -c permissions.run.network.enabled=true"""  # an empty profile ends the run
+        sandbox = """-c 'default_permissions="run"' -c "$profile" -c permissions.run.network.enabled=true"""  # Codex does not start with an empty profile
     else:
         sandbox = "-s workspace-write -c sandbox_workspace_write.network_access=true"
         for key, val in [("writable_roots", roots)] + ([("read_only_roots", closed), ("reopened_roots", reopened)] if mac else []):
@@ -3180,6 +3208,8 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
              % (shlex.quote(watch), a.stall_sec or 1800, shlex.quote(codex), shlex.quote(src), shlex.quote(a.model),
                 sandbox, shlex.quote(a.effort), "2>>" if mac else "2>"))
     L.append("rc=$?")
+    if profile:
+        L.append('[ -n "$profile" ] || rc=%d' % WEB_SYNC_FAIL_EXIT)
     if getattr(a, "verify_file", None):
         L += verify_gate_lines(h, a, home, src)
     if webapp:
