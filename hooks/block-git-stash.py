@@ -20,12 +20,12 @@ BYPASS_REFUSAL = ("已拒绝：不得跳过签名或钩子（--no-gpg-sign、--n
 
 # A quoted text is one step of these patterns and never read twice, so the time grows with the length also when a quote is left open.
 DOUBLE = r"""\"[^"\\]*(?:\\.[^"\\]*)*\""""
-SPOTS = re.compile(r"""\\.|['"`]|[$<>]\(|(?:(?<=[\s;&|()`])|^)#[^\n]*""", re.S)
+SPOTS = re.compile(r"""\\.|['"`]|[$<>]\(""", re.S)
 INSIDE = {"(": re.compile(r"\\.|'[^']*'?|" + DOUBLE + "?|[()]", re.S), "`": re.compile(r"\\.|`", re.S)}
 
 
 def masked(cmd):
-    """(command without comments and with `${_}` in place of each substitution, the texts inside them)."""
+    """(command with `${_}` in place of each substitution, the texts inside them); comments are left out before."""
     out, parts, double, i, kept = [], [], False, 0, 0
     while True:
         m = SPOTS.search(cmd, i)
@@ -36,7 +36,7 @@ def masked(cmd):
             continue
         if spot == '"':
             double = not double
-        elif spot[-1] == "`" and spot[0] != "#" or spot[-1] == "(" and (spot[0] == "$" or spot[0] in "<>" and not double):
+        elif spot == "`" or spot[-1] == "(" and (spot[0] == "$" or not double):
             depth, start = 1, i
             for m2 in INSIDE[spot[-1]].finditer(cmd, start):
                 depth += {"(": 1, ")": -1, "`": -1}.get(m2.group(0), 0)
@@ -47,15 +47,10 @@ def masked(cmd):
             out += [cmd[kept:m.start()], "${_}"]
             parts.append(cmd[start:m2.start()])
             i = kept = m2.end()
-        elif double:
-            i = m.start() + 1
-        elif spot == "'":
+        elif spot == "'" and not double:
             i = cmd.find("'", i) + 1
             if not i:
                 break
-        elif spot[0] == "#":
-            out.append(cmd[kept:m.start()])
-            kept = i
     return "".join(out) + cmd[kept:], parts
 
 
@@ -68,66 +63,95 @@ SHELL_FED = re.compile(r"(^|[\s;&|(/'\"])(ba|z)?sh(\s|$|['\"])|(^|[\s;&|(/])ssh(
 RAW_STASH = re.compile(r"(^|[\s;&|(`'\"])git(\s+(-[Cc]\s+\S+|--\S+|-\S+))*\s+stash(\s|$|;|&|\|)")
 
 
-LINE_SPOTS = re.compile(r"""\\.?|['"`]|\$\(|[()]|(?:(?<=[\s;&|()`])|^)#.*""")
+# `(#qN)` is a glob flag of zsh; every other `#` starts a comment at the start of a word.
+SCAN = re.compile(r"""\\.|['"`\n)}]|\(#[^\s()]+\)|[$<>]?\(|\$\{|#|<<<?""", re.S)
+BODY_LINE = {True: re.compile(r"[^\n]*"), False: re.compile(r"[^\\\n]*(?:\\.[^\\\n]*)*", re.S)}
 
 
-def continues(line, opened, before):
-    """Whether a backslash joins `line` to the next one; `opened` keeps the open quotes and substitutions from line to line.
-    `before` is the last character of the text that `line` is joined to, a line break if there is none."""
-    i = 0
-    while True:
-        top = opened[-1] if opened else ""
-        if top == "'":
-            i = line.find("'", i) + 1
-            if not i:
-                return False
-            opened.pop()
-            continue
-        m = LINE_SPOTS.search(line, i)
-        if not m:
-            return False
-        spot, i = m.group(0), m.end()
-        if spot == "\\":
-            return True
-        if spot[0] == "#":
-            if top == '"' or m.start() == 0 and before not in " \t\n;&|()`":
-                i = m.start() + 1  # not a comment
-        elif spot == top or spot == ")" and top == "(":
-            opened.pop()
-        elif spot[0] != "\\" and spot != ")" and not (top == '"' and spot in ("'", "(")):
-            opened.append(spot[-1])
+def closing_line(text, i, header):
+    """(start, end) of the line that closes the heredoc body from `i` on; a body with a plain word has its continued lines joined."""
+    dash, quote, word = header.groups()
+    while i < len(text):
+        m = BODY_LINE[bool(quote)].match(text, i)
+        line = m.group(0) if quote else m.group(0).replace("\\\n", "")
+        if (line.lstrip("\t") if dash else line) == word:
+            return i, m.end() + 1
+        i = m.end() + 1
+    return None
 
 
 def split_heredocs(cmd):
-    """Command text with continued lines joined and without heredoc bodies, plus the bodies that a shell reads as commands."""
-    lines = cmd.split("\n")
-    ends = {line.lstrip("\t") for line in lines}
-    out, shell_bodies, opened = [], [], []
-    i, joins = 0, "\\\n" in cmd
-    while i < len(lines):
-        pieces, before = [], "\n"
-        while joins and continues(lines[i], opened, before) and i + 1 < len(lines):
-            pieces.append(lines[i][:-1])
-            before = lines[i][-2:-1] or before
-            i += 1
-        line = "".join(pieces) + lines[i]
-        out.append(line)
-        i += 1
-        for m in HEREDOC.finditer(line):
-            word, strip_tabs = m.group(3), m.group(1) == "-"
-            if word not in ends:
-                continue  # no terminator: not a heredoc, keep the lines as commands
-            j, body, joined = i, [], False
-            while j < len(lines) and (joined or (lines[j].lstrip("\t") if strip_tabs else lines[j]) != word):
-                joined = not m.group(2) and (len(lines[j]) - len(lines[j].rstrip("\\"))) % 2 == 1
-                body.append(lines[j])
-                j += 1
-            if j == len(lines):
-                continue
-            i = j + 1
-            if SHELL_FED.search(line[:m.start()]):
-                shell_bodies.append("\n".join(body))
-    return "\n".join(out), shell_bodies
+    """Command text with continued lines joined and without comments and heredoc bodies, plus the bodies that a shell reads as commands."""
+    if not re.search(r"#|<<|\\\n", cmd):
+        return cmd, []
+    ends = {line.lstrip("\t") for line in (cmd + "\n" + cmd.replace("\\\n", "")).split("\n")} if "<<" in cmd else set()
+    out, line, size, shell_bodies, opened, headers = [], [], 0, [], [], []
+    i = kept = 0
+    glued = -1  # where a word goes on although the character before could end one
+
+    def body(text, at, source, i):
+        """Bounds of the closing line in `source` for the header at `at`; the body goes to `shell_bodies` if a shell reads it."""
+        header = HEREDOC.match(text, at)
+        if not header or header.group(3) not in ends:
+            return None
+        closed = closing_line(source, i, header)
+        if not closed:
+            ends.discard(header.group(3))
+        elif SHELL_FED.search(text[text.rfind("\n", 0, at) + 1:at]):
+            shell_bodies.append(source[i:closed[0]])
+        return closed
+
+    while True:
+        m = SCAN.search(cmd, i)
+        if not m:
+            break
+        spot, at, i, top = m.group(0), m.start(), m.end(), opened[-1] if opened else ""
+        plain = at != glued and (not at or cmd[at - 1] in " \t\n;&|()`")
+        if spot == "\\\n":
+            line.append(cmd[kept:at])
+            size += at - kept
+            kept = i
+            glued = glued if plain else i
+        elif spot[0] == "\\":
+            glued = i
+        elif spot == '"' or spot == "`":
+            if top == spot:
+                opened.pop()
+                glued = i
+            else:
+                opened.append(spot)
+        elif top == '"' and spot != "$(":
+            i = at + 1
+        elif spot == "'":
+            i = cmd.find("'", i) + 1
+            if not i:
+                break
+        elif spot[-1] in "({" and (top != "${" or spot != "("):
+            opened.append(spot)
+        elif spot == ")" and top[-1:] == "(" or spot == "}" and top == "${":
+            opened.pop()
+            glued = i if top != "(" else glued
+        elif top == "${":
+            continue  # neither a comment nor a heredoc starts here
+        elif spot == "#" and plain:
+            line.append(cmd[kept:at])
+            size += at - kept
+            stop = re.compile(r"[\n`]" if "`" in opened else r"\n").search(cmd, i)
+            i = kept = stop.start() if stop else len(cmd)
+        elif spot == "<<":
+            headers.append(size + at - kept)
+        elif spot == "\n" and headers:
+            text = "".join(line) + cmd[kept:i]
+            for header in headers:
+                closed = body(text, header, cmd, i)
+                i = closed[1] if closed else i  # no closing line: not a heredoc, keep the lines as commands
+            out.append(text)
+            line, size, headers, kept = [], 0, [], i
+    text = "".join(out + line) + cmd[kept:]
+    for m in re.finditer("<<", text):  # what is left stands in quotes, for another shell
+        body(text, m.start(), text, text.find("\n", m.end()) + 1 or len(text))
+    return text, shell_bodies
+
 
 RAW_COPY = re.compile(r"(^|[\s;&|(`'\"])git(\s+(-[Cc]\s+\S+|--\S+|-\S+))*\s+(cherry-pick|am|apply)(\s|$|;|&|\|)")
 GIT_DIFFISH = re.compile(r"\bgit\s+(?:-\S+\s+(?:\S+\s+)?)*(?:diff|show|format-patch)\b")
@@ -149,7 +173,7 @@ QUERY_OPTIONS = {
 
 
 PIECE = r"""\\.|'[^']*'|""" + DOUBLE
-TOKEN = re.compile(r"""[ \t\r]+|#[^\n]*|([;&|()\n]+)|((?:""" + PIECE + r"""|[^ \t\r\n;&|()'"\\])+)|(.)""", re.S)
+TOKEN = re.compile(r"""[ \t\r]+|([;&|()\n]+)|((?:""" + PIECE + r"""|[^ \t\r\n;&|()'"\\])+)|(.)""", re.S)
 
 
 def unquoted(m):
@@ -158,7 +182,7 @@ def unquoted(m):
 
 
 def tokenize(cmd):
-    """Return (tokens, ok); a separator token is kept as its own element, comments are left out."""
+    """Return (tokens, ok); a separator token is kept as its own element."""
     toks = []
     for m in TOKEN.finditer(cmd):
         sep, word, stray = m.groups()
@@ -267,9 +291,10 @@ def mark(m):
 
 def modifier_hits(cmd):
     """(name, rest) of each unbraced `$NAME:<letter>` that zsh changes in a git, scp or rsync argument, not in single quotes or heredoc bodies."""
-    if not re.search(UNBRACED, cmd):
+    text = split_heredocs(cmd)[0]
+    if not re.search(UNBRACED, text):
         return []
-    text, parts = masked(split_heredocs(cmd)[0])
+    text, parts = masked(text)
     marked = re.sub(PIECE + "|" + UNBRACED, mark, text, flags=re.S)
     return [hit for part in parts for hit in modifier_hits(part)] + [
         (name, rest.replace("\0", "")) for inv in invocations(marked) for arg in inv["args"] for name, rest in MARKED.findall(arg)
