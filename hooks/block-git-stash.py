@@ -199,7 +199,7 @@ def invocations(cmd, cwd=None):
         i = 0
         while i < len(toks):
             t = toks[i]
-            if re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", t) or t in {"!", "if", "then", "elif", "else", "do", "while", "until"}:
+            if re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", t) or t in {"!", "{", "time", "if", "then", "elif", "else", "do", "while", "until"}:
                 i += 1
                 continue
             name = t.rsplit("/", 1)[-1]
