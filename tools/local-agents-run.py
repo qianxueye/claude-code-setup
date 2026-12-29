@@ -2983,7 +2983,7 @@ def webapp_env_lines(task: str, src: str) -> List[str]:
         'pg_ctl -D "$D/pg" -m fast stop >/dev/null 2>&1; : > "$D/events.jsonl"; ' + status + "; exit %d; }" % WEB_SYNC_FAIL_EXIT,
         'NC="$HOME/node-check"',
         'export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8  # postmaster refuses to start with LC_ALL unset on a zh_CN node',
-        'MORE="$NC/tools/uvenv/bin:/opt/homebrew/bin:/opt/homebrew/opt/postgresql@16/bin"; export PATH="$MORE:$PATH"',
+        'export PATH="$MORE:$PATH"',
         'export UV_PYTHON=/opt/homebrew/bin/python3.13 UV_PYTHON_DOWNLOADS=never UV_CACHE_DIR="$NC/cache/uv" '
         'TEST_PG_REQUIRED=1 PYTHONDONTWRITEBYTECODE=1',
         'mkdir -p "$NC/cache" || envfail "cannot create $NC/cache"',
@@ -3018,8 +3018,20 @@ def web_deps_lines(src: str) -> List[str]:
     ]
 
 
-# Plain configuration: the programs run.sh itself uses; no folder here is writable in a sandbox. The configured PATH is $TOOLS, for commands in the sandbox and the verify script.
+# Plain configuration: the programs run.sh itself uses; START_CHECK_PY refuses a start when a sandbox could write one. The configured PATH is $TOOLS, for commands in the sandbox and the verify script.
 LAUNCHER_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+WEB_PROGRAMS = ("~/node-check/tools/uvenv/bin", "/opt/homebrew/bin", "/opt/homebrew/opt/postgresql@16/bin")
+SANDBOX_TMP = ["/tmp", "/private/tmp"]  # every sandbox allows it by itself
+START_CHECK_PY = ("import json,os,shutil,sys\n"
+                  "ways,roots,dirs,files=json.loads(sys.argv[1])\n"
+                  "for w in ways:\n"
+                  " if not os.path.lexists(w): os.makedirs(w,exist_ok=True)\n"
+                  " if os.path.islink(w) or not os.path.isdir(w): sys.exit('the writable folder %s is a link or not a folder'%w)\n"
+                  "files+=filter(None,[shutil.which(n,path=':'.join(dirs)) for n in ('bash','git','node','ps','python3')])\n"
+                  "for r in roots:\n"
+                  " for p in dirs+files:\n"
+                  "  if (os.path.realpath(p)+'/').startswith(os.path.realpath(r).rstrip('/')+'/'):\n"
+                  "   sys.exit('the writable folder %s holds %s, which runs outside the sandbox'%(r,p))\n")
 VERIFY_TIMEOUT_PY = ("import os,signal,subprocess,sys\n"
                      "p=subprocess.Popen(sys.argv[2:],start_new_session=True)\n"
                      "try:\n sys.exit(p.wait(timeout=int(sys.argv[1])))\n"
@@ -3040,7 +3052,7 @@ def verify_gate_lines(h: Cfg, a: argparse.Namespace, home: str, src: str) -> Lis
         '  for _ in $(seq %d); do if [ -s %s.go ]; then go=$(head -c 16 %s.go); break; fi; [ -e %s.abort ] && break; sleep 1; done'
         % (a.verify_gate_sec, g, g, g),
         '  if [ "$go" = verify ]; then',
-        '    rm -rf "$D/verify.log"; (cd %s && python3 -I -c %s %d /usr/bin/env PATH="$TOOLS" /bin/bash %s.verify.sh) > "$D/verify.log" 2>&1; '
+        '    rm -rf "$D/verify.log"; (cd %s && python3 -I -c %s %d /usr/bin/env PATH="$TOOLS" "$(command -v bash)" %s.verify.sh) > "$D/verify.log" 2>&1; '
         'echo $? >| %s.verify-rc.tmp && mv %s.verify-rc.tmp %s.verify-rc'
         % (shlex.quote(src), shlex.quote(VERIFY_TIMEOUT_PY), a.verify_timeout, g, g, g, g),
         '  else echo skip >| %s.verify-rc; fi' % g,
@@ -3063,7 +3075,12 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     L = ["#!/bin/bash", "set -uo pipefail", "D=%s" % shlex.quote(rdir)]
     L += ["export %s=%s" % (k, dq(remote_path(v, home))) for k, v in h["env"].items()]
     prefix = ":".join(remote_path(p, home) for p in h["path_prefix"])
-    L += ["export PATH=%s" % dq((prefix + ":" if prefix else "") + "$PATH"), "TOOLS=$PATH; PATH=" + LAUNCHER_PATH]
+    configured = prefix.split(":")
+    programs = list(dict.fromkeys([p for p in configured if p in LAUNCHER_PATH.split(":")] + LAUNCHER_PATH.split(":")))
+    more = [remote_path(p, home) for p in WEB_PROGRAMS] if webapp else []
+    L += ["export PATH=%s" % dq((prefix + ":" if prefix else "") + "$PATH"), "TOOLS=$PATH; PATH=" + ":".join(programs)]
+    if more:
+        L.append("MORE=" + shlex.quote(":".join(more)))
     L += ['export TMPDIR="$D/tmp" GIT_TERMINAL_PROMPT=0 GH_TOKEN= GITHUB_TOKEN= RECORDS_ACTOR=%s' % shlex.quote("codex-" + a.task),
           "export GIT_CONFIG_COUNT=3 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false GIT_CONFIG_KEY_1=user.name "
           "GIT_CONFIG_VALUE_1=%s GIT_CONFIG_KEY_2=user.email GIT_CONFIG_VALUE_2=noreply@openai.com"
@@ -3071,20 +3088,22 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     L.append("unset %s" % " ".join(CHILD_ENV_KEYS))  # never a node env's or an ssh-forwarded run id, parent or labels
     if child_env:  # parent = the dispatch run on this machine; the node's collector names the child run itself
         L.append("export " + " ".join("%s=%s" % (k, shlex.quote(v)) for k, v in sorted(child_env.items())))
-    # An earlier run may have left a link in place of a writable folder or of a folder between two of them; this run would write where it leads.
+    # An earlier run may have left a link in place of a writable folder or of a folder on the way to it; this run would write where it leads.
     tops = [os.path.normpath(r) for r in roots]
-    ways = sorted({r[:i] for r in tops for i in range(1, len(r) + 1) if (r + "/")[i] == "/" and any((r[:i] + "/").startswith(q + "/") for q in tops)})
+    parts = {r[:i] for r in tops for i in range(1, len(r) + 1) if (r + "/")[i] == "/"}
+    others = SANDBOX_TMP + [remote_path(r, home) for r in WEB_NC_ROOTS]  # an earlier run may have been a webapp run
+    ways = sorted(p for p in parts if p in tops or any(p.startswith(q + "/") for q in tops + others))
+    check = json.dumps([ways, tops + SANDBOX_TMP, programs + more, [watch, codex]])
     L += ["mkdir -p \"$D/tmp\"", "cd %s" % shlex.quote(src),
-          'bad=; for r in %s; do [ -L "$r" ] || mkdir -p "$r"; [ -d "$r" ] && [ ! -L "$r" ] || { bad=$r; break; }; done; if [ -n "$bad" ]; then' % " ".join(shlex.quote(r) for r in ways),
-          '  echo "local-agents-run: the writable folder $bad is a link or not a folder; nothing was started" > "$D/stderr.log"; : > "$D/events.jsonl"; rc=%d'
-          % WEB_SYNC_FAIL_EXIT, "else"]
+          'bad=$(python3 -I -c %s %s 2>&1 | tail -n 1) || bad=${bad:-the start check failed}; if [ -n "$bad" ]; then' % (shlex.quote(START_CHECK_PY), shlex.quote(check)),
+          '  echo "local-agents-run: $bad; nothing was started" > "$D/stderr.log"; : > "$D/events.jsonl"; rc=%d' % WEB_SYNC_FAIL_EXIT, "else"]
     web = webapp and bool(getattr(a, "web", False))
     if webapp:
         L += webapp_env_lines(a.task, src)
     if web:
         L += web_deps_lines(src)
     L.append("python3 %s --events \"$D/events.jsonl\" --stall-sec %d -- %s exec --json -C %s -m %s -s workspace-write "
-             "-c sandbox_workspace_write.network_access=true -c %s -c \"shell_environment_policy.set.PATH=\\\"$TOOLS\\\"\" "
+             "-c sandbox_workspace_write.network_access=true -c %s -c \"shell_environment_policy.set.PATH=$(python3 -I -c 'import json,sys; print(json.dumps(sys.argv[1]))' \"$TOOLS\")\" "
              "-c 'approval_policy=\"never\"' -c model_reasoning_effort=%s "
              "-o \"$D/last-message.md\" - < \"$D/prompt.txt\" > \"$D/events.jsonl\" 2> \"$D/stderr.log\""
              % (shlex.quote(watch), a.stall_sec or 1800, shlex.quote(codex), shlex.quote(src), shlex.quote(a.model),
