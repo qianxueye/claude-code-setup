@@ -19,6 +19,14 @@ BYPASS_REFUSAL = ("已拒绝：不得跳过签名或钩子（--no-gpg-sign、--n
                   "请通过项目的签名包装器提交，并修复钩子拒绝的原因，而不是绕过它。")
 
 
+# A `#` starts a comment only at the start of a word; group 1 is a word with any `#` in it.
+COMMENT = re.compile(r"""((?:(?:\\[^\n]|'[^']*'|"(?:\\.|[^"\\])*"|[^\s;&|()<>`'"\\#])#*)+)|#[^\n]*""", re.S)
+
+
+def without_comments(text):
+    return COMMENT.sub(lambda m: m.group(1) or "", text)
+
+
 def substitutions(cmd):
     quote = None
     i = 0
@@ -32,7 +40,9 @@ def substitutions(cmd):
                 quote = None
             elif quote is None:
                 quote = ch
-        elif quote != "'" and (ch == "`" or cmd.startswith("$(", i)):
+        elif ch == "#" and quote is None and (not i or cmd[i - 1] in " \t\n;&|()<>`"):
+            i = (cmd + "\n").index("\n", i)
+        elif quote != "'" and (ch == "`" or cmd.startswith("$(", i)) or quote is None and cmd.startswith(("<(", ">("), i):
             delimiter = "`" if ch == "`" else ")"
             start = i + (1 if ch == "`" else 2)
             depth = 1
@@ -107,9 +117,19 @@ QUERY_OPTIONS = {
 }
 
 
+def masked(cmd):
+    """(command with `${_}` in place of each substitution, the texts inside them), so that a quote or separator in one stays there."""
+    parts = list(substitutions(cmd))
+    for part in parts:
+        for opening, end in (("$(", ")"), ("<(", ")"), (">(", ")"), ("`", "`")):
+            cmd = cmd.replace(opening + part + end, "${_}")
+    return cmd, parts
+
+
 def tokenize(cmd):
     """Return (tokens, ok); a separator token is kept as its own element."""
-    lexer = shlex.shlex(cmd, posix=True, punctuation_chars=";&|()\n")
+    lexer = shlex.shlex(without_comments(cmd), posix=True, punctuation_chars=";&|()\n")
+    lexer.commenters = ""  # shlex takes a `#` inside a word for a comment and drops the line break behind one
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
     try:
@@ -123,9 +143,9 @@ def invocations(cmd, cwd=None):
     cmd, shell_bodies = split_heredocs(cmd)
     for body in shell_bodies:
         yield from invocations(body, cwd)
-    for part in substitutions(cmd):
+    cmd, parts = masked(cmd)
+    for part in parts:
         yield from invocations(part, cwd)
-        cmd = cmd.replace("$(%s)" % part, "$_").replace("`%s`" % part, "$_")  # one word of the command around it
     toks, ok = tokenize(cmd)
     if not ok:
         for m in RAW_STASH.finditer(cmd):
@@ -210,7 +230,8 @@ ZSH_MODIFIERS = set("aAcefFghlPqQrstuwW")  # p and x change nothing outside hist
 
 def modifier_hits(cmd):
     """(name, rest) of each unbraced `$NAME:<letter>` that zsh changes in a git, scp or rsync argument, not in single quotes or heredoc bodies."""
-    text, _ = split_heredocs(cmd)
+    text, parts = masked(split_heredocs(cmd)[0])
+    text = without_comments(text)
     quote, i, marked = None, 0, ""
     while i < len(text):
         ch = text[i]
@@ -225,8 +246,9 @@ def modifier_hits(cmd):
                 continue
         marked += text[i:i + n]
         i += n
-    return [(name, rest.replace("\0", "")) for inv in invocations(marked) for arg in inv["args"] for name, rest in MARKED.findall(arg)
-            if inv["sub"] in REMOTE_COPY or rest[0] in ZSH_MODIFIERS]
+    return [hit for part in parts for hit in modifier_hits(part)] + [
+        (name, rest.replace("\0", "")) for inv in invocations(marked) for arg in inv["args"] for name, rest in MARKED.findall(arg)
+        if inv["sub"] in REMOTE_COPY or rest[0] in ZSH_MODIFIERS]
 
 
 BYPASS_ARGS = {"--no-gpg-sign", "--no-verify"}
