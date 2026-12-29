@@ -1548,14 +1548,16 @@ class CodexProvider(Provider):
             return None
         if code is None:
             return "lost"
-        if code == 70:
-            return "env"
         if code == 124:
             return "stall"
         r = self._ssh(h, "tail -c 20000 %s/stderr.log 2>/dev/null\n" % shlex.quote(h["rdir"]))
         tail = self.cl.ssh_text(r) if not r.returncode else ""
         with open(os.path.join(h["logdir"], "stderr-tail.log"), "w", encoding="utf-8") as f:
             f.write(tail)
+        if code == 70:  # the reason goes first: the cooldown note keeps only the start of the detail
+            why = re.findall(r"^(?:pi-exec|local-agents-run|sandbox: no run): .+", tail, re.M)
+            p["exit_line"] = " | ".join(why[-1:] + [line])
+            return "env"
         return "api" if self.api_re.search(tail) else "worker"
 
     def usage(self, h: Dict[str, Any]) -> Dict[str, int]:

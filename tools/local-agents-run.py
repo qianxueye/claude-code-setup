@@ -3068,69 +3068,84 @@ PINNED_PACKAGES_SH = """pins() {
   /usr/bin/python3 -I -c %s %s %s > "$D/packages.gitconfig" || return
   export GIT_CONFIG_KEY_3=include.path GIT_CONFIG_VALUE_3="$D/packages.gitconfig" GIT_CONFIG_COUNT=4
 }"""
-# Prints the Codex permission profile from the checkout (argv 1) and three lists: writable, closed and reopened folders. Links are followed here, on the node.
-# steps() and protect() are the text of pi-exec.py.
+# Prints the Codex permission profile from the checkout (argv 1) and three lists: writable, closed and reopened folders. The paths are resolved here, on the node.
+# real(), same(), granted() and protect() are the text of pi-exec.py.
 CODEX_PROFILE_PY = r'''
-import errno, json, os, sys
+import fcntl, json, os, sys
 
 
-def steps(path):
-    """The places the system passes on its way to `path`, the end last, and the links among them; None if it cannot get there.
+def real(path):
+    """The kernel's own name of an existing path: links resolved, true letter case. A loop, a missing part, a file on the way or an unreadable folder raises."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0"))
+    finally:
+        os.close(fd)
 
-    A part that does not exist yet is passed; more than 40 links, `..` after a missing part and every other error of the system end the walk."""
-    todo, at, seen, links = os.path.join(os.getcwd(), path).split("/")[::-1], "/", [], []
-    while todo:
-        part = todo.pop()
-        place = {"": at, ".": at, "..": os.path.dirname(at)}.get(part, os.path.join(at, part))
-        seen.append(place)
-        try:
-            target = os.readlink(os.path.join(at, part))
-        except OSError as e:
-            if e.errno != errno.EINVAL and (e.errno != errno.ENOENT or part in (".", "..")):
-                return None
-            at = place
-            continue
-        links.append(place)
-        if len(links) > 40:
-            return None
-        todo += target.split("/")[::-1]
-        at = "/" if target.startswith("/") else at
-    return seen + [at], links
+
+def same(path, name):
+    """Whether `path` is spelled as the kernel names it. Another letter case is the same name only where the volumes of that part and of the folder above it ignore case."""
+    if path == name:
+        return True
+    above = os.path.dirname
+    try:
+        ignored = os.pathconf(path, 11) == os.pathconf(above(path), 11) == 0  # _PC_CASE_SENSITIVE
+    except OSError:
+        return False
+    return ignored and path.lower() == name.lower() and same(above(path), above(name))
+
+
+def granted(path):
+    """real(path); a path that does not exist yet is named by the nearest folder above it and the missing parts."""
+    try:
+        return real(path)
+    except FileNotFoundError:
+        above, part = os.path.split(path.rstrip("/"))
+        if part in ("", ".", ".."):
+            raise
+        return os.path.join(granted(above), part)
 
 
 def protect(roots, closed, reopened):
-    """The writable, closed and reopened folders, each at the end of its walk; a closed one also by its own spelling, with every link on the way to it.
+    """The writable, closed and reopened folders, named as the kernel names them.
 
-    The sandbox judges the real path, so a closed link cannot be replaced while the folders beside its target stay writable. It keeps the folders above a closed
-    name in place too; a closed folder that passes any other place, or does not resolve, raises. A root that passes a closed folder or does not resolve is dropped.
-    A reopened folder is opened by its path under the end of the closed one, never by the end of a link, so a link put there later opens nothing."""
-    ends, shut, free, back = {}, set(), set(), set()
-    for r in (os.path.join(os.getcwd(), r) for r in closed):
-        walk = steps(r)
-        if not walk:
-            raise ValueError("the closed folder %s does not resolve" % r)
-        ends[r] = walk[0][-1]
-        names = [r, ends[r]] + walk[1]
-        if not all((p + "/").startswith(ends[r] + "/") or any((n + "/").startswith(p.rstrip("/") + "/") for n in names) for p in walk[0]):
-            raise ValueError("the way to the closed folder %s can be changed" % r)
-        shut.update(names)
+    A closed folder raises unless its spelling is its real name, so no link leads to it; both are closed. A root whose spelling or real name lies in a closed folder is dropped.
+    The sandbox judges the real name at the time of the access, so a link put somewhere later opens nothing."""
+    names, free, back = set(closed), set(), set()
+    for c in closed:
+        try:
+            name = real(c)
+        except OSError as e:
+            raise ValueError("closed folder %s: %s" % (c, e.strerror))
+        if not same(c, name):
+            raise ValueError("closed folder %s: its real name is %s" % (c, name))
+        names.add(name)
+    inside = lambda p: any((p.lower() + "/").startswith(c.lower() + "/") for c in closed)  # noqa: E731
     for r in roots:
-        walk = steps(r)
-        if not walk:
-            sys.stderr.write("sandbox: %s does not resolve and is not writable\n" % r)
-        elif not any((p.lower() + "/").startswith(c.lower() + "/") for p in walk[0] for c in ends.values()):
-            free.add(walk[0][-1])
-    for r in (os.path.join(os.getcwd(), r) for r in reopened):
-        path = next((ends[c] + r[len(c):] for c in ends if r.startswith(c + "/")), None)
-        walk = path and steps(path)
-        if walk and walk[0][-1] == path:
-            back.add(path)
+        try:
+            name, why = granted(r), "it lies in a closed folder"
+        except OSError as e:
+            name, why = "", e.strerror
+        if name and not inside(r) and not inside(name):
+            free.add(name)
         else:
-            sys.stderr.write("sandbox: %s is a link or does not resolve and stays closed\n" % r)
-    return sorted(free), sorted(shut), sorted(back)
+            sys.stderr.write("sandbox: %s is not writable: %s\n" % (r, why))
+    for r in reopened:
+        try:
+            name, why = real(r), "it is a link or lies in no closed folder"
+        except OSError as e:
+            name, why = "", e.strerror
+        if name and same(r, name) and inside(os.path.dirname(r)):
+            back |= {r, name}
+        else:
+            sys.stderr.write("sandbox: %s stays closed: %s\n" % (r, why))
+    return sorted(free), sorted(names), sorted(back)
 
 
-roots, closed, reopened = protect(*map(json.loads, sys.argv[2:5]))
+try:
+    roots, closed, reopened = protect(*map(json.loads, sys.argv[2:5]))
+except ValueError as e:
+    sys.exit("sandbox: no run: %s" % e)
 fs = {":root": "read", ":slash_tmp": "write", ":tmpdir": "write"}
 for access, folders in (("write", roots), ("read", closed), ("write", reopened), ("read", [os.path.realpath(sys.argv[1]) + "/.git"])):
     fs.update((r, access) for r in folders)
@@ -3203,7 +3218,7 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     closed, reopened = ([remote_path(r, home) for r in rs] for rs in (READ_ONLY_ROOTS, REOPENED_ROOTS))
     if mac:
         closed.append(rdir + "/packages.gitconfig")
-        L += ["mkdir -p " + " ".join(shlex.quote(r) for r in reopened),
+        L += ["mkdir -p " + " ".join(shlex.quote(remote_path(r, home)) for r in READ_ONLY_ROOTS + REOPENED_ROOTS),
               PINNED_PACKAGES_SH % (shlex.quote(PINNED_PACKAGES_PY), shlex.quote(src), shlex.quote(remote_path(SWIFTPM_CACHE, home))), 'pins 2> "$D/stderr.log"']
     profile = mac and getattr(a, "engine", "codex") != "pi"
     if profile:
