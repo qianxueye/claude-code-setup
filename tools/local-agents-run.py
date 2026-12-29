@@ -1647,7 +1647,7 @@ UNCOLLECTED_PATCH = "uncollected.patch"
 
 def node_diff(h: Cfg, src: str, base: str, missing_ok: bool = False) -> subprocess.CompletedProcess:
     """The node checkout's binary diff against base, untracked files included; missing_ok gives an empty diff for no checkout."""
-    cmd = "cd %s && git add -N . && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.quotepath GIT_CONFIG_VALUE_0=false git diff --binary %s" % (
+    cmd = "cd %s && git add -N . && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.quotepath GIT_CONFIG_VALUE_0=false git diff --binary %s --ignore-submodules=dirty" % (
         shlex.quote(src), shlex.quote(base))
     return ssh_run(h, ("[ -d %s ] || exit 0; " % shlex.quote(src) if missing_ok else "") + cmd, timeout=300)
 
@@ -2852,17 +2852,17 @@ def probe_script(h: Cfg, specs: List[Tuple[str, str]], scan: str = "", recorded_
              '    fi',
              '    return',
              '  fi',
-             "  pid=$(cat \"$d/pid\" 2>/dev/null); alive=0",
+             "  pid=$(head -n 1 \"$d/pid\" 2>/dev/null); case $pid in *[!0-9]*) pid=;; esac; alive=0",
              "  if [ -n \"$pid\" ] && ps -p \"$pid\" -o command= 2>/dev/null | grep -qF \"$d/run.sh\"; then alive=1; fi",
              "  echo \"ALIVE $alive\"; echo \"PID $pid\"; echo \"EXIT $(head -1 \"$d/exit-status\" 2>/dev/null)\"",
              "  echo \"SIZE $(wc -c < \"$d/events.jsonl\" 2>/dev/null | tr -d ' ')\"",
-             "  if [ $alive = 1 ]; then echo \"CHANGED $(git -C \"$d/src/$repo\" status --porcelain 2>/dev/null | wc -l | tr -d ' ')\"; fi",
+             "  if [ $alive = 1 ] && [ -n \"$repo\" ]; then echo \"CHANGED $(git -C \"$d/src/$repo\" status --porcelain --ignore-submodules=dirty 2>/dev/null | wc -l | tr -d ' ')\"; fi",
              "}"]
     for d, repo in specs:
         pid = (recorded_pids or {}).get(d)
         lines.append("probe %s %s %s" % (shlex.quote(d), shlex.quote(repo), str(pid) if type(pid) is int and pid > 0 else "''"))
     if scan:
-        lines.append("for d in %s; do [ -f \"$d/pid\" ] || continue; probe \"${d%%/}\" _ | sed -n '1,4p'; done" % scan)
+        lines.append("for d in %s; do [ -f \"$d/pid\" ] || continue; probe \"${d%%/}\" '' | sed -n '1,4p'; done" % scan)
     lines.append("echo PS")
     lines.append("ps -axww -o pid=,ppid=,etime=,command= 2>/dev/null | grep -E 'codex +exec ' | grep -v grep")
     lines.append("exit 0")
@@ -2873,7 +2873,7 @@ def parse_probe(text: str) -> Dict[str, Any]:
     res: Dict[str, Any] = {"home": "", "now": 0, "runs": {}, "ps": []}
     cur: Optional[Dict[str, Any]] = None
     in_ps = False
-    for ln in text.splitlines():
+    for ln in text.split("\n"):  # splitlines() would also split at a control character inside a value the run wrote
         if in_ps:
             m = re.match(r"\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$", ln)
             if m:
@@ -2983,14 +2983,14 @@ def webapp_env_lines(task: str, src: str) -> List[str]:
         'pg_ctl -D "$D/pg" -m fast stop >/dev/null 2>&1; : > "$D/events.jsonl"; ' + status + "; exit %d; }" % WEB_SYNC_FAIL_EXIT,
         'NC="$HOME/node-check"',
         'export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8  # postmaster refuses to start with LC_ALL unset on a zh_CN node',
-        'export PATH="$NC/tools/uvenv/bin:/opt/homebrew/bin:/opt/homebrew/opt/postgresql@16/bin:$PATH"',
+        'MORE="$NC/tools/uvenv/bin:/opt/homebrew/bin:/opt/homebrew/opt/postgresql@16/bin"; export PATH="$MORE:$PATH"',
         'export UV_PYTHON=/opt/homebrew/bin/python3.13 UV_PYTHON_DOWNLOADS=never UV_CACHE_DIR="$NC/cache/uv" '
         'TEST_PG_REQUIRED=1 PYTHONDONTWRITEBYTECODE=1',
         'mkdir -p "$NC/cache" || envfail "cannot create $NC/cache"',
         'if [ ! -x "$NC/tools/uvenv/bin/uv" ]; then /opt/homebrew/bin/python3.13 -m venv "$NC/tools/uvenv" && '
         '"$NC/tools/uvenv/bin/pip" install -q uv; fi >"$D/sync.log" 2>&1 || envfail "uv bootstrap"',
         '%s >>"$D/sync.log" 2>&1 || envfail "uv sync rc=$?"' % WEB_PY_SYNC,
-        'export PATH=%s:"$PATH"' % shlex.quote(src + "/.venv/bin"),
+        'TOOLS=%s:"$MORE:$TOOLS"' % shlex.quote(src + "/.venv/bin"),
         # The repository refuses to start PostgreSQL inside the Codex sandbox, so the server runs here and tests get its DSN.
         '[ -d "$D/pg" ] || initdb -D "$D/pg" -U codex --auth=trust -E UTF8 >>"$D/sync.log" 2>&1 || envfail "initdb"',
         # Hash start, then probe upward inside the range; a lost bind race retries the next port (3 starts at most).
@@ -3018,6 +3018,8 @@ def web_deps_lines(src: str) -> List[str]:
     ]
 
 
+# Plain configuration: the programs run.sh itself uses; no folder here is writable in a sandbox. The configured PATH is $TOOLS, for commands in the sandbox and the verify script.
+LAUNCHER_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
 VERIFY_TIMEOUT_PY = ("import os,signal,subprocess,sys\n"
                      "p=subprocess.Popen(sys.argv[2:],start_new_session=True)\n"
                      "try:\n sys.exit(p.wait(timeout=int(sys.argv[1])))\n"
@@ -3034,13 +3036,14 @@ def verify_gate_lines(h: Cfg, a: argparse.Namespace, home: str, src: str) -> Lis
     g = shlex.quote(gate_dir(h, home) + "/" + a.task)
     return [
         'if [ "$rc" = 0 ] && [ -f %s.verify.sh ] && [ ! -e %s.abort ]; then' % (g, g),
-        '  : > %s.wait; go=skip' % g,
+        '  : >| %s.wait; go=skip' % g,
         '  for _ in $(seq %d); do if [ -s %s.go ]; then go=$(head -c 16 %s.go); break; fi; [ -e %s.abort ] && break; sleep 1; done'
         % (a.verify_gate_sec, g, g, g),
         '  if [ "$go" = verify ]; then',
-        '    (cd %s && python3 -c %s %d bash %s.verify.sh) > "$D/verify.log" 2>&1; echo $? > %s.verify-rc.tmp && mv %s.verify-rc.tmp %s.verify-rc'
+        '    rm -rf "$D/verify.log"; (cd %s && python3 -I -c %s %d /usr/bin/env PATH="$TOOLS" /bin/bash %s.verify.sh) > "$D/verify.log" 2>&1; '
+        'echo $? >| %s.verify-rc.tmp && mv %s.verify-rc.tmp %s.verify-rc'
         % (shlex.quote(src), shlex.quote(VERIFY_TIMEOUT_PY), a.verify_timeout, g, g, g, g),
-        '  else echo skip > %s.verify-rc; fi' % g,
+        '  else echo skip >| %s.verify-rc; fi' % g,
         'fi',
     ]
 
@@ -3053,12 +3056,14 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     roots = [rdir] + [remote_path(r, home) for r in h["writable_roots"]]
     if webapp:
         roots += [remote_path(r, home) for r in WEB_NC_ROOTS]
+    if h.get("os") == "linux":
+        roots.append(rdir + "/src")  # a writable root is a mount there, and a mount cannot be moved away with the checkout in it
     watch = remote_path(h["stall_watch"], home)
     codex = remote_path(h["pi"] if getattr(a, "engine", "codex") == "pi" else h["codex"], home)
     L = ["#!/bin/bash", "set -uo pipefail", "D=%s" % shlex.quote(rdir)]
     L += ["export %s=%s" % (k, dq(remote_path(v, home))) for k, v in h["env"].items()]
     prefix = ":".join(remote_path(p, home) for p in h["path_prefix"])
-    L.append("export PATH=%s" % dq((prefix + ":" if prefix else "") + "$PATH"))
+    L += ["export PATH=%s" % dq((prefix + ":" if prefix else "") + "$PATH"), "TOOLS=$PATH; PATH=" + LAUNCHER_PATH]
     L += ['export TMPDIR="$D/tmp" GIT_TERMINAL_PROMPT=0 GH_TOKEN= GITHUB_TOKEN= RECORDS_ACTOR=%s' % shlex.quote("codex-" + a.task),
           "export GIT_CONFIG_COUNT=3 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false GIT_CONFIG_KEY_1=user.name "
           "GIT_CONFIG_VALUE_1=%s GIT_CONFIG_KEY_2=user.email GIT_CONFIG_VALUE_2=noreply@openai.com"
@@ -3066,26 +3071,34 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     L.append("unset %s" % " ".join(CHILD_ENV_KEYS))  # never a node env's or an ssh-forwarded run id, parent or labels
     if child_env:  # parent = the dispatch run on this machine; the node's collector names the child run itself
         L.append("export " + " ".join("%s=%s" % (k, shlex.quote(v)) for k, v in sorted(child_env.items())))
-    L += ["mkdir -p \"$D/tmp\"", "cd %s" % shlex.quote(src)]
+    # An earlier run may have left a link in place of a writable folder or of a folder between two of them; this run would write where it leads.
+    tops = [os.path.normpath(r) for r in roots]
+    ways = sorted({r[:i] for r in tops for i in range(1, len(r) + 1) if (r + "/")[i] == "/" and any((r[:i] + "/").startswith(q + "/") for q in tops)})
+    L += ["mkdir -p \"$D/tmp\"", "cd %s" % shlex.quote(src),
+          'bad=; for r in %s; do [ -L "$r" ] || mkdir -p "$r"; [ -d "$r" ] && [ ! -L "$r" ] || { bad=$r; break; }; done; if [ -n "$bad" ]; then' % " ".join(shlex.quote(r) for r in ways),
+          '  echo "local-agents-run: the writable folder $bad is a link or not a folder; nothing was started" > "$D/stderr.log"; : > "$D/events.jsonl"; rc=%d'
+          % WEB_SYNC_FAIL_EXIT, "else"]
     web = webapp and bool(getattr(a, "web", False))
     if webapp:
         L += webapp_env_lines(a.task, src)
     if web:
         L += web_deps_lines(src)
     L.append("python3 %s --events \"$D/events.jsonl\" --stall-sec %d -- %s exec --json -C %s -m %s -s workspace-write "
-             "-c sandbox_workspace_write.network_access=true -c %s -c 'approval_policy=\"never\"' -c model_reasoning_effort=%s "
+             "-c sandbox_workspace_write.network_access=true -c %s -c \"shell_environment_policy.set.PATH=\\\"$TOOLS\\\"\" "
+             "-c 'approval_policy=\"never\"' -c model_reasoning_effort=%s "
              "-o \"$D/last-message.md\" - < \"$D/prompt.txt\" > \"$D/events.jsonl\" 2> \"$D/stderr.log\""
              % (shlex.quote(watch), a.stall_sec or 1800, shlex.quote(codex), shlex.quote(src), shlex.quote(a.model),
                 shlex.quote("sandbox_workspace_write.writable_roots=" + json.dumps(roots)), shlex.quote(a.effort)))
-    L.append("rc=$?")
+    # From here on the run folder holds what the run left: results are new files, never written through a link (noclobber).
+    L += ["rc=$?", "fi", "set -C"]
     if getattr(a, "verify_file", None):
         L += verify_gate_lines(h, a, home, src)
     if webapp:
         L.append('pg_ctl -D "$D/pg" -m fast stop >/dev/null 2>&1')
-    L += ["dirty=$(git -C %s status --short | wc -l | tr -d ' ')" % shlex.quote(src),
-          "echo \"local codex %s exit=$rc wt=%s dirty=$dirty end=$(date +%%s)\" > \"$D/exit-status.tmp\" && mv \"$D/exit-status.tmp\" \"$D/exit-status\""
-          % (a.task, src)]
-    return "\n".join(L) + "\n"
+    L += ["dirty=$(git -C %s status --short --ignore-submodules=dirty | wc -l | tr -d ' ')" % shlex.quote(src),
+          "rm -rf \"$D/exit-status\"; echo \"local codex %s exit=$rc wt=%s dirty=$dirty end=$(date +%%s)\" > \"$D/exit-status\"" % (a.task, src)]
+    # One group that ends the script: bash reads all of it before it runs any of it, so the run cannot add or change a line.
+    return "\n".join([L[0], "{"] + L[1:] + ['exit "$rc"', "}"]) + "\n"
 
 
 def make_bundle(repo_path: str, sha: str, out: str, tag: str, extra_sha: str = "") -> None:
