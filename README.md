@@ -71,14 +71,14 @@
 - `codex-stall-watch.py`：Codex 卡住时发现并处理。
 - `pi-exec.py`：节点上代替 `codex exec` 运行 pi，用于 Codex 以外的模型，见下文「pi 节点」。
 - `rdispatch.py`：远程派工的统一入口，包在 `local-agents-run.py run --host` 外面，自己做验收，只交回一张简短回执，见下文「远程派工 rdispatch」。
-- `node-check.py`：在空闲的构建节点上跑定向测试、预检和前端检查。节点名用 `NODE_CHECK_NODES`（逗号分隔）、本机名用 `NODE_CHECK_LOCAL` 设定。检查不按耗时停止，`--timeout` 会被拒绝；只有进程树连续 `--stall-sec` 秒（默认 1800）既没有输出又没有 CPU 时才停止，退出码 124，结论为 `STALLED`（未验证，不算红）。测试：`python3 -m pytest -q tools/test_node_check_stall.py`。
+- `node-check.py`：在空闲的构建节点上跑定向测试、预检和前端检查。节点名用 `NODE_CHECK_NODES`（逗号分隔）、本机名用 `NODE_CHECK_LOCAL` 设定。`--timeout` 会被拒绝；测试运行的墙钟时间超过 `node-check.json` 的 `max_test_seconds`（默认 600，`null` 为不设上限）时撤回，退出码 79，结论为 `WITHDRAWN`（未验证，不算红，不重试）；其余检查只有进程树连续 `--stall-sec` 秒（默认 1800）既没有输出又没有 CPU 时才停止，退出码 124，结论为 `STALLED`（未验证，不算红）。测试：`python3 -m pytest -q tools/test_node_check_stall.py`。
   - 每次运行在同步前清理该节点的工作目录：删除闲置超过 `NODE_CHECK_WT_IDLE_HOURS`（默认 12）小时的目录；剩余空间低于 `NODE_CHECK_WT_MIN_FREE_GB`（默认 100）GB 时，从最久未用的开始删。当前运行和其他运行正在用的目录不删。
   - 本机只在显式 `--node` 时使用；设 `NODE_CHECK_LOCAL_AUTO=1` 后也参与自动挑选。自动挑选跳过负载达到或超过自身核数的远程节点。
   - 定向通过标记：干净的已提交 HEAD 上，`test --clean` 或 `web` 通过时写 `.git/targeted-ok/<sha>`；同一 HEAD 的任何一组选择失败时，在 `.git/targeted-fail/<sha>/<组>` 记红并撤掉通过标记，该组之后通过时才清除。没有跑任何测试的运行（`--collect-only`、pytest 退出码 4 或 5、选中 0 个测试且退出码 0、vitest 找不到测试文件）既不记红也不记通过。
   - 预检前启动一个临时 PostgreSQL，DSN 写入 `NODE_CHECK_PG_DSN_VAR`（默认 `TEST_PG_DSN`）和 `DATABASE_URL`。
   - 测试：`python3 -m pytest -q tools/test_node_check_runs.py`（需关闭提交签名，并在 `tools/` 放一个 `local-agents-run.repos.json`）。
 - `codex-sandbox-deny.py`、`codex-sandbox-deny.txt`：Codex 沙箱不许读的路径清单。
-- `collect-to-pr.py`：把收取好的分支推进 PR。发布前的定向测试默认经 `node-check.py` 在构建节点上跑；`collect-to-pr.json` 里某个仓库键设了 `test_cmd`（字符串或参数列表）时，改为在当前 worktree 里用这条命令跑，测试文件附在命令末尾。
+- `collect-to-pr.py`：把收取好的分支推进 PR。仓库键设了 `review_first` 时，发布前不跑测试，只对改动的 `src_roots` 下 Python 文件跑 `mypy --strict`，通过后写 `static-ok/<head>` 标记（pre-push 钩子认这个标记），测试留到该 head 的评审通过之后。发布前的定向测试默认经 `node-check.py` 在构建节点上跑；`collect-to-pr.json` 里某个仓库键设了 `test_cmd`（字符串或参数列表）时，改为在当前 worktree 里用这条命令跑，测试文件附在命令末尾。
   - 开 PR 预算（`pr_budget`，普通配置）：`--new` 统计最近 `window_h` 小时（默认 24）内新开的工作 PR，达到 `per_window`（默认 12）或差异少于 `min_lines`（默认 40）行时拒绝；头分支以 `exclude_prefixes` 开头的 PR 不计，`count_from` 之前开的也不计。带 `--queue` 时把该队列行改为 `[later]` 并写一条带 `hold_tag` 的说明（设了 `hold_ruling` 时再加 `ruling:<id>`，示例工作来源据此放过这条 `[later]` 行），再运行 `work-owed-watch.py --report`；PR 开出后该行回到 `[run]`。wave PR 只计数不拒绝；`--budget-exception main-red|p0|migration-step` 可越过预算，每次记入 `collect-to-pr-budget.log.json`。读不到 PR 数时拒绝。
 - `local-agents-run.py` 节点运行的 `--wt`：新 worktree 的父目录必须已存在（配置的 `wt_parent` 本身除外），否则拒绝，避免把重复了根目录的路径建成一串空目录。
 - `worktree-reaper.py`：清理已经完成的 worktree 及其本地分支。按 `local-agents-run.repos.json` 里的 `repo`、`wt_parent`、`gh`、`home` 判断，`--repo <键>` 可重复；不加 `--apply` 时只列出结果，不改任何东西。
