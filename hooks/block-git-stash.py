@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""PreToolUse guard: refuse `git stash`, moving work by copying patches (cherry-pick, am, apply, patch) and zsh-mangled git paths."""
+"""PreToolUse guard: refuse `git stash`, moving work by copying patches (cherry-pick, am, apply, patch) and zsh-mangled git, scp and rsync paths."""
 import json
 import os
 import re
@@ -8,7 +8,7 @@ import sys
 
 COPY_REFUSAL = ("已拒绝：不得用复制补丁的方式搬运工作（git cherry-pick、git am、git apply、patch）。"
                 "请合并或快进原分支；目标不对时请让协调者在目标分支头上重新派工。")
-MODIFIER_REFUSAL = ("已拒绝：git 参数 %s 里未加花括号的 $%s 后面跟冒号，zsh 即使在双引号里也会把它当作历史修饰符，路径会被改掉。"
+MODIFIER_REFUSAL = ("已拒绝：参数 %s 里未加花括号的 $%s 后面跟冒号和字母，zsh 即使在双引号里也会把许多字母当作修饰符，路径会被改掉。"
                     "请写成 \"${%s}:%s\"。")
 STASH_REFUSAL = ("已拒绝：用户规定不运行任何 `git stash` 命令（包括 `git stash list`）。"
                  "需要保存改动时请提交到分支；需要查看 stash 时请告诉主会话，由用户执行。")
@@ -147,7 +147,7 @@ def invocations(cmd, cwd=None):
         i = 0
         while i < len(toks):
             t = toks[i]
-            if re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", t) or t in {"!", "if", "then", "elif", "do", "while", "until"}:
+            if re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", t) or t in {"!", "if", "then", "elif", "else", "do", "while", "until"}:
                 i += 1
                 continue
             name = t.rsplit("/", 1)[-1]
@@ -181,6 +181,9 @@ def invocations(cmd, cwd=None):
             if name == "patch":
                 yield {"sub": "patch", "args": toks[i + 1:], "dir": cur, "fed": sep.strip("\n") == "|" and bool(GIT_DIFFISH.search(before))}
                 break
+            if name in REMOTE_COPY:
+                yield {"sub": name, "args": toks[i + 1:], "dir": cur}
+                break
             if name != "git":
                 break
             j = i + 1
@@ -198,11 +201,13 @@ def runs_stash(cmd: str) -> bool:
     return any(inv["sub"] == "stash" for inv in invocations(cmd))
 
 
-UNBRACED_MODIFIER = re.compile(r"\$([A-Za-z_][A-Za-z_0-9]*):([aAcefFghlpPqQrstuwWx][^\s'\";&|()<>`]*)")  # zsh history modifiers only
+REMOTE_COPY = {"scp", "rsync"}
+UNBRACED = re.compile(r"\$([A-Za-z_][A-Za-z_0-9]*):([A-Za-z][^\s'\";&|()<>`]*)")
+ZSH_MODIFIERS = set("aAcefFghlPqQrstuwW")  # p and x change nothing outside history expansion
 
 
 def modifier_hits(cmd):
-    """(text, name, rest) of each unbraced `$NAME:<modifier>` that zsh expands: outside single quotes and heredoc bodies."""
+    """(text, name, rest) of each unbraced `$NAME:<letter>` that zsh expands: outside single quotes and heredoc bodies."""
     text, _ = split_heredocs(cmd)
     quote, i, hits = None, 0, []
     while i < len(text):
@@ -213,7 +218,7 @@ def modifier_hits(cmd):
         if ch in {"'", '"'} and quote in (None, ch):
             quote = None if quote else ch
         elif ch == "$" and quote != "'":
-            m = UNBRACED_MODIFIER.match(text, i)
+            m = UNBRACED.match(text, i)
             if m:
                 hits.append((m.group(0), m.group(1), m.group(2)))
         i += 1
@@ -258,7 +263,7 @@ def main() -> None:
         print(BYPASS_REFUSAL, file=sys.stderr)
         sys.exit(2)
     for hit, name, rest in modifier_hits(cmd):
-        if any("$%s:%s" % (name, rest[0]) in arg for inv in invs for arg in inv["args"]):
+        if any("$%s:%s" % (name, rest[0]) in arg for inv in invs if inv["sub"] in REMOTE_COPY or rest[0] in ZSH_MODIFIERS for arg in inv["args"]):
             print(MODIFIER_REFUSAL % (hit, name, name, rest), file=sys.stderr)
             sys.exit(2)
 
