@@ -1518,7 +1518,8 @@ def cmd_report(a: argparse.Namespace) -> None:
         out += launcher_failure_lines(a.task, tdir, wt)
     out += stderr_lines(tdir)
     if meta.get("host"):
-        tid = scan_events(os.path.join(tdir, "events.jsonl"))["thread_id"]
+        ev = os.path.join(tdir, "events.jsonl")
+        tid = scan_events(ev)["thread_id"] if os.path.exists(ev) else None
         u = node_usage({meta["host"]: [(tid, not running)]}, time.time()).get(tid) if tid else None
         if u:
             out.append("tokens: input %d cached_input %d output %d reasoning %d total %d" % (
