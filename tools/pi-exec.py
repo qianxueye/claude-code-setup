@@ -5,6 +5,7 @@ Writes stay in the Codex writable roots plus /tmp and $TMPDIR and no ~/.<name>/a
 local proxy adds it to pi's requests. pi exits 0 in JSON mode even when the request failed, so the last assistant message decides. See README "pi 节点".
 """
 import argparse
+import contextlib
 import errno
 import hmac
 import http.client
@@ -217,7 +218,7 @@ def start_proxy(upstream: str, key: str, token: str, log):
 
 
 def git(cwd: str, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", cwd] + list(args), capture_output=True, timeout=300)
+    return subprocess.run(["/usr/bin/git", "-C", cwd] + list(args), capture_output=True, timeout=300)
 
 
 def main() -> int:
@@ -295,6 +296,7 @@ def main() -> int:
 
     emit({"type": "thread.started", "thread_id": "pi-" + uuid.uuid4().hex})
     emit({"type": "turn.started"})
+    rawlog = open(os.path.join(rdir, "pi-events.jsonl"), "w", encoding="utf-8")  # before pi can put a link there
     proc = subprocess.Popen(cmd, cwd=a.cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def pump_stderr() -> None:
@@ -312,7 +314,7 @@ def main() -> int:
 
     tot = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "reasoning_output_tokens": 0}
     cost, n, last, started = 0.0, 0, None, {}
-    with open(os.path.join(rdir, "pi-events.jsonl"), "w", encoding="utf-8") as rawlog:
+    with rawlog:
         for raw in proc.stdout:
             line = scrub(raw.decode("utf-8", "replace"))
             rawlog.write(line)
@@ -357,7 +359,9 @@ def main() -> int:
     final = ""
     if last:
         final = "".join(c.get("text", "") for c in last.get("content") or [] if c.get("type") == "text")
-    with open(a.last, "w", encoding="utf-8") as f:
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(a.last)
+    with open(a.last, "x", encoding="utf-8") as f:  # a new file: never through a link the run left
         f.write(scrub(final))
     reason = ""
     if rc:
@@ -368,7 +372,7 @@ def main() -> int:
         rc, reason = 1, "pi: %s: %s" % (last["stopReason"], last.get("errorMessage") or "no message")
     if head and key:
         git(a.cwd, "add", "-N", ".")
-        if key.encode() in git(a.cwd, "diff", "--binary", head).stdout:
+        if key.encode() in git(a.cwd, "diff", "--binary", head, "--ignore-submodules=dirty").stdout:
             git(a.cwd, "reset", "-q", "--hard", head)
             git(a.cwd, "clean", "-qfd")
             rc, reason = 3, "the %s key appeared in the checkout; the checkout was reset" % provider

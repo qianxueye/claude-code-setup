@@ -1454,7 +1454,7 @@ class CodexProvider(Provider):
             # DIFF only when the checkout, base commit and every untracked file read cleanly; no line disables the idle abort for this poll
             "r=''; for x in %s/src/%s %s/src/*/; do [ -e \"$x/.git\" ] && { r=$x; break; }; done; "
             "[ -n \"$r\" ] && git -C \"$r\" rev-parse -q --verify %s^{commit} >/dev/null 2>&1 && "
-            "s=$(set -o pipefail; { git -C \"$r\" diff --binary %s && cd \"$r\" && git ls-files -z -o --exclude-standard | sort -z | xargs -0 cksum; } 2>/dev/null | cksum) && "
+            "s=$(set -o pipefail; { git -C \"$r\" diff --binary %s --ignore-submodules=dirty && cd \"$r\" && git ls-files -z -o --exclude-standard | sort -z | xargs -0 cksum; } 2>/dev/null | cksum) && "
             "echo \"DIFF $s\"" % (
                 d, shlex.quote(h["repo_dir"] or "") if h.get("repo_dir") else "__none__", d, shlex.quote(h["base_sha"]), shlex.quote(h["base_sha"])),
             "true",
@@ -1500,7 +1500,7 @@ class CodexProvider(Provider):
 
     def fetch_patch(self, h: Dict[str, Any]) -> bytes:
         src = "%s/src/%s" % (h["rdir"], h["repo_dir"])
-        r = self._ssh(h, "cd %s && git add -N . && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.quotepath GIT_CONFIG_VALUE_0=false git diff --binary %s\n" % (shlex.quote(src), shlex.quote(h["base_sha"])), timeout=300)
+        r = self._ssh(h, "cd %s && git add -N . && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.quotepath GIT_CONFIG_VALUE_0=false git diff --binary %s --ignore-submodules=dirty\n" % (shlex.quote(src), shlex.quote(h["base_sha"])), timeout=300)
         if r.returncode:
             raise InfraError("down", h["node"], "cannot read the node checkout: %s" % self.cl.ssh_err(r))
         return r.stdout if isinstance(r.stdout, bytes) else str(r.stdout).encode()

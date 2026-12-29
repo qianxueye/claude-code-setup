@@ -1647,7 +1647,7 @@ UNCOLLECTED_PATCH = "uncollected.patch"
 
 def node_diff(h: Cfg, src: str, base: str, missing_ok: bool = False) -> subprocess.CompletedProcess:
     """The node checkout's binary diff against base, untracked files included; missing_ok gives an empty diff for no checkout."""
-    cmd = "cd %s && git add -N . && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.quotepath GIT_CONFIG_VALUE_0=false git diff --binary %s" % (
+    cmd = "cd %s && git add -N . && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.quotepath GIT_CONFIG_VALUE_0=false git diff --binary %s --ignore-submodules=dirty" % (
         shlex.quote(src), shlex.quote(base))
     return ssh_run(h, ("[ -d %s ] || exit 0; " % shlex.quote(src) if missing_ok else "") + cmd, timeout=300)
 
@@ -2852,11 +2852,11 @@ def probe_script(h: Cfg, specs: List[Tuple[str, str]], scan: str = "", recorded_
              '    fi',
              '    return',
              '  fi',
-             "  pid=$(cat \"$d/pid\" 2>/dev/null); alive=0",
+             "  pid=$(head -n 1 \"$d/pid\" 2>/dev/null); alive=0",
              "  if [ -n \"$pid\" ] && ps -p \"$pid\" -o command= 2>/dev/null | grep -qF \"$d/run.sh\"; then alive=1; fi",
              "  echo \"ALIVE $alive\"; echo \"PID $pid\"; echo \"EXIT $(head -1 \"$d/exit-status\" 2>/dev/null)\"",
              "  echo \"SIZE $(wc -c < \"$d/events.jsonl\" 2>/dev/null | tr -d ' ')\"",
-             "  if [ $alive = 1 ]; then echo \"CHANGED $(git -C \"$d/src/$repo\" status --porcelain 2>/dev/null | wc -l | tr -d ' ')\"; fi",
+             "  if [ $alive = 1 ]; then echo \"CHANGED $(git -C \"$d/src/$repo\" status --porcelain --ignore-submodules=dirty 2>/dev/null | wc -l | tr -d ' ')\"; fi",
              "}"]
     for d, repo in specs:
         pid = (recorded_pids or {}).get(d)
@@ -2990,7 +2990,6 @@ def webapp_env_lines(task: str, src: str) -> List[str]:
         'if [ ! -x "$NC/tools/uvenv/bin/uv" ]; then /opt/homebrew/bin/python3.13 -m venv "$NC/tools/uvenv" && '
         '"$NC/tools/uvenv/bin/pip" install -q uv; fi >"$D/sync.log" 2>&1 || envfail "uv bootstrap"',
         '%s >>"$D/sync.log" 2>&1 || envfail "uv sync rc=$?"' % WEB_PY_SYNC,
-        'export PATH=%s:"$PATH"' % shlex.quote(src + "/.venv/bin"),
         # The repository refuses to start PostgreSQL inside the Codex sandbox, so the server runs here and tests get its DSN.
         '[ -d "$D/pg" ] || initdb -D "$D/pg" -U codex --auth=trust -E UTF8 >>"$D/sync.log" 2>&1 || envfail "initdb"',
         # Hash start, then probe upward inside the range; a lost bind race retries the next port (3 starts at most).
@@ -3065,7 +3064,7 @@ for url, to in found.items():
 # Used outside the sandbox too, so the file is closed to the run; 3 is the number of git settings run.sh exports itself.
 PINNED_PACKAGES_SH = """pins() {
   export GIT_CONFIG_COUNT=3
-  /usr/bin/python3 -I -c %s %s %s > "$D/packages.gitconfig" || return
+  /usr/bin/python3 -I -c %s %s %s >| "$D/packages.gitconfig" || return
   export GIT_CONFIG_KEY_3=include.path GIT_CONFIG_VALUE_3="$D/packages.gitconfig" GIT_CONFIG_COUNT=4
 }"""
 # Prints the Codex permission profile from the checkout (argv 1) and three lists: writable, closed and reopened folders. Links are followed here, on the node.
@@ -3153,19 +3152,19 @@ def on_mac(h: Cfg) -> bool:
     return h.get("os") != "linux"
 
 
-def verify_gate_lines(h: Cfg, a: argparse.Namespace, home: str, src: str) -> List[str]:
+def verify_gate_lines(h: Cfg, a: argparse.Namespace, home: str, src: str, env: str = "") -> List[str]:
     """run.sh lines: after a clean Codex exit, wait for the dispatcher's go file, then run the verify script with the environment still up."""
     g = shlex.quote(gate_dir(h, home) + "/" + a.task)
-    cmd = "python3 -c %s %d bash %s.verify.sh" % (shlex.quote(VERIFY_TIMEOUT_PY), a.verify_timeout, g)
+    cmd = "%s%s -I -c %s %d bash %s.verify.sh" % (env, "/usr/bin/python3" if on_mac(h) else "python3", shlex.quote(VERIFY_TIMEOUT_PY), a.verify_timeout, g)
     if on_mac(h):  # the pins again, as the executor may have changed them; -I: nothing is imported from the checkout
-        cmd = "{ pins; /usr/bin/python3 -I%s; }" % cmd[len("python3"):]
+        cmd = "{ pins; %s; }" % cmd
     return [
         'if [ "$rc" = 0 ] && [ -f %s.verify.sh ] && [ ! -e %s.abort ]; then' % (g, g),
         '  : > %s.wait; go=skip' % g,
         '  for _ in $(seq %d); do if [ -s %s.go ]; then go=$(head -c 16 %s.go); break; fi; [ -e %s.abort ] && break; sleep 1; done'
         % (a.verify_gate_sec, g, g, g),
         '  if [ "$go" = verify ]; then',
-        '    (cd %s && %s) > "$D/verify.log" 2>&1; echo $? > %s.verify-rc.tmp && mv %s.verify-rc.tmp %s.verify-rc'
+        '    rm -rf "$D/verify.log"; (cd %s && %s) > "$D/verify.log" 2>&1; echo $? > %s.verify-rc.tmp && mv %s.verify-rc.tmp %s.verify-rc'
         % (shlex.quote(src), cmd, g, g, g),
         '  else echo skip > %s.verify-rc; fi' % g,
         'fi',
@@ -3180,12 +3179,17 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     roots = [rdir] + [remote_path(r, home) for r in h["writable_roots"]]
     if webapp:
         roots += [remote_path(r, home) for r in WEB_NC_ROOTS]
+    if h.get("os") == "linux":
+        roots.append(rdir + "/src")  # a writable root is a mount there, and a mount cannot be moved away with the checkout in it
     watch = remote_path(h["stall_watch"], home)
     codex = remote_path(h["pi"] if getattr(a, "engine", "codex") == "pi" else h["codex"], home)
     L = ["#!/bin/bash", "set -uo pipefail", "D=%s" % shlex.quote(rdir)]
     L += ["export %s=%s" % (k, dq(remote_path(v, home))) for k, v in h["env"].items()]
-    prefix = ":".join(remote_path(p, home) for p in h["path_prefix"])
-    L.append("export PATH=%s" % dq((prefix + ":" if prefix else "") + "$PATH"))
+    known = dict({k: remote_path(v, home) for k, v in h["env"].items()}, HOME=home)
+    prefix = [remote_path(p, home) for p in h["path_prefix"]]
+    # A folder the run can write is searched last, so nothing put there stands in for a system program that is used outside the sandbox.
+    late = [p for p in prefix if any((re.sub(r"\$(\w+)", lambda m: known.get(m.group(1), m.group(0)), p) + "/").startswith(r.rstrip("/") + "/") for r in roots)]
+    L.append("export PATH=%s" % dq(":".join([p for p in prefix if p not in late] + ["$PATH"] + late)))
     L += ['export TMPDIR="$D/tmp" GIT_TERMINAL_PROMPT=0 GH_TOKEN= GITHUB_TOKEN= RECORDS_ACTOR=%s' % shlex.quote("codex-" + a.task),
           "export GIT_CONFIG_COUNT=3 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false GIT_CONFIG_KEY_1=user.name "
           "GIT_CONFIG_VALUE_1=%s GIT_CONFIG_KEY_2=user.email GIT_CONFIG_VALUE_2=noreply@openai.com"
@@ -3202,7 +3206,7 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     mac = on_mac(h)
     closed, reopened = ([remote_path(r, home) for r in rs] for rs in (READ_ONLY_ROOTS, REOPENED_ROOTS))
     if mac:
-        closed.append(rdir + "/packages.gitconfig")
+        closed += [rdir + "/packages.gitconfig", rdir + "/run.sh", src + "/.git"]
         L += ["mkdir -p " + " ".join(shlex.quote(r) for r in reopened),
               PINNED_PACKAGES_SH % (shlex.quote(PINNED_PACKAGES_PY), shlex.quote(src), shlex.quote(remote_path(SWIFTPM_CACHE, home))), 'pins 2> "$D/stderr.log"']
     profile = mac and getattr(a, "engine", "codex") != "pi"
@@ -3214,22 +3218,25 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
         sandbox = "-s workspace-write -c sandbox_workspace_write.network_access=true"
         for key, val in [("writable_roots", roots)] + ([("read_only_roots", closed), ("reopened_roots", reopened)] if mac else []):
             sandbox += " -c " + shlex.quote("sandbox_workspace_write.%s=%s" % (key, json.dumps(val)))
-    L.append("python3 %s --events \"$D/events.jsonl\" --stall-sec %d -- %s exec --json -C %s -m %s %s "
+    env = 'env PATH=%s:"$PATH" ' % shlex.quote(src + "/.venv/bin") if webapp else ""  # the checkout's programs, for the run and the verify step only
+    L.append("python3 %s --events \"$D/events.jsonl\" --stall-sec %d -- %s%s exec --json -C %s -m %s %s "
              "-c 'approval_policy=\"never\"' -c model_reasoning_effort=%s "
              "-o \"$D/last-message.md\" - < \"$D/prompt.txt\" > \"$D/events.jsonl\" %s \"$D/stderr.log\""
-             % (shlex.quote(watch), a.stall_sec or 1800, shlex.quote(codex), shlex.quote(src), shlex.quote(a.model),
+             % (shlex.quote(watch), a.stall_sec or 1800, env, shlex.quote(codex), shlex.quote(src), shlex.quote(a.model),
                 sandbox, shlex.quote(a.effort), "2>>" if mac else "2>"))
-    L.append("rc=$?")
+    # From here on the run folder holds what the run left: results are new files, never written through a link (noclobber).
+    L += ["rc=$?", "set -C"]
     if profile:
         L.append('[ -n "$profile" ] || rc=%d' % WEB_SYNC_FAIL_EXIT)
     if getattr(a, "verify_file", None):
-        L += verify_gate_lines(h, a, home, src)
+        L += verify_gate_lines(h, a, home, src, env)
     if webapp:
         L.append('pg_ctl -D "$D/pg" -m fast stop >/dev/null 2>&1')
-    L += ["dirty=$(%s -C %s status --short | wc -l | tr -d ' ')" % ("/usr/bin/git" if mac else "git", shlex.quote(src)),
-          "echo \"local codex %s exit=$rc wt=%s dirty=$dirty end=$(date +%%s)\" > \"$D/exit-status.tmp\" && mv \"$D/exit-status.tmp\" \"$D/exit-status\""
+    L += ["dirty=$(%s -C %s status --short --ignore-submodules=dirty | wc -l | tr -d ' ')" % ("/usr/bin/git" if mac else "git", shlex.quote(src)),
+          "rm -rf \"$D/exit-status\"; echo \"local codex %s exit=$rc wt=%s dirty=$dirty end=$(date +%%s)\" > \"$D/exit-status\""
           % (a.task, src)]
-    return "\n".join(L) + "\n"
+    # One group that ends the script: bash reads all of it before it runs any of it, so the run cannot add or change a line.
+    return "\n".join([L[0], "{"] + L[1:] + ['exit "$rc"', "}"]) + "\n"
 
 
 def make_bundle(repo_path: str, sha: str, out: str, tag: str, extra_sha: str = "") -> None:
