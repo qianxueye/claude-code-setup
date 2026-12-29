@@ -24,7 +24,7 @@ RULING_REJECT_DECISIONS = ("退回", "rejected")  # plain configuration: Owner d
 HOOK_BUDGET_S = 18.0  # plain configuration: stays under the hook's 20 s timeout in settings.json, so a check is never cut off
 GH_TIMEOUT_S = 8.0  # plain configuration: longest wait for the open-PR lookup inside the budget
 DEADLINE = [time.monotonic() + HOOK_BUDGET_S]
-OPS = {";", "&&", "||", "|", "&", "(", ")", "|&"}
+OPS = {";", "&&", "||", "|", "&", "(", ")", "|&", "\n"}
 MERGE_OPTS_WITH_ARG = {"-m", "-F", "-s", "-X", "--into-name", "--file", "--strategy", "--strategy-option", "--message"}
 PULL_OPTS_WITH_ARG = MERGE_OPTS_WITH_ARG | {"--depth", "--deepen", "--upload-pack", "--recurse-submodules"}
 GIT_OPTS_WITH_ARG = {"-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"}
@@ -36,26 +36,167 @@ def bases():
     return {n.split("/", 1)[1] if n.startswith("origin/") else n for n in names}
 
 
-def segments(command):
-    """Yield token lists, one per simple command."""
+def _groups(tokens):
+    cur = []
+    for t in tokens:
+        # shlex joins neighbouring separators, as in ");"; an empty or option value token is not one
+        if t in OPS or (t and set(t) <= set("();|&\n") and not (cur and cur[-1] in MERGE_OPTS_WITH_ARG)):
+            if cur:
+                yield cur
+            cur = []
+        else:
+            cur.append(t)
+    if cur:
+        yield cur
+
+
+def line_segments(command):
+    """Yield token lists one line at a time, as the fallback reading."""
     for line in command.split("\n"):
         lex = shlex.shlex(line, posix=True, punctuation_chars=True)
         lex.whitespace_split = True
         try:
-            tokens = list(lex)
+            yield from _groups(list(lex))
         except ValueError:
             continue
-        cur = []
-        for t in tokens:
-            # shlex joins neighbouring separators, as in ");"; an empty or option value token is not one
-            if t in OPS or (t and set(t) <= set("();|&") and not (cur and cur[-1] in MERGE_OPTS_WITH_ARG)):
-                if cur:
-                    yield cur
-                cur = []
+
+
+# a heredoc opener: the dash, then the end word in single quotes, in double quotes or bare
+HEREDOC = re.compile(r"""<<(-?)[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|([^\s;&|()<>'"]+))""")
+
+
+class Context:
+    """One open quote, parenthesis or substitution: its text so far and whether a word starts here."""
+
+    def __init__(self, kind, number=None):
+        self.kind, self.number, self.out, self.word_start = kind, number, [], True
+
+    def add(self, text, word_start=False):
+        self.out.append(text)
+        self.word_start = word_start
+
+
+def _arithmetic_end(text, i):
+    """Return the end of the (( )) that opens at i, else None."""
+    depth = 0
+    for j in range(i, len(text)):
+        depth += (text[j] == "(") - (text[j] == ")")
+        if depth == 0:
+            return j + 1 if text[j - 1] == ")" else None
+    return None
+
+
+def _after_heredoc(command, i, delim, strip):
+    """Return the position after the heredoc body that starts at i."""
+    while i < len(command):
+        line, _, _ = command[i:].partition("\n")
+        i += len(line) + 1
+        if (line.lstrip("\t") if strip else line) == delim:
+            return i
+    raise ValueError("unclosed heredoc")
+
+
+def clean(command):
+    """Return (text, subs): no comments or heredoc bodies, and each substitution moved to subs, with its number between NULs in its place.
+    Raises ValueError when a quote, parenthesis, substitution or heredoc is never closed."""
+    stack, subs, pending, i = [Context("plain")], [], [], 0
+
+    def substitution(kind):
+        stack[-1].add("\x00%d\x00" % len(subs))
+        stack.append(Context(kind, len(subs)))
+        subs.append(None)
+
+    def close():
+        done = stack.pop()
+        text = "".join(done.out)
+        if done.number is None:
+            stack[-1].add('"%s"' % text if done.kind == '"' else "(%s)" % text)
+        else:
+            subs[done.number] = text
+
+    while i < len(command):
+        top, c = stack[-1], command[i]
+        arithmetic = command.startswith(("$((", "(("), i) and _arithmetic_end(command, i + (c == "$"))
+        if c == "\\":
+            if command[i + 1 : i + 2] != "\n":
+                top.add(command[i : i + 2])
+            i += 2
+        elif arithmetic and (c == "$" or top.kind != '"'):
+            top.add(command[i:arithmetic])
+            i = arithmetic
+        elif command.startswith("$(", i):
+            substitution("(")
+            i += 2
+        elif c == "`":
+            close() if top.kind == "`" else substitution("`")
+            i += 1
+        elif c == '"' or top.kind == '"':
+            if c != '"':
+                top.add(c)
+            elif top.kind == '"':
+                close()
             else:
-                cur.append(t)
-        if cur:
-            yield cur
+                stack.append(Context('"'))
+            i += 1
+        elif c == "'":
+            end = command.index("'", i + 1) + 1
+            top.add(command[i:end])
+            i = end
+        elif c == "(":
+            stack.append(Context("("))
+            i += 1
+        elif c == ")" and top.kind == "(":
+            close()
+            i += 1
+        elif command.startswith("<<<", i):
+            top.add("<<<")
+            i += 3
+        elif HEREDOC.match(command, i):
+            opener = HEREDOC.match(command, i)
+            word = opener[4].replace("\\", "") if opener[4] else opener[2] or opener[3] or ""
+            pending.append((word, opener[1]))
+            top.add(opener[0])
+            i = opener.end()
+        elif c == "#" and top.word_start:
+            i = command.find("\n", i) if "\n" in command[i:] else len(command)
+        else:
+            top.add(c, c in " \t\r;|&\n")
+            i += 1
+            if c == "\n":
+                for delim, strip in pending:
+                    i = _after_heredoc(command, i, delim, strip)
+                pending.clear()
+    if len(stack) != 1:
+        raise ValueError("unclosed quote, parenthesis or substitution")
+    return "".join(stack[0].out), subs
+
+
+LEADING = {"then", "do", "else", "elif", "if", "while", "until", "!", "{"}
+SUB_BEGIN, SUB_END = object(), object()
+SUB_RE = re.compile(r"\x00(\d+)\x00")
+
+
+def segments_text(text, subs):
+    """Yield the segments of a cleaned text; those of a substitution come before the segment that holds it, between its marks."""
+    lex = shlex.shlex(text, posix=True, punctuation_chars="();<>|&\n")
+    lex.whitespace, lex.whitespace_split, lex.commenters = " \t\r", True, ""
+    for seg in _groups(list(lex)):
+        for number in SUB_RE.findall(" ".join(seg)):
+            yield SUB_BEGIN
+            yield from segments_text(subs[int(number)], subs)
+            yield SUB_END
+        while seg and seg[0] in LEADING:
+            seg.pop(0)
+        if seg:
+            yield seg
+
+
+def segments(command):
+    """Yield token lists, one per simple command, and the marks of substitutions. What cannot be read whole is read line by line."""
+    try:
+        yield from list(segments_text(*clean(command.replace("\x00", ""))))
+    except ValueError:
+        yield from line_segments(command)
 
 
 # plain configuration: commands that run git subcommands, including the signing wrapper
@@ -437,22 +578,75 @@ def ruling_gap(rid, evidence, repo, branch):
     return ""
 
 
+VAR_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+
+
+def expand_var(text, variables):
+    """Expand $NAME and ${NAME} from known variables then the environment; None on any other $ or unknown value."""
+    out, last = [], 0
+    for m in VAR_RE.finditer(text):
+        if "$" in text[last : m.start()]:
+            return None
+        name = m.group(1) or m.group(2)
+        val = variables[name] if name in variables else os.environ.get(name)
+        if val is None:
+            return None
+        out.append(text[last : m.start()] + val)
+        last = m.end()
+    return None if "$" in text[last:] or "\x00" in text else "".join(out) + text[last:]
+
+
+ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
+DECL = ("export", "local", "declare", "typeset", "readonly")
+
+
+def assign(tokens, variables):
+    """Remember assignments that stand alone or follow a declaration builtin."""
+    items = [t for t in tokens[1:] if not t.startswith("-")] if tokens and tokens[0] in DECL else tokens
+    if not items or any(not ASSIGN.match(t) for t in items):
+        return
+    for t in items:
+        name, value = ASSIGN.match(t).group(1, 2)
+        variables[name] = None if "\x00" in value else expand_var(value, variables)
+
+
+def folder(text, cur, unknown, variables):
+    """Resolve a folder argument from shell variables; return (path, unknown)."""
+    val = expand_var(text, variables)
+    if val is None:
+        return None, True
+    val = os.path.expanduser(val)
+    if os.path.isabs(val):
+        return os.path.normpath(val), False
+    return (os.path.normpath(os.path.join(cur, val)), False) if not unknown else (None, True)
+
+
 def check(command, cwd):
     """Return a block message, or None to allow."""
     names = bases()
     resolver = Resolver(names)
-    cur = cwd
+    cur, unknown = cwd, False
+    variables, saved = {}, []
     for seg in segments(command):
+        if seg is SUB_BEGIN:
+            saved.append((cur, unknown, dict(variables))); continue
+        if seg is SUB_END:
+            cur, unknown, variables = saved.pop(); continue
+        assign(seg, variables)
         env, tokens = split_env(seg)
         if tokens and tokens[0] == "cd" and len(tokens) > 1:
-            cur = os.path.normpath(os.path.join(cur, os.path.expanduser(tokens[1])))
+            cur, unknown = folder(tokens[1], cur, unknown, variables)
             continue
         parsed = parse_git(tokens)
         if not parsed:
             continue
         cdir, sub, args = parsed
         base = target_base(sub, args, names)
-        repo = os.path.normpath(os.path.join(cur, os.path.expanduser(cdir))) if cdir else cur
+        repo, repo_unknown = (cur, unknown) if cdir is None else folder(cdir, cur, unknown, variables)
+        if repo_unknown:
+            if sub in ("merge", "pull") and base and "--ff-only" not in args:
+                return "the folder of this `git %s` cannot be read before the command runs, so it cannot be checked; write out the folder as a path." % sub
+            continue
         try:
             branch = git_out(repo, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip()
             kind = BASE if base else TOPIC
