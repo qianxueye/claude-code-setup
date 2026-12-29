@@ -1518,7 +1518,8 @@ def cmd_report(a: argparse.Namespace) -> None:
         out += launcher_failure_lines(a.task, tdir, wt)
     out += stderr_lines(tdir)
     if meta.get("host"):
-        tid = scan_events(os.path.join(tdir, "events.jsonl"))["thread_id"]
+        ev = os.path.join(tdir, "events.jsonl")
+        tid = scan_events(ev)["thread_id"] if os.path.exists(ev) else None
         u = node_usage({meta["host"]: [(tid, not running)]}, time.time()).get(tid) if tid else None
         if u:
             out.append("tokens: input %d cached_input %d output %d reasoning %d total %d" % (
@@ -2861,8 +2862,10 @@ PLAIN_PY = ("import errno,os,stat\n"
             "REFUSED=(errno.ELOOP,errno.ENOTDIR,errno.ENXIO,errno.EOPNOTSUPP)\n"
             "def plain(d,n):\n"
             " f=os.open(d,os.O_RDONLY)\n"
-            " for x in n.split('/'): g=os.open(x,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=f); os.close(f); f=g\n"
-            " if not stat.S_ISREG(os.fstat(f).st_mode): raise OSError(errno.ELOOP,'not a plain file')\n"
+            " try:\n"
+            "  for x in n.split('/'): g=os.open(x,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=f); os.close(f); f=g\n"
+            "  if not stat.S_ISREG(os.fstat(f).st_mode): raise OSError(errno.ELOOP,'not a plain file')\n"
+            " except OSError: os.close(f); raise\n"
             " return os.fdopen(f,'rb')\n")
 READ_REFUSED = 3  # exit code of READ_PY for a link or anything else that is no plain file
 READ_PY = PLAIN_PY + ("import sys\n"
@@ -2881,9 +2884,16 @@ def read_cmd(path: str, at: int = 0, n: int = 1 << 40) -> str:
     return "python3 -I -c %s %s %s %d %d" % (shlex.quote(READ_PY), shlex.quote(d), shlex.quote(name), at, n)
 
 
-def exit_status_cmd(rdir: str) -> str:
-    """Shell command that prints the first line of a run's exit-status, opened without following a link; `rdir` is already quoted."""
-    return "[ -e %s/exit-status ] && python3 -I -c %s %s exit-status 0 4096 2>/dev/null | head -n 1 | grep '^local codex [^ ]* exit='" % (rdir, shlex.quote(READ_PY), rdir)
+# Adds each run's exit line behind its RUN line. It starts reading when all RUN lines are there, so after every check for a live process:
+# read before that check, a run that ends in between would look like one that died without a result.
+EXIT_LINES = "python3 -I -c " + shlex.quote(PLAIN_PY + (
+    "import re,sys\n"
+    "for x in sys.stdin.buffer.read().splitlines():\n"
+    " sys.stdout.buffer.write(x+b'\\n')\n"
+    " if x[:4]!=b'RUN ': continue\n"
+    " try: b=plain(x[4:],'exit-status').read(4096)\n"
+    " except OSError: b=b''\n"
+    " m=re.match(rb'local codex [^ \\n]* exit=[^\\n]*',b); sys.stdout.buffer.write(b'EXIT '+(m[0] if m else b'')+b'\\n')\n"))
 
 
 def ssh_text(r: subprocess.CompletedProcess) -> str:
@@ -2919,15 +2929,16 @@ def probe_script(h: Cfg, specs: List[Tuple[str, str]], scan: str = "", recorded_
              '  fi',
              "  pid=$(head -n 1 \"$d/pid\" 2>/dev/null); case $pid in *[!0-9]*) pid=;; esac; alive=0",
              "  if [ -n \"$pid\" ] && ps -p \"$pid\" -o command= 2>/dev/null | grep -qF \"$d/run.sh\"; then alive=1; fi",
-             "  echo \"ALIVE $alive\"; echo \"PID $pid\"; echo \"EXIT $(" + exit_status_cmd('"$d"') + ")\"",
+             "  echo \"ALIVE $alive\"; echo \"PID $pid\"",
              "  echo \"SIZE $(wc -c < \"$d/events.jsonl\" 2>/dev/null | tr -d ' ')\"",
              "  if [ $alive = 1 ] && [ -n \"$repo\" ]; then echo \"CHANGED $(git -C \"$d/src/$repo\" status --porcelain --ignore-submodules=dirty 2>/dev/null | wc -l | tr -d ' ')\"; fi",
-             "}"]
+             "}", "{ :"]
     for d, repo in specs:
         pid = (recorded_pids or {}).get(d)
         lines.append("probe %s %s %s" % (shlex.quote(d), shlex.quote(repo), str(pid) if type(pid) is int and pid > 0 else "''"))
     if scan:
-        lines.append("for d in %s; do [ -f \"$d/pid\" ] || continue; probe \"${d%%/}\" '' | sed -n '1,4p'; done" % scan)
+        lines.append("for d in %s; do [ -f \"$d/pid\" ] || continue; probe \"${d%%/}\" '' | sed -n '1,3p'; done" % scan)
+    lines.append("} | %s; [ \"${PIPESTATUS[1]}\" = 0 ] || exit 1" % EXIT_LINES)
     lines.append("echo PS")
     lines.append("ps -axww -o pid=,ppid=,etime=,command= 2>/dev/null | grep -E 'codex +exec ' | grep -v grep")
     lines.append("exit 0")
@@ -3843,8 +3854,9 @@ def refresh_hosts() -> None:
             ent = cache["hosts"].setdefault(name, {"runs": {}, "other": []})
             ent["attempt_at"] = now
             mine = runs.get(name, [])
-            specs = [(m["remote_dir"], m.get("repo_dir") or "") for m in mine
-                     if not same_run_ended(ent["runs"].get(m["remote_dir"]) or {}, m.get("pid"))]
+            # Live beside an exit line: it ended after its live check, so its last events are still to be read.
+            specs = [(m["remote_dir"], m.get("repo_dir") or "") for m in mine for seen in [ent["runs"].get(m["remote_dir"]) or {}]
+                     if seen.get("alive") or not same_run_ended(seen, m.get("pid"))]
             pids = {m["remote_dir"]: m.get("pid") for m in mine}
             r = ssh_run(h, "bash -s", probe_script(h, specs, recorded_pids=pids).encode(), timeout=20)
             if r.returncode:

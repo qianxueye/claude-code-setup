@@ -13,7 +13,7 @@
 - `.claude-plugin/marketplace.json`：把上面三个插件列成一个本地 marketplace。
 
 ### Hooks `hooks/`
-- `block-git-stash.py`：拦截 `git stash`，并拦截用补丁复制搬运工作的 `git cherry-pick`、`git am`、`git apply` 和接 `git diff`/`git show` 管道的 `patch`（只看 `--` 之前的参数：`cherry-pick`、`am` 只带 `--abort`、`--quit`、`--skip` 时放行；`apply` 带 `--check`、`--stat`、`--numstat`、`--summary` 且没有 `--apply` 时放行）；应合并原分支。
+- `block-git-stash.py`：拦截 `git stash`，并拦截用补丁复制搬运工作的 `git cherry-pick`、`git am`、`git apply` 和接 `git diff`/`git show` 管道的 `patch`（只看 `--` 之前的参数：`cherry-pick`、`am` 只带 `--abort`、`--quit`、`--skip` 时放行；`apply` 带 `--check`、`--stat`、`--numstat`、`--summary` 且没有 `--apply` 时放行）；应合并原分支。也拦截会被 zsh 改掉的路径：未加花括号的变量后面跟冒号和字母，在 `scp`、`rsync` 的参数里一律拦截，在 git 的参数里只拦截 zsh 当作修饰符的字母；应写成 `"${h}:path"`。
 - `block-gh-body-path.py`：拦截把文件路径当正文发出的 `gh` 命令，并检查 PR 和 issue 文字是否为中文。
 - `block-record-files.py`：禁止把报告、笔记之类的文字写进临时目录。`local-agents-run.repos.json` 中各仓库根目录下的 `preamble.txt` 除外。
 - `chinese-reply-guard.py`、`chinese-narration-guard.py`：检查回复是否为中文、有没有多余的过程旁白。
