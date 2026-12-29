@@ -3,7 +3,6 @@
 import json
 import os
 import re
-import shlex
 import sys
 
 COPY_REFUSAL = ("已拒绝：不得用复制补丁的方式搬运工作（git cherry-pick、git am、git apply、patch）。"
@@ -19,56 +18,49 @@ BYPASS_REFUSAL = ("已拒绝：不得跳过签名或钩子（--no-gpg-sign、--n
                   "请通过项目的签名包装器提交，并修复钩子拒绝的原因，而不是绕过它。")
 
 
-# A `#` starts a comment only at the start of a word; group 1 is a word with any `#` in it.
-COMMENT = re.compile(r"""((?:(?:\\[^\n]|'[^']*'|"(?:\\.|[^"\\])*"|[^\s;&|()<>`'"\\#])#*)+)|#[^\n]*""", re.S)
+# A quoted text is one step of these patterns and never read twice, so the time grows with the length also when a quote is left open.
+DOUBLE = r"""\"[^"\\]*(?:\\.[^"\\]*)*\""""
+SPOTS = re.compile(r"""\\.|['"`]|[$<>]\(|(?:(?<=[\s;&|()`])|^)#[^\n]*""", re.S)
+INSIDE = {"(": re.compile(r"\\.|'[^']*'?|" + DOUBLE + "?|[()]", re.S), "`": re.compile(r"\\.|`", re.S)}
 
 
-def without_comments(text):
-    return COMMENT.sub(lambda m: m.group(1) or "", text)
+def masked(cmd):
+    """(command without comments and with `${_}` in place of each substitution, the texts inside them)."""
+    out, parts, double, i, kept = [], [], False, 0, 0
+    while True:
+        m = SPOTS.search(cmd, i)
+        if not m:
+            break
+        spot, i = m.group(0), m.end()
+        if spot[0] == "\\":
+            continue
+        if spot == '"':
+            double = not double
+        elif spot[-1] == "`" and spot[0] != "#" or spot[-1] == "(" and (spot[0] == "$" or spot[0] in "<>" and not double):
+            depth, start = 1, i
+            for m2 in INSIDE[spot[-1]].finditer(cmd, start):
+                depth += {"(": 1, ")": -1, "`": -1}.get(m2.group(0), 0)
+                if not depth:
+                    break
+            else:
+                break  # never closed
+            out += [cmd[kept:m.start()], "${_}"]
+            parts.append(cmd[start:m2.start()])
+            i = kept = m2.end()
+        elif double:
+            i = m.start() + 1
+        elif spot == "'":
+            i = cmd.find("'", i) + 1
+            if not i:
+                break
+        elif spot[0] == "#":
+            out.append(cmd[kept:m.start()])
+            kept = i
+    return "".join(out) + cmd[kept:], parts
 
 
 def substitutions(cmd):
-    quote = None
-    i = 0
-    while i < len(cmd):
-        ch = cmd[i]
-        if ch == "\\" and quote != "'":
-            i += 2
-            continue
-        if ch in {"'", '"'}:
-            if quote == ch:
-                quote = None
-            elif quote is None:
-                quote = ch
-        elif ch == "#" and quote is None and (not i or cmd[i - 1] in " \t\n;&|()<>`"):
-            i = (cmd + "\n").index("\n", i)
-        elif quote != "'" and (ch == "`" or cmd.startswith("$(", i)) or quote is None and cmd.startswith(("<(", ">("), i):
-            delimiter = "`" if ch == "`" else ")"
-            start = i + (1 if ch == "`" else 2)
-            depth = 1
-            inner_quote = None
-            j = start
-            while j < len(cmd):
-                c = cmd[j]
-                if c == "\\" and inner_quote != "'":
-                    j += 2
-                    continue
-                if c in {"'", '"'} and delimiter != "`":
-                    if inner_quote == c:
-                        inner_quote = None
-                    elif inner_quote is None:
-                        inner_quote = c
-                elif inner_quote is None:
-                    if c == "(" and delimiter == ")":
-                        depth += 1
-                    elif c == delimiter:
-                        depth -= 1
-                        if not depth:
-                            yield cmd[start:j]
-                            break
-                j += 1
-            i = j
-        i += 1
+    return masked(cmd)[1]
 
 
 HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)\s*(['\"]?)([A-Za-z_][A-Za-z_0-9]*)\2")
@@ -117,25 +109,25 @@ QUERY_OPTIONS = {
 }
 
 
-def masked(cmd):
-    """(command with `${_}` in place of each substitution, the texts inside them), so that a quote or separator in one stays there."""
-    parts = list(substitutions(cmd))
-    for part in parts:
-        for opening, end in (("$(", ")"), ("<(", ")"), (">(", ")"), ("`", "`")):
-            cmd = cmd.replace(opening + part + end, "${_}")
-    return cmd, parts
+PIECE = r"""\\.|'[^']*'|""" + DOUBLE
+TOKEN = re.compile(r"""[ \t\r]+|#[^\n]*|([;&|()\n]+)|((?:""" + PIECE + r"""|[^ \t\r\n;&|()'"\\])+)|(.)""", re.S)
+
+
+def unquoted(m):
+    piece = m.group(0)
+    return piece[1:] if piece[0] == "\\" else piece[1:-1] if piece[0] == "'" else re.sub(r'\\(["\\])', r"\1", piece[1:-1])
 
 
 def tokenize(cmd):
-    """Return (tokens, ok); a separator token is kept as its own element."""
-    lexer = shlex.shlex(without_comments(cmd), posix=True, punctuation_chars=";&|()\n")
-    lexer.commenters = ""  # shlex takes a `#` inside a word for a comment and drops the line break behind one
-    lexer.whitespace = " \t\r"
-    lexer.whitespace_split = True
-    try:
-        return list(lexer), True
-    except ValueError:
-        return [], False
+    """Return (tokens, ok); a separator token is kept as its own element, comments are left out."""
+    toks = []
+    for m in TOKEN.finditer(cmd):
+        sep, word, stray = m.groups()
+        if stray:
+            return [], False  # a quote that is never closed, or a backslash at the end
+        if sep or word:
+            toks.append(sep or re.sub(PIECE, unquoted, word, flags=re.S))
+    return toks, True
 
 
 def invocations(cmd, cwd=None):
@@ -223,29 +215,23 @@ def runs_stash(cmd: str) -> bool:
 
 
 REMOTE_COPY = {"scp", "rsync"}
-UNBRACED = re.compile(r"\$[A-Za-z_][A-Za-z_0-9]*(?=:[A-Za-z])")
+UNBRACED = r"\$[A-Za-z_][A-Za-z_0-9]*(?=:[A-Za-z])"
 MARKED = re.compile(r"\$(\w+)\0(?=:([A-Za-z][^\s'\";&|()<>`]*))")  # looks ahead, so it finds a second one in the same argument
 ZSH_MODIFIERS = set("aAcefFghlPqQrstuwW")  # p and x change nothing outside history expansion
 
 
+def mark(m):
+    """The match with a mark behind each variable; the mark stays with the argument when the command is split."""
+    piece = m.group(0)
+    return piece + "\0" if piece[0] == "$" else re.sub(r"\\.|" + UNBRACED, mark, piece, flags=re.S) if piece[0] == '"' else piece
+
+
 def modifier_hits(cmd):
     """(name, rest) of each unbraced `$NAME:<letter>` that zsh changes in a git, scp or rsync argument, not in single quotes or heredoc bodies."""
+    if not re.search(UNBRACED, cmd):
+        return []
     text, parts = masked(split_heredocs(cmd)[0])
-    text = without_comments(text)
-    quote, i, marked = None, 0, ""
-    while i < len(text):
-        ch = text[i]
-        n = 2 if ch == "\\" and quote != "'" else 1
-        if ch in {"'", '"'} and quote in (None, ch):
-            quote = None if quote else ch
-        elif ch == "$" and quote != "'":
-            m = UNBRACED.match(text, i)
-            if m:
-                marked += m.group(0) + "\0"  # the mark stays with the argument when the command is split
-                i = m.end()
-                continue
-        marked += text[i:i + n]
-        i += n
+    marked = re.sub(PIECE + "|" + UNBRACED, mark, text, flags=re.S)
     return [hit for part in parts for hit in modifier_hits(part)] + [
         (name, rest.replace("\0", "")) for inv in invocations(marked) for arg in inv["args"] for name, rest in MARKED.findall(arg)
         if inv["sub"] in REMOTE_COPY or rest[0] in ZSH_MODIFIERS]
