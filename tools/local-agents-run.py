@@ -821,13 +821,18 @@ def note_dispatch(task: str) -> None:
         pass
 
 
-def ruling_check(cited: List[str]) -> str:
-    """Run the command of ruling-check.json, if there is one, on the ruling ids in `cited`; returns why the launch is refused, or "".
+def ruling_check(rulings: List[str]) -> str:
+    """Run the command of ruling-check.json, if there is one, on the ruling ids of a dispatch; returns why the launch is refused, or "".
 
     Exit 3 refuses. A check that cannot run or fails in another way is reported and stops no dispatch."""
     path = os.environ.get("RULING_CHECK_CONFIG") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "ruling-check.json")
-    ids = list(dict.fromkeys(i for text in cited for i in re.findall(r"\brul-[\w.-]*\w", str(text), re.ASCII)))
-    if not ids or not (os.environ.get("RULING_CHECK_CONFIG") or os.path.exists(path)):
+    if not rulings or not (os.environ.get("RULING_CHECK_CONFIG") or os.path.exists(path)):
+        return ""
+    ids = list(dict.fromkeys(i for i in rulings if isinstance(i, str) and re.match(r"rul-[^/\\\0]+\Z", i)))
+    other = [i for i in rulings if i not in ids]
+    if other:
+        print("ruling check: not a ruling id, left out: %s" % ", ".join(map(repr, other)), file=sys.stderr)
+    if not ids:
         return ""
     try:
         with open(path, encoding="utf-8") as f:
@@ -878,7 +883,7 @@ def cmd_run(a: argparse.Namespace) -> None:
             "cite their record ids instead (records.py add|update), then run again" % rid)
     if not getattr(a, "dry_run", False) and not getattr(a, "quotes_checked", False):  # rdispatch has checked its own rulings
         line = re.search(r"^Rulings:(.*)$", text, re.M)
-        why = ruling_check([line[1]] if line else [])
+        why = ruling_check(re.findall(r"\brul-[\w.-]*\w", line[1], re.ASCII) if line else [])
         if why:
             die(why)
     try:
@@ -2875,9 +2880,9 @@ def read_cmd(path: str, at: int = 0, n: int = 1 << 40) -> str:
     return "python3 -I -c %s %s %s %d %d" % (shlex.quote(READ_PY), shlex.quote(d), shlex.quote(name), at, n)
 
 
-def exit_status_cmd(path: str) -> str:
-    """Shell command that prints the first line of an exit-status file, if it is one and no link; `path` is already quoted."""
-    return "[ -f %s ] && [ ! -L %s ] && head -n 1 %s | grep '^local codex [^ ]* exit='" % (path, path, path)
+def exit_status_cmd(rdir: str) -> str:
+    """Shell command that prints the first line of a run's exit-status, opened without following a link; `rdir` is already quoted."""
+    return "[ -e %s/exit-status ] && python3 -I -c %s %s exit-status 0 4096 2>/dev/null | head -n 1 | grep '^local codex [^ ]* exit='" % (rdir, shlex.quote(READ_PY), rdir)
 
 
 def ssh_text(r: subprocess.CompletedProcess) -> str:
@@ -2913,7 +2918,7 @@ def probe_script(h: Cfg, specs: List[Tuple[str, str]], scan: str = "", recorded_
              '  fi',
              "  pid=$(head -n 1 \"$d/pid\" 2>/dev/null); case $pid in *[!0-9]*) pid=;; esac; alive=0",
              "  if [ -n \"$pid\" ] && ps -p \"$pid\" -o command= 2>/dev/null | grep -qF \"$d/run.sh\"; then alive=1; fi",
-             "  echo \"ALIVE $alive\"; echo \"PID $pid\"; echo \"EXIT $(" + exit_status_cmd('"$d/exit-status"') + ")\"",
+             "  echo \"ALIVE $alive\"; echo \"PID $pid\"; echo \"EXIT $(" + exit_status_cmd('"$d"') + ")\"",
              "  echo \"SIZE $(wc -c < \"$d/events.jsonl\" 2>/dev/null | tr -d ' ')\"",
              "  if [ $alive = 1 ] && [ -n \"$repo\" ]; then echo \"CHANGED $(git -C \"$d/src/$repo\" status --porcelain --ignore-submodules=dirty 2>/dev/null | wc -l | tr -d ' ')\"; fi",
              "}"]
@@ -3083,6 +3088,7 @@ def web_deps_lines(src: str) -> List[str]:
 # Plain configuration: the programs run.sh itself uses, never the host's path_prefix. writable_roots must not cover one of these folders.
 LAUNCHER_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
 START_CHECK_PY = ("import json,os,sys\n"
+                  "if os.path.realpath(sys.argv[2])!=sys.argv[2]: sys.exit('the control folder %s is not at its real path'%sys.argv[2])\n"
                   "for r in json.loads(sys.argv[1]):\n"
                   " a,b=[(p.rstrip('/')+'/').lower() for p in (r,sys.argv[2])]\n"
                   " if a.startswith(b) or b.startswith(a): sys.exit('the writable folder %s overlaps the control folder %s'%(r,sys.argv[2]))\n"
@@ -3460,7 +3466,8 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
         if "verify.sh" in gated:
             g = shlex.quote(gate_dir(h, home))
             t = shlex.quote(gate_dir(h, home) + "/" + a.task)
-            setup += ["mkdir -p %s" % g, "rm -f %s.go %s.wait %s.abort %s.verify-rc" % (t, t, t, t),
+            setup += ["python3 -I -c 'import os,sys; sys.exit(os.path.realpath(sys.argv[1])!=sys.argv[1])' %s || { echo 'the control folder is not at its real path' >&2; exit 1; }" % g,
+                      "mkdir -p %s" % g, "rm -f %s.go %s.wait %s.abort %s.verify-rc" % (t, t, t, t),
                       "mv verify.sh %s.verify.sh" % t, "chmod 0444 %s.verify.sh" % t]
         setup += ["nohup python3 -c 'import os; os.setsid(); os.execvp(\"bash\", [\"bash\", \"%s/run.sh\"])' >/dev/null 2>&1 </dev/null &" % rdir,
                   "echo $! > pid", "echo PID $!"]

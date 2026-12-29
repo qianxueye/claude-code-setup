@@ -1449,7 +1449,7 @@ class CodexProvider(Provider):
         d, g = shlex.quote(h["rdir"]), shlex.quote(h["gate"])
         script = "\n".join([
             "[ -d %s ] || echo MISSING" % d,
-            "echo \"EXIT $(%s)\"" % self.cl.exit_status_cmd(d + "/exit-status"),
+            "echo \"EXIT $(%s)\"" % self.cl.exit_status_cmd(d),
             "if kill -0 %d 2>/dev/null; then echo ALIVE 1; else echo ALIVE 0; fi" % int(h["pid"]),
             "[ -e %s.wait ] && echo WAIT" % g,
             "[ -e %s.go ] && echo GO" % g,
