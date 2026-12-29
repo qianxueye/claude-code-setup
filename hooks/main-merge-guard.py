@@ -52,20 +52,22 @@ class Unclosed(ValueError):
 
 
 def unreadable_segments(line):
-    """Yield the words of a line whose quotes do not close. A git command gets an option nobody knows, so that it is judged strictly."""
+    """Yield what a line whose quotes do not close may do: its folder, its variables and its merges count as unknown."""
     for part in re.split(r"[;&|()]+", re.sub(r"[\"'\\]", "", line)):
         words = part.split()
-        while words and words[0] in LEADING:
-            words.pop(0)
-        if words:
-            yield words + ["--unreadable"] if any(os.path.basename(w) in GIT_COMMANDS for w in words) else words
+        if {"cd", "pushd", "popd"} & set(words):
+            yield ["cd", "$()"]
+        yield from ([m[1] + "=$()"] for m in map(ASSIGN.match, words) if m)
+        git = next((n for n, w in enumerate(words) if os.path.basename(w) in GIT_COMMANDS), len(words))
+        yield from (["git", "-C", "$()", sub, "--unreadable"] for sub in ("merge", "pull") if sub in words[git:])
 
 
 # a heredoc opener: the dash, then the end word, any part of which may be quoted
 HEREDOC = re.compile(r"""<<(-?)[ \t]*((?:'[^'\n]*'|"[^"\n]*"|\\.|[^\s;&|()<>'"\\])+)""")
+ANSI_QUOTE = re.compile(r"\$'((?:[^'\\]|\\.)*)'", re.S)
 MARK_RE = re.compile(r"\x00(\d+)\x00")
 REDIRECTION = re.compile(r"&>>?|<<<|<>|>>|>\||[<>]&|[<>]")
-DESCRIPTOR = re.compile(r"(?:[0-9]+|\{\w+\})(?=[<>])")  # before < or > only: in 1&>x the 1 is a word
+DESCRIPTOR = re.compile(r"(?:[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})(?=[<>])")  # before < or > only: in 1&>x the 1 is a word
 
 
 class Context:
@@ -156,6 +158,14 @@ def clean(command, body=False):
             else:
                 top.add(" \x02 " + processed + " \x02 ", True)
             i = arith_end
+        elif c == "$" and top.kind not in ('"', "body") and command[i + 1 : i + 2] in ("'", '"'):
+            quote = ANSI_QUOTE.match(command, i)
+            if quote:
+                text = quote[1].encode("latin-1", "backslashreplace").decode("unicode_escape", "replace")
+                top.add(shlex.quote(re.sub(r"[\x00-\x02]", "", text)))
+            elif command[i + 1] == "'":
+                raise Unclosed(stack[1].at if len(stack) > 1 else i)
+            i = quote.end() if quote else i + 1
         elif command.startswith("$(", i) and not (top.kind == "body" and command.startswith("$((", i)):
             substitution("$(")
             i += 2
@@ -347,7 +357,7 @@ FLAGS = {"--ff-only", "--ff", "--no-ff", "--quiet", "--verbose", "--edit", "--no
 FLAGS_OF = {
     "merge": FLAGS | {"--abort", "--continue", "--quit"},
     "pull": FLAGS | {"-r", "--rebase", "--no-rebase", "--tags", "--no-tags", "--prune", "--all", "--force",
-                     "--keep", "--unshallow", "--update-shallow", "--ipv4", "--ipv6",
+                     "--dry-run", "--no-dry-run", "--keep", "--unshallow", "--update-shallow", "--ipv4", "--ipv6",
                      "--show-forced-updates", "--no-show-forced-updates", "--set-upstream", "--recurse-submodules",
                      "--no-recurse-submodules"},
 }
@@ -391,6 +401,12 @@ def words_of(args):
 def spelled(args, *names):
     """True when args may hold one of these options: a long one in full or shortened, a letter alone or joined to others."""
     return any(len(a) > 3 and n.startswith(a) if n.startswith("--") else re.match(r"-\w*" + n, a) for a in args for n in names)
+
+
+def dry_run(sub, args):
+    """True when this fetch or pull surely changes nothing."""
+    parsed = exact("pull", args) if sub in ("fetch", "pull") else None
+    return bool(parsed) and "--dry-run" in [n for n, _ in parsed[0]] and not any(a.startswith("--no-d") for a in args)
 
 
 def is_control(options, ops):
@@ -439,6 +455,8 @@ class Resolver:
     def note(self, repo, sub, args):
         """Record what an earlier git command of the same shell command does to refs."""
         ops = operands(sub, args)
+        if dry_run(sub, args):
+            return
         if sub in ("fetch", "pull"):
             self.moved = True
             dry = spelled(args, "--dry-run")
@@ -567,6 +585,8 @@ class Resolver:
 
     def kind(self, repo, sub, args):
         """Kind of everything a merge or pull brings in."""
+        if dry_run(sub, args):
+            return TOPIC
         parsed = exact(sub, args)
         if parsed is None and sub == "pull":
             return UNKNOWN
@@ -793,6 +813,8 @@ def unknown_blocks(sub, args, names):
     parsed = exact(sub, args)
     if parsed is None:
         return True
+    if dry_run(sub, args):
+        return False
     options, ops = parsed
     if is_control(options, ops) or ff_only(options) or (sub == "pull" and rebases_with(rebase_option(options) or "")):
         return False
@@ -837,7 +859,7 @@ def check(command, cwd):
         if not parsed:
             continue
         cdir, sub, args = parsed
-        base = target_base(sub, (exact(sub, args) or (None, words_of(args)))[1], names) if sub in ("merge", "pull") else None
+        base = target_base(sub, (exact(sub, args) or (None, words_of(args)))[1], names) if sub in ("merge", "pull") and not dry_run(sub, args) else None
         repo, repo_unknown = (cur, unknown) if cdir is None else folder(cdir, cur, unknown, variables, True)
         if repo_unknown:
             if sub in ("merge", "pull") and unknown_blocks(sub, args, names):
