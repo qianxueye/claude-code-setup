@@ -2881,9 +2881,16 @@ def read_cmd(path: str, at: int = 0, n: int = 1 << 40) -> str:
     return "python3 -I -c %s %s %s %d %d" % (shlex.quote(READ_PY), shlex.quote(d), shlex.quote(name), at, n)
 
 
-def exit_status_cmd(rdir: str) -> str:
-    """Shell command that prints the first line of a run's exit-status, opened without following a link; `rdir` is already quoted."""
-    return "[ -e %s/exit-status ] && python3 -I -c %s %s exit-status 0 4096 2>/dev/null | head -n 1 | grep '^local codex [^ ]* exit='" % (rdir, shlex.quote(READ_PY), rdir)
+# Adds each run's exit line behind its RUN line. It starts reading when all RUN lines are there, so after every check for a live process:
+# read before that check, a run that ends in between would look like one that died without a result.
+EXIT_LINES = "python3 -I -c " + shlex.quote(PLAIN_PY + (
+    "import re,sys\n"
+    "for x in sys.stdin.buffer.read().splitlines():\n"
+    " sys.stdout.buffer.write(x+b'\\n')\n"
+    " if x[:4]!=b'RUN ': continue\n"
+    " try: b=plain(x[4:],'exit-status').read(4096)\n"
+    " except OSError: b=b''\n"
+    " m=re.match(rb'local codex [^ \\n]* exit=[^\\n]*',b); sys.stdout.buffer.write(b'EXIT '+(m[0] if m else b'')+b'\\n')\n"))
 
 
 def ssh_text(r: subprocess.CompletedProcess) -> str:
@@ -2919,15 +2926,16 @@ def probe_script(h: Cfg, specs: List[Tuple[str, str]], scan: str = "", recorded_
              '  fi',
              "  pid=$(head -n 1 \"$d/pid\" 2>/dev/null); case $pid in *[!0-9]*) pid=;; esac; alive=0",
              "  if [ -n \"$pid\" ] && ps -p \"$pid\" -o command= 2>/dev/null | grep -qF \"$d/run.sh\"; then alive=1; fi",
-             "  echo \"ALIVE $alive\"; echo \"PID $pid\"; echo \"EXIT $(" + exit_status_cmd('"$d"') + ")\"",
+             "  echo \"ALIVE $alive\"; echo \"PID $pid\"",
              "  echo \"SIZE $(wc -c < \"$d/events.jsonl\" 2>/dev/null | tr -d ' ')\"",
              "  if [ $alive = 1 ] && [ -n \"$repo\" ]; then echo \"CHANGED $(git -C \"$d/src/$repo\" status --porcelain --ignore-submodules=dirty 2>/dev/null | wc -l | tr -d ' ')\"; fi",
-             "}"]
+             "}", "{ :"]
     for d, repo in specs:
         pid = (recorded_pids or {}).get(d)
         lines.append("probe %s %s %s" % (shlex.quote(d), shlex.quote(repo), str(pid) if type(pid) is int and pid > 0 else "''"))
     if scan:
-        lines.append("for d in %s; do [ -f \"$d/pid\" ] || continue; probe \"${d%%/}\" '' | sed -n '1,4p'; done" % scan)
+        lines.append("for d in %s; do [ -f \"$d/pid\" ] || continue; probe \"${d%%/}\" '' | sed -n '1,3p'; done" % scan)
+    lines.append("} | %s; [ \"${PIPESTATUS[1]}\" = 0 ] || exit 1" % EXIT_LINES)
     lines.append("echo PS")
     lines.append("ps -axww -o pid=,ppid=,etime=,command= 2>/dev/null | grep -E 'codex +exec ' | grep -v grep")
     lines.append("exit 0")
