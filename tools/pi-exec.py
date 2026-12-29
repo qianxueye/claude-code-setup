@@ -5,6 +5,7 @@ Writes stay in the Codex writable roots plus /tmp and $TMPDIR and no ~/.<name>/a
 local proxy adds it to pi's requests. pi exits 0 in JSON mode even when the request failed, so the last assistant message decides. See README "pi 节点".
 """
 import argparse
+import contextlib
 import hmac
 import http.client
 import http.server
@@ -55,12 +56,16 @@ def sbpl(s: str) -> str:
     return '"%s"' % s.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def profile(roots, keydir: str, home: str) -> str:
-    """Seatbelt profile: everything allowed except writes outside the roots, any access to the key directory and reads of any provider key."""
+def profile(roots, gitdir: str, keydir: str, home: str) -> str:
+    """Seatbelt profile: everything allowed except writes outside the roots or in `gitdir`, any access to the key directory and reads of any provider key.
+
+    No folder on the way to a root or to `gitdir` can be moved or replaced: a later run would write where a link put there leads, and git outside the sandbox obeys `gitdir`."""
+    fixed = sorted({p[:i] for p in roots + [gitdir] for i in range(1, len(p) + 1) if (p + "/")[i] == "/"})
     allow = ["(subpath %s)" % sbpl(r) for r in roots]
     allow += ['(literal "/dev/null")', '(literal "/dev/zero")', '(literal "/dev/tty")', '(regex #"^/dev/fd/")', '(regex #"^/dev/ttys[0-9]+$")']
     keys = '(regex #"^%s/\\.[^/]+/api_key$")' % re.sub(r'([.^$|?*+()\[\]{}\\"])', r"\\\1", home)
     return "\n".join(["(version 1)", "(allow default)", "(deny file-write*)", "(allow file-write* %s)" % " ".join(allow),
+                      "(deny file-write* (subpath %s) %s)" % (sbpl(gitdir), " ".join("(literal %s)" % sbpl(p) for p in fixed)),
                       "(deny file-read* file-write* (subpath %s))" % sbpl(keydir), "(deny file-read* %s)" % keys]) + "\n"
 
 
@@ -155,7 +160,7 @@ def start_proxy(upstream: str, key: str, token: str, log):
 
 
 def git(cwd: str, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", cwd] + list(args), capture_output=True, timeout=300)
+    return subprocess.run(["/usr/bin/git", "-C", cwd] + list(args), capture_output=True, timeout=300)
 
 
 def main() -> int:
@@ -209,7 +214,7 @@ def main() -> int:
     elif has_models:
         shutil.copyfile(models, os.path.join(agent_dir, "models.json"))
     effort = a.cfg.get("model_reasoning_effort", "high").strip("'\"")
-    cmd = ["/usr/bin/sandbox-exec", "-p", profile(roots, os.path.realpath(os.path.dirname(keyfile)), os.path.realpath(os.path.expanduser("~"))), pi,
+    cmd = ["/usr/bin/sandbox-exec", "-p", profile(roots, os.path.realpath(a.cwd) + "/.git", os.path.realpath(os.path.dirname(keyfile)), os.path.realpath(os.path.expanduser("~"))), pi,
            "--mode", "json", "--no-session", "--provider", provider, "--model", model, "--thinking", THINKING.get(effort, effort)]
     standing = os.path.expanduser("~/.codex/AGENTS.md")  # the Codex hosts' standing run rules apply to pi runs too
     if os.path.isfile(standing):
@@ -217,6 +222,8 @@ def main() -> int:
     cmd.append("Carry out the task given above.")
     env = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}  # pi's bash tool hands its whole environment to every command
     env.update(PI_CODING_AGENT_DIR=agent_dir, PI_SKIP_VERSION_CHECK="1")
+    if "shell_environment_policy.set.PATH" in a.cfg:  # as for Codex: this PATH is for commands in the sandbox, this script keeps its own
+        env["PATH"] = json.loads(a.cfg["shell_environment_policy.set.PATH"])
     prompt = sys.stdin.buffer.read()
     head = git(a.cwd, "rev-parse", "HEAD").stdout.decode().strip()
 
@@ -229,6 +236,7 @@ def main() -> int:
 
     emit({"type": "thread.started", "thread_id": "pi-" + uuid.uuid4().hex})
     emit({"type": "turn.started"})
+    rawlog = open(os.path.join(rdir, "pi-events.jsonl"), "w", encoding="utf-8")  # before pi can put a link there
     proc = subprocess.Popen(cmd, cwd=a.cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def pump_stderr() -> None:
@@ -246,7 +254,7 @@ def main() -> int:
 
     tot = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "reasoning_output_tokens": 0}
     cost, n, last, started = 0.0, 0, None, {}
-    with open(os.path.join(rdir, "pi-events.jsonl"), "w", encoding="utf-8") as rawlog:
+    with rawlog:
         for raw in proc.stdout:
             line = scrub(raw.decode("utf-8", "replace"))
             rawlog.write(line)
@@ -291,7 +299,9 @@ def main() -> int:
     final = ""
     if last:
         final = "".join(c.get("text", "") for c in last.get("content") or [] if c.get("type") == "text")
-    with open(a.last, "w", encoding="utf-8") as f:
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(a.last)
+    with open(a.last, "x", encoding="utf-8") as f:  # a new file: never through a link the run left
         f.write(scrub(final))
     reason = ""
     if rc:
@@ -302,7 +312,7 @@ def main() -> int:
         rc, reason = 1, "pi: %s: %s" % (last["stopReason"], last.get("errorMessage") or "no message")
     if head and key:
         git(a.cwd, "add", "-N", ".")
-        if key.encode() in git(a.cwd, "diff", "--binary", head).stdout:
+        if key.encode() in git(a.cwd, "diff", "--binary", head, "--ignore-submodules=dirty").stdout:
             git(a.cwd, "reset", "-q", "--hard", head)
             git(a.cwd, "clean", "-qfd")
             rc, reason = 3, "the %s key appeared in the checkout; the checkout was reset" % provider
