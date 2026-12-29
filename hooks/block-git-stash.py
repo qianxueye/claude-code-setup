@@ -204,7 +204,7 @@ def runs_stash(cmd: str) -> bool:
 
 REMOTE_COPY = {"scp", "rsync"}
 UNBRACED = re.compile(r"\$[A-Za-z_][A-Za-z_0-9]*(?=:[A-Za-z])")
-MARKED = re.compile(r"\$(\w+)\0:([A-Za-z][^\s'\";&|()<>`]*)")
+MARKED = re.compile(r"\$(\w+)\0(?=:([A-Za-z][^\s'\";&|()<>`]*))")  # looks ahead, so it finds a second one in the same argument
 ZSH_MODIFIERS = set("aAcefFghlPqQrstuwW")  # p and x change nothing outside history expansion
 
 
@@ -225,7 +225,7 @@ def modifier_hits(cmd):
                 continue
         marked += text[i:i + n]
         i += n
-    return [(name, rest) for inv in invocations(marked) for arg in inv["args"] for name, rest in MARKED.findall(arg)
+    return [(name, rest.replace("\0", "")) for inv in invocations(marked) for arg in inv["args"] for name, rest in MARKED.findall(arg)
             if inv["sub"] in REMOTE_COPY or rest[0] in ZSH_MODIFIERS]
 
 

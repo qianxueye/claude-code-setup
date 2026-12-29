@@ -3854,8 +3854,9 @@ def refresh_hosts() -> None:
             ent = cache["hosts"].setdefault(name, {"runs": {}, "other": []})
             ent["attempt_at"] = now
             mine = runs.get(name, [])
-            specs = [(m["remote_dir"], m.get("repo_dir") or "") for m in mine
-                     if not same_run_ended(ent["runs"].get(m["remote_dir"]) or {}, m.get("pid"))]
+            # Live beside an exit line: it ended after its live check, so its last events are still to be read.
+            specs = [(m["remote_dir"], m.get("repo_dir") or "") for m in mine for seen in [ent["runs"].get(m["remote_dir"]) or {}]
+                     if seen.get("alive") or not same_run_ended(seen, m.get("pid"))]
             pids = {m["remote_dir"]: m.get("pid") for m in mine}
             r = ssh_run(h, "bash -s", probe_script(h, specs, recorded_pids=pids).encode(), timeout=20)
             if r.returncode:
@@ -3867,8 +3868,6 @@ def refresh_hosts() -> None:
             ent.update(ok=True, error="", checked_at=now, other=foreign_codex(info["ps"], work))
             for d, st in info["runs"].items():
                 previous = ent["runs"].get(d) or {}
-                if st["alive"]:
-                    st["exit"] = ""  # ended after its live check: the next poll reads the end together with the last events
                 # A run dispatched without --wait has no process left to report its end; the first poll that sees it does.
                 if st["exit"] and not same_run_ended(previous, st["pid"]):
                     for m in mine:
