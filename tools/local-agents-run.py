@@ -821,6 +821,35 @@ def note_dispatch(task: str) -> None:
         pass
 
 
+def ruling_check(rulings: List[str]) -> str:
+    """Run the command of ruling-check.json, if there is one, on the ruling ids of a dispatch; returns why the launch is refused, or "".
+
+    Exit 3 refuses. A check that cannot run or fails in another way is reported and stops no dispatch."""
+    path = os.environ.get("RULING_CHECK_CONFIG") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "ruling-check.json")
+    if not rulings or not (os.environ.get("RULING_CHECK_CONFIG") or os.path.exists(path)):
+        return ""
+    ids = list(dict.fromkeys(i for i in rulings if isinstance(i, str) and re.match(r"rul-[^/\\\0]+\Z", i)))
+    other = [i for i in rulings if i not in ids]
+    if other:
+        print("ruling check: not a ruling id, left out: %s" % ", ".join(map(repr, other)), file=sys.stderr)
+    if not ids:
+        return ""
+    try:
+        with open(path, encoding="utf-8") as f:
+            conf = json.load(f)
+        if not isinstance(conf["cmd"], list) or not conf["cmd"]:
+            raise ValueError("cmd in %s names no program" % path)
+        code = subprocess.run([os.path.expanduser(x) for x in conf["cmd"]] + ids, stdout=2, timeout=conf["timeout_s"] * len(ids) + 60).returncode
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
+        print("ruling check failed, dispatch goes on: %s" % e, file=sys.stderr)
+        return ""
+    if code == 3:
+        return "answer the findings of the ruling check, then run the same command again"
+    if code:
+        print("ruling check failed, dispatch goes on: exit %d" % code, file=sys.stderr)
+    return ""
+
+
 def cmd_run(a: argparse.Namespace) -> None:
     cfg, tdir, tfile = task_paths(a.repo, a.task)
     quota_gate(a)
@@ -852,6 +881,11 @@ def cmd_run(a: argparse.Namespace) -> None:
     if not getattr(a, "quotes_checked", False) and ("「" in text or "」" in text):  # rdispatch checks only its own text: context slices may quote UI labels
         die("%s quotes text in 「」: rulings, copy and acceptance belong in the records store; "
             "cite their record ids instead (records.py add|update), then run again" % rid)
+    if not getattr(a, "dry_run", False) and not getattr(a, "quotes_checked", False):  # rdispatch has checked its own rulings
+        line = re.search(r"^Rulings:(.*)$", text, re.M)
+        why = ruling_check(re.findall(r"\brul-[\w.-]*\w", line[1], re.ASCII) if line else [])
+        if why:
+            die(why)
     try:
         with open(tfile, encoding="utf-8") as f:
             disk: Optional[str] = f.read()
@@ -1624,6 +1658,7 @@ for p; do
     [[ $p =~ ^[0-9]+$ && $p != {pid} ]] || exit 1
 done
 rm -rf {quoted}
+if {AT_REAL_PATH} {shlex.quote(gate_dir(h, info["home"]))}; then rm -rf {shlex.quote(database_dir(h, info["home"], task))}; fi
 """
         result = ssh_run(h, "bash -s", cmd.encode(), timeout=60)
         if result.returncode:
@@ -2821,6 +2856,36 @@ def ssh_run(h: Cfg, remote_cmd: str, stdin: Optional[bytes] = None, timeout: int
         return subprocess.CompletedProcess(args, 127, b"", str(e).encode())
 
 
+# A run writes its own folder: a link it leaves there would hand over another file of the node user, so no reader follows one.
+PLAIN_PY = ("import errno,os,stat\n"
+            "REFUSED=(errno.ELOOP,errno.ENOTDIR,errno.ENXIO,errno.EOPNOTSUPP)\n"
+            "def plain(d,n):\n"
+            " f=os.open(d,os.O_RDONLY)\n"
+            " for x in n.split('/'): g=os.open(x,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=f); os.close(f); f=g\n"
+            " if not stat.S_ISREG(os.fstat(f).st_mode): raise OSError(errno.ELOOP,'not a plain file')\n"
+            " return os.fdopen(f,'rb')\n")
+READ_REFUSED = 3  # exit code of READ_PY for a link or anything else that is no plain file
+READ_PY = PLAIN_PY + ("import sys\n"
+                      "try: f=plain(sys.argv[1],sys.argv[2])\n"
+                      "except OSError as e: print(e.strerror,file=sys.stderr); sys.exit(3 if e.errno in REFUSED else 1)\n"
+                      "at,n=int(sys.argv[3]),int(sys.argv[4])\n"
+                      "f.seek(max(0,os.fstat(f.fileno()).st_size+at) if at<0 else at)\n"
+                      "while n:\n"
+                      " b=f.read(min(n,1<<20)); n-=len(b); sys.stdout.buffer.write(b)\n"
+                      " if not b: break\n")
+
+
+def read_cmd(path: str, at: int = 0, n: int = 1 << 40) -> str:
+    """Node command that prints up to n bytes of a file directly in a run folder, from byte `at` (negative: from the end)."""
+    d, name = os.path.split(path)
+    return "python3 -I -c %s %s %s %d %d" % (shlex.quote(READ_PY), shlex.quote(d), shlex.quote(name), at, n)
+
+
+def exit_status_cmd(rdir: str) -> str:
+    """Shell command that prints the first line of a run's exit-status, opened without following a link; `rdir` is already quoted."""
+    return "[ -e %s/exit-status ] && python3 -I -c %s %s exit-status 0 4096 2>/dev/null | head -n 1 | grep '^local codex [^ ]* exit='" % (rdir, shlex.quote(READ_PY), rdir)
+
+
 def ssh_text(r: subprocess.CompletedProcess) -> str:
     return r.stdout.decode("utf-8", "replace") if isinstance(r.stdout, bytes) else str(r.stdout or "")
 
@@ -2854,7 +2919,7 @@ def probe_script(h: Cfg, specs: List[Tuple[str, str]], scan: str = "", recorded_
              '  fi',
              "  pid=$(head -n 1 \"$d/pid\" 2>/dev/null); case $pid in *[!0-9]*) pid=;; esac; alive=0",
              "  if [ -n \"$pid\" ] && ps -p \"$pid\" -o command= 2>/dev/null | grep -qF \"$d/run.sh\"; then alive=1; fi",
-             "  echo \"ALIVE $alive\"; echo \"PID $pid\"; echo \"EXIT $(head -1 \"$d/exit-status\" 2>/dev/null)\"",
+             "  echo \"ALIVE $alive\"; echo \"PID $pid\"; echo \"EXIT $(" + exit_status_cmd('"$d"') + ")\"",
              "  echo \"SIZE $(wc -c < \"$d/events.jsonl\" 2>/dev/null | tr -d ' ')\"",
              "  if [ $alive = 1 ] && [ -n \"$repo\" ]; then echo \"CHANGED $(git -C \"$d/src/$repo\" status --porcelain --ignore-submodules=dirty 2>/dev/null | wc -l | tr -d ' ')\"; fi",
              "}"]
@@ -2980,7 +3045,7 @@ def webapp_env_lines(task: str, src: str) -> List[str]:
               % (task, WEB_SYNC_FAIL_EXIT, src.replace("%", "%%")))
     return [
         'envfail() { echo "local-agents-run: environment setup failed ($1); Codex was not started; see $D/sync.log" >> "$D/stderr.log"; '
-        'pg_ctl -D "$D/pg" -m fast stop >/dev/null 2>&1; : > "$D/events.jsonl"; ' + status + "; exit %d; }" % WEB_SYNC_FAIL_EXIT,
+        'drop_database; : > "$D/events.jsonl"; ' + status + "; exit %d; }" % WEB_SYNC_FAIL_EXIT,
         'NC="$HOME/node-check"',
         'export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8  # postmaster refuses to start with LC_ALL unset on a zh_CN node',
         'MORE="$NC/tools/uvenv/bin:/opt/homebrew/bin:/opt/homebrew/opt/postgresql@16/bin"; export PATH="$MORE:$PATH"',
@@ -2992,7 +3057,10 @@ def webapp_env_lines(task: str, src: str) -> List[str]:
         '%s >>"$D/sync.log" 2>&1 || envfail "uv sync rc=$?"' % WEB_PY_SYNC,
         'TOOLS=%s:"$MORE:$TOOLS"' % shlex.quote(src + "/.venv/bin"),
         # The repository refuses to start PostgreSQL inside the Codex sandbox, so the server runs here and tests get its DSN.
-        '[ -d "$D/pg" ] || initdb -D "$D/pg" -U codex --auth=trust -E UTF8 >>"$D/sync.log" 2>&1 || envfail "initdb"',
+        # The server runs outside the sandbox and obeys a superuser and its own folder, so the run gets a role without those rights and cannot write $PG.
+        'rm -rf "$PG"; mkdir -p "${PG%/*}"; { initdb -D "$PG" -U codex --auth=trust -E UTF8 && postgres --single -D "$PG" postgres '
+        '<<< "CREATE ROLE app_test LOGIN CREATEDB CREATEROLE" && echo "host all app_test 127.0.0.1/32 trust" > "$PG/pg_hba.conf"; } '
+        '>>"$D/sync.log" 2>&1 || envfail "initdb"',
         # Hash start, then probe upward inside the range; a lost bind race retries the next port (3 starts at most).
         'off=$(( $(cksum <<< %s | cut -d" " -f1) %% %d )); n=0; starts=0; port=""' % (shlex.quote(task), PG_PORT_SPAN),
         'while [ -z "$port" ]; do\n'
@@ -3001,11 +3069,11 @@ def webapp_env_lines(task: str, src: str) -> List[str]:
         '  nc -z 127.0.0.1 $p >/dev/null 2>&1 && continue\n'
         '  [ $starts -ge 3 ] && envfail "pg_ctl start failed 3 times (last port $p)"\n'
         '  starts=$((starts + 1))\n'
-        '  if pg_ctl -D "$D/pg" -w -t 30 -l "$D/pg.log" -o "-p $p -h 127.0.0.1 -k \'\' -c fsync=off -c full_page_writes=off '
+        '  if pg_ctl -D "$PG" -w -t 30 -l "$D/pg.log" -o "-p $p -h 127.0.0.1 -k \'\' -c fsync=off -c full_page_writes=off '
         '-c synchronous_commit=off -c max_connections=200" start >>"$D/sync.log" 2>&1; then port=$p; fi\n'
         'done' % (PG_PORT_SPAN, PG_PORT_BASE, PG_PORT_BASE + PG_PORT_SPAN - 1, PG_PORT_BASE, PG_PORT_SPAN),
-        'createdb -h 127.0.0.1 -p $port -U codex app_test >>"$D/sync.log" 2>&1 || envfail "createdb"',
-        'export TEST_PG_DSN="postgresql+asyncpg://codex@127.0.0.1:$port/app_test"',
+        'createdb -h 127.0.0.1 -p $port -U app_test app_test >>"$D/sync.log" 2>&1 || envfail "createdb"',
+        'export TEST_PG_DSN="postgresql+asyncpg://app_test@127.0.0.1:$port/app_test"',
     ]
 
 
@@ -3020,8 +3088,12 @@ def web_deps_lines(src: str) -> List[str]:
 
 # Plain configuration: the programs run.sh itself uses, never the host's path_prefix. writable_roots must not cover one of these folders.
 LAUNCHER_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+AT_REAL_PATH = "python3 -I -c 'import os,sys; sys.exit(os.path.realpath(sys.argv[1])!=sys.argv[1])'"  # shell command, takes a path
 START_CHECK_PY = ("import json,os,sys\n"
+                  "if os.path.realpath(sys.argv[2])!=sys.argv[2]: sys.exit('the control folder %s is not at its real path'%sys.argv[2])\n"
                   "for r in json.loads(sys.argv[1]):\n"
+                  " a,b=[(p.rstrip('/')+'/').lower() for p in (r,sys.argv[2])]\n"
+                  " if a.startswith(b) or b.startswith(a): sys.exit('the writable folder %s overlaps the control folder %s'%(r,sys.argv[2]))\n"
                   " if os.path.realpath(r)==r and not os.path.lexists(r): os.makedirs(r,exist_ok=True)\n"
                   " if os.path.realpath(r)!=r or not os.path.isdir(r): sys.exit('the writable folder %s is not a folder at its real path'%r)\n")
 VERIFY_TIMEOUT_PY = ("import os,signal,subprocess,sys\n"
@@ -3033,6 +3105,11 @@ VERIFY_TIMEOUT_PY = ("import os,signal,subprocess,sys\n"
 def gate_dir(h: Cfg, home: str) -> str:
     """Control files of a gated verify; under work_root, which is not a sandbox writable root (only the run dir is)."""
     return remote_path(h["work_root"], home).rstrip("/") + "/.rdispatch"
+
+
+def database_dir(h: Cfg, home: str, task: str) -> str:
+    """Data folder of a run's PostgreSQL server, out of the run's reach like the control files beside it."""
+    return "%s/%s.pg" % (gate_dir(h, home), task)
 
 
 def verify_gate_lines(h: Cfg, a: argparse.Namespace, home: str, src: str) -> List[str]:
@@ -3075,14 +3152,16 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     L.append("unset %s" % " ".join(CHILD_ENV_KEYS))  # never a node env's or an ssh-forwarded run id, parent or labels
     if child_env:  # parent = the dispatch run on this machine; the node's collector names the child run itself
         L.append("export " + " ".join("%s=%s" % (k, shlex.quote(v)) for k, v in sorted(child_env.items())))
+    if webapp:  # PG is empty until the start check has passed: without a checked path nothing is stopped or deleted
+        L += ["PG=", 'drop_database() { if [ -n "$PG" ]; then pg_ctl -D "$PG" -m fast stop >/dev/null 2>&1; rm -rf "$PG"; fi; }']
     # An earlier run may have left a link in place of a writable folder or on the way to it; this run would write where it leads.
-    check = "%s %s" % (shlex.quote(START_CHECK_PY), shlex.quote(json.dumps([os.path.normpath(r) for r in roots])))
+    check = "%s %s %s" % (shlex.quote(START_CHECK_PY), shlex.quote(json.dumps([os.path.normpath(r) for r in roots])), shlex.quote(os.path.normpath(gate_dir(h, home))))
     L += ["mkdir -p \"$D/tmp\"", "cd %s" % shlex.quote(src),
           'if ! bad=$(python3 -I -c %s 2>&1); then' % check,
           '  echo "local-agents-run: $(tail -n 1 <<< "$bad"); nothing was started" > "$D/stderr.log"; : > "$D/events.jsonl"; rc=%d' % WEB_SYNC_FAIL_EXIT, "else"]
     web = webapp and bool(getattr(a, "web", False))
     if webapp:
-        L += webapp_env_lines(a.task, src)
+        L += ["PG=" + shlex.quote(database_dir(h, home, a.task))] + webapp_env_lines(a.task, src)
     if web:
         L += web_deps_lines(src)
     L.append("python3 %s --events \"$D/events.jsonl\" --stall-sec %d -- %s exec --json -C %s -m %s -s workspace-write "
@@ -3096,7 +3175,7 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     if getattr(a, "verify_file", None):
         L += verify_gate_lines(h, a, home, src)
     if webapp:
-        L.append('pg_ctl -D "$D/pg" -m fast stop >/dev/null 2>&1')
+        L.append("drop_database")
     L += ["dirty=$(git -C %s status --short --ignore-submodules=dirty | wc -l | tr -d ' ')" % shlex.quote(src),
           "rm -rf \"$D/exit-status\"; echo \"local codex %s exit=$rc wt=%s dirty=$dirty end=$(date +%%s)\" > \"$D/exit-status\"" % (a.task, src)]
     # One group that ends the script: bash reads all of it before it runs any of it, so the run cannot add or change a line.
@@ -3389,7 +3468,8 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
         if "verify.sh" in gated:
             g = shlex.quote(gate_dir(h, home))
             t = shlex.quote(gate_dir(h, home) + "/" + a.task)
-            setup += ["mkdir -p %s" % g, "rm -f %s.go %s.wait %s.abort %s.verify-rc" % (t, t, t, t),
+            setup += [AT_REAL_PATH + " %s || { echo 'the control folder is not at its real path' >&2; exit 1; }" % g,
+                      "mkdir -p %s" % g, "rm -f %s.go %s.wait %s.abort %s.verify-rc" % (t, t, t, t),
                       "mv verify.sh %s.verify.sh" % t, "chmod 0444 %s.verify.sh" % t]
         setup += ["nohup python3 -c 'import os; os.setsid(); os.execvp(\"bash\", [\"bash\", \"%s/run.sh\"])' >/dev/null 2>&1 </dev/null &" % rdir,
                   "echo $! > pid", "echo PID $!"]
@@ -3449,9 +3529,11 @@ def require_stall_watch_text(body: str) -> None:
 
 
 def fetch_remote(h: Cfg, path: str, dest: str, required: bool = True) -> bool:
-    r = ssh_run(h, "cat %s" % shlex.quote(path), timeout=300)
+    r = ssh_run(h, read_cmd(path), timeout=300)
     if r.returncode:
-        if required:
+        if r.returncode == READ_REFUSED:  # another try would end the same way
+            print("warn: %s on %s was not read: %s" % (path, h["ssh"], ssh_err(r)), file=sys.stderr)
+        elif required:
             die("cannot fetch %s from %s (%s); next: retry report" % (path, h["ssh"], ssh_err(r)))
         return False
     tmp = dest + ".tmp"
@@ -3799,7 +3881,7 @@ def mirror_events(h: Cfg, host: str, rdir: str, size: int) -> None:
         have = 0
     if have == size:
         return
-    r = ssh_run(h, "tail -c +%d %s | head -c 8388608" % (have + 1, shlex.quote(rdir + "/events.jsonl")), timeout=30)
+    r = ssh_run(h, read_cmd(rdir + "/events.jsonl", have, 8388608), timeout=30)
     if r.returncode == 0 and r.stdout:
         with open(path, "ab") as f:
             f.write(r.stdout)

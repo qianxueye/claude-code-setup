@@ -14,7 +14,7 @@ import pytest
 
 SRC = Path(__file__).with_name("local-agents-run.py")
 FAKE_SSH = '''#!/usr/bin/python3
-import json, os, sys
+import json, os, shlex, sys
 d = os.environ["FAKE_SSH_DIR"]
 args = sys.argv[1:]
 cmd = args[-1]
@@ -33,15 +33,12 @@ if cmd == "bash -s":
         out("probe.out")
     else:
         sys.stdout.write("PID 4242\\n")
-elif cmd.startswith("tail -c +"):
-    p = os.path.join(d, "files", "events.jsonl")
-    skip = int(cmd.split("+")[1].split()[0]) - 1
-    sys.stdout.buffer.write(open(p, "rb").read()[skip:] if os.path.exists(p) else b"")
-elif cmd.startswith("cat "):
-    p = os.path.join(d, "files", os.path.basename(cmd.split()[-1].strip("'")))
+elif cmd.startswith("python3 -I -c "):
+    name, skip = shlex.split(cmd)[-3:-1]
+    p = os.path.join(d, "files", name)
     if not os.path.exists(p):
         sys.exit(1)
-    sys.stdout.buffer.write(open(p, "rb").read())
+    sys.stdout.buffer.write(open(p, "rb").read()[int(skip):])
 elif "git diff --binary" in cmd:
     out("node.patch")
 '''
@@ -515,8 +512,8 @@ def test_webapp_run_sh_syncs_environment_before_codex_and_demo_does_not(webapp):
     run = shipped(next(e for e in ssh_log(webapp) if "tar -xf -" in e["cmd"]))[0]["run.sh"].decode()
     assert run.index("uv sync --frozen --extra dev --extra structure --extra charts") < run.index("codex exec")
     assert "TEST_PG_REQUIRED=1" in run and 'UV_CACHE_DIR="$NC/cache/uv"' in run and "/src/demo-demo/.venv/bin" in run
-    assert "/Users/node/node-check/cache" in run and 'TEST_PG_DSN="postgresql+asyncpg://codex@127.0.0.1:$port/app_test"' in run
-    assert run.index('pg_ctl -D "$D/pg" -w') < run.index("codex exec") < run.rindex("-m fast stop")
+    assert "/Users/node/node-check/cache" in run and 'TEST_PG_DSN="postgresql+asyncpg://app_test@127.0.0.1:$port/app_test"' in run
+    assert run.index('pg_ctl -D "$PG" -w') < run.index("codex exec") < run.rindex("\ndrop_database\n")
     other = webapp.cl.run_script(webapp.cl.load_hosts()["n1"], run_args(webapp), "/Users/node", "/Users/node/work/runs/t1", "demo-demo")
     assert "uv sync" not in other and "node-check" not in other and "inputs" not in other
 

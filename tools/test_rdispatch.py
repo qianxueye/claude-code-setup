@@ -739,7 +739,7 @@ def test_local_agents_run_verify_gate_lines_only_with_the_flag(tmp_path):
     plain = cl.run_script(h, argparse.Namespace(**base), "/home/u", "/home/u/codex-work/codex-local-runs/t1", "r")
     gated = cl.run_script(h, argparse.Namespace(**base, verify_file="/x/verify.sh", verify_timeout=60, verify_gate_sec=30),
                           "/home/u", "/home/u/codex-work/codex-local-runs/t1", "r")
-    assert ".rdispatch" not in plain
+    assert ".rdispatch/" not in plain
     g = "/home/u/codex-work/codex-local-runs/.rdispatch/t1"
     assert ('[ -f %s.verify.sh ]' % g) in gated and ("%s.go" % g) in gated and "seq 30" in gated
     assert gated.index(".verify-rc") < gated.index("exit-status")

@@ -120,6 +120,7 @@
 - `work-owed.example.json`：欠账守卫的配置示例。
 - `wave.example.json`：`wave.py` 的配置示例。
 - `rdispatch.example.json`：`rdispatch.py` 的配置示例，复制为 `~/.claude/tools/rdispatch.json`。
+- `ruling-check.example.json`：派工前核对任务所引裁定的命令，可选，复制为 `~/.claude/tools/ruling-check.json`，或用 `RULING_CHECK_CONFIG` 指定路径。没有这个文件就不核对。`local-agents-run.py run` 和 `rdispatch.py run` 把裁定编号作为参数交给 `cmd`，每条裁定给 `timeout_s` 秒，另加 60 秒。命令以 3 退出时拒绝派工；以其他非零值退出、超时或无法运行时，只在 stderr 提示，照常派工。
 - `round-gate.example.json`：`round-gate.py` 的配置示例。
 - `conflict-matrix.example.json`：`conflict-matrix.py` 默认排除文件的示例，复制到仓库根目录并改名为 `.conflict-matrix.json`。
 - `settings.example.json`：主题、状态栏、hooks 和插件启用项的示例，自己合并进 `~/.claude/settings.json`。
@@ -405,7 +406,7 @@ EOF
 ### 配置
 
 - `levels`（`L1` 到 `L5`）按难度路由：每级的 `entries` 列出 `provider`、`model`、`effort` 和 `role`（`primary` 或 `fallback`），可选的 `share` 给出 `fraction` 和一个模型。`packages` 里的每一项用 `min_difficulty` 设定该类任务的最低难度，`require_steps` 要求必须写 `steps`。示例配置里这些都是普通配置，按自己的模型和节点调整。
-- 把 `config/rdispatch.example.json` 复制为 `~/.claude/tools/rdispatch.json`，或用 `RDISPATCH_CONFIG` 指定路径。节点名取自 `local-agents-run.hosts.json`；`providers.codex.host_flag_by_repo` 写成 `{"<仓库键>": "<主机字段>"}` 时，该仓库只用这个字段为真的节点。
+- 把 `config/rdispatch.example.json` 复制为 `~/.claude/tools/rdispatch.json`，或用 `RDISPATCH_CONFIG` 指定路径；指定的文件不存在、读不了或不是 JSON 对象时，`rdispatch.py` 拒绝运行，不改用默认值。节点名取自 `local-agents-run.hosts.json`；`providers.codex.host_flag_by_repo` 写成 `{"<仓库键>": "<主机字段>"}` 时，该仓库只用这个字段为真的节点。
 - `providers` 里 `codex` 以外的每一项是一个经 pi 运行的 provider，名字就是 pi 的 provider id，梯级里的 `model` 是 pi 的模型 id。字段：`enabled`、`peak_utc`（该 provider 的高峰价时段，这段时间跳过）、`nodes`、`host_flag_by_repo`（与 `codex` 相同）。只用 `local-agents-run.hosts.json` 里有 `pi` 字段的节点，与 Codex 共用节点的运行名额。
 - 只有本机能访问的模型服务（例如在本机所在的私有网络里）：给 provider 配 `tunnel: {"target": "<主机>:<端口>", "port": <节点端口>}` 和 `pi_models`（pi `models.json` 里单个 provider 的内容，不写 `baseUrl`）。每次运行时 rdispatch 从本机开一条 `ssh -R 127.0.0.1:<节点端口>:<target>` 反向隧道，经隧道确认服务应答后写入模型文件（`baseUrl` 指向隧道），运行结束时关闭隧道；隧道另有远端 `sleep` 兜底，派工器意外退出也会在限时后断开。可用性检查直接从本机访问 `<target>/slots`，不经代理。`tunnel.warmup_cmd`（命令参数列表，例如对模型主机执行一次网络层 ping）配了时，检查因服务端出错或连不上而失败，会先运行这条命令（限时 `slot_check_sec`），再检查一次；仍不行才算不可用。预热结果写进跳过原因，检查通过时写进这一级第一次尝试的记录，回执里也会列出。
 - provider 的 `limits` 可以给它的梯级压低 `timeout_sec`、`max_turns`、`repair_rounds`（取与 spec 中较小的值）；`max_turns` 写 `null` 时，这个 provider 的运行不限工具步数，仍由 `timeout_sec` 和 `repair_rounds` 限定。`rungs` 是只在 spec 指定该 provider 时使用的梯级，适合试用期的模型：配了 `rungs` 的 provider 即使出现在 `levels` 里，没有被 spec 指定时也会跳过，不会被自动选用。
