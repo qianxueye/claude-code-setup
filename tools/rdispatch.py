@@ -1449,7 +1449,7 @@ class CodexProvider(Provider):
         d, g = shlex.quote(h["rdir"]), shlex.quote(h["gate"])
         script = "\n".join([
             "[ -d %s ] || echo MISSING" % d,
-            "echo \"EXIT $(grep -m 1 '^local codex ' %s/exit-status 2>/dev/null)\"" % d,
+            "echo \"EXIT $(%s)\"" % self.cl.exit_status_cmd(d + "/exit-status"),
             "if kill -0 %d 2>/dev/null; then echo ALIVE 1; else echo ALIVE 0; fi" % int(h["pid"]),
             "[ -e %s.wait ] && echo WAIT" % g,
             "[ -e %s.go ] && echo GO" % g,
@@ -1513,7 +1513,7 @@ class CodexProvider(Provider):
         """Text of files below the run directory on the node (the last 200 kB of each); None for a missing file or a link."""
         py = self.cl.PLAIN_PY + ("import json,sys\nout={}\nfor n in sys.argv[2:]:\n"
                                  " try: out[n]=plain(sys.argv[1],n).read()[-200000:].decode('utf-8','replace')\n"
-                                 " except OSError: out[n]=None\nprint(json.dumps(out))")
+                                 " except OSError as e:\n  if e.errno not in REFUSED+(errno.ENOENT,): raise\n  out[n]=None\nprint(json.dumps(out))")
         r = self._ssh(h, "python3 -I -c %s %s %s\n" % (shlex.quote(py), shlex.quote(h["rdir"]), " ".join(shlex.quote(n) for n in names)), timeout=120)
         if r.returncode:
             raise InfraError("down", h["node"], "cannot read the run directory: %s" % self.cl.ssh_err(r))

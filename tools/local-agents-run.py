@@ -821,18 +821,20 @@ def note_dispatch(task: str) -> None:
         pass
 
 
-def ruling_check(rulings: List[str]) -> str:
-    """Run the command of ruling-check.json, if there is one, on the rulings a dispatch cites; returns why the launch is refused, or "".
+def ruling_check(cited: List[str]) -> str:
+    """Run the command of ruling-check.json, if there is one, on the ruling ids in `cited`; returns why the launch is refused, or "".
 
     Exit 3 refuses. A check that cannot run or fails in another way is reported and stops no dispatch."""
     path = os.environ.get("RULING_CHECK_CONFIG") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "ruling-check.json")
-    if not rulings or not (os.environ.get("RULING_CHECK_CONFIG") or os.path.exists(path)):
+    ids = list(dict.fromkeys(i for text in cited for i in re.findall(r"\brul-[\w.-]*\w", str(text), re.ASCII)))
+    if not ids or not (os.environ.get("RULING_CHECK_CONFIG") or os.path.exists(path)):
         return ""
-    ids = list(dict.fromkeys(rulings))
     try:
         with open(path, encoding="utf-8") as f:
             conf = json.load(f)
-        code = subprocess.run([os.path.expanduser(x) for x in conf["cmd"]] + ids, timeout=conf["timeout_s"] * len(ids) + 60).returncode
+        if not isinstance(conf["cmd"], list) or not conf["cmd"]:
+            raise ValueError("cmd in %s names no program" % path)
+        code = subprocess.run([os.path.expanduser(x) for x in conf["cmd"]] + ids, stdout=2, timeout=conf["timeout_s"] * len(ids) + 60).returncode
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
         print("ruling check failed, dispatch goes on: %s" % e, file=sys.stderr)
         return ""
@@ -876,7 +878,7 @@ def cmd_run(a: argparse.Namespace) -> None:
             "cite their record ids instead (records.py add|update), then run again" % rid)
     if not getattr(a, "dry_run", False) and not getattr(a, "quotes_checked", False):  # rdispatch has checked its own rulings
         line = re.search(r"^Rulings:(.*)$", text, re.M)
-        why = ruling_check(re.findall(r"\brul-[A-Za-z0-9][A-Za-z0-9-]*\b", line[1]) if line else [])
+        why = ruling_check([line[1]] if line else [])
         if why:
             die(why)
     try:
@@ -2849,14 +2851,18 @@ def ssh_run(h: Cfg, remote_cmd: str, stdin: Optional[bytes] = None, timeout: int
 
 
 # A run writes its own folder: a link it leaves there would hand over another file of the node user, so no reader follows one.
-PLAIN_PY = ("import os,stat\n"
+PLAIN_PY = ("import errno,os,stat\n"
+            "REFUSED=(errno.ELOOP,errno.ENOTDIR,errno.ENXIO,errno.EOPNOTSUPP)\n"
             "def plain(d,n):\n"
             " f=os.open(d,os.O_RDONLY)\n"
             " for x in n.split('/'): g=os.open(x,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=f); os.close(f); f=g\n"
-            " if not stat.S_ISREG(os.fstat(f).st_mode): raise OSError('%s is not a plain file'%n)\n"
+            " if not stat.S_ISREG(os.fstat(f).st_mode): raise OSError(errno.ELOOP,'not a plain file')\n"
             " return os.fdopen(f,'rb')\n")
+READ_REFUSED = 3  # exit code of READ_PY for a link or anything else that is no plain file
 READ_PY = PLAIN_PY + ("import sys\n"
-                      "f=plain(sys.argv[1],sys.argv[2]); at,n=int(sys.argv[3]),int(sys.argv[4])\n"
+                      "try: f=plain(sys.argv[1],sys.argv[2])\n"
+                      "except OSError as e: print(e.strerror,file=sys.stderr); sys.exit(3 if e.errno in REFUSED else 1)\n"
+                      "at,n=int(sys.argv[3]),int(sys.argv[4])\n"
                       "f.seek(max(0,os.fstat(f.fileno()).st_size+at) if at<0 else at)\n"
                       "while n:\n"
                       " b=f.read(min(n,1<<20)); n-=len(b); sys.stdout.buffer.write(b)\n"
@@ -2867,6 +2873,11 @@ def read_cmd(path: str, at: int = 0, n: int = 1 << 40) -> str:
     """Node command that prints up to n bytes of a file directly in a run folder, from byte `at` (negative: from the end)."""
     d, name = os.path.split(path)
     return "python3 -I -c %s %s %s %d %d" % (shlex.quote(READ_PY), shlex.quote(d), shlex.quote(name), at, n)
+
+
+def exit_status_cmd(path: str) -> str:
+    """Shell command that prints the first line of an exit-status file, if it is one and no link; `path` is already quoted."""
+    return "[ -f %s ] && [ ! -L %s ] && head -n 1 %s | grep '^local codex [^ ]* exit='" % (path, path, path)
 
 
 def ssh_text(r: subprocess.CompletedProcess) -> str:
@@ -2902,7 +2913,7 @@ def probe_script(h: Cfg, specs: List[Tuple[str, str]], scan: str = "", recorded_
              '  fi',
              "  pid=$(head -n 1 \"$d/pid\" 2>/dev/null); case $pid in *[!0-9]*) pid=;; esac; alive=0",
              "  if [ -n \"$pid\" ] && ps -p \"$pid\" -o command= 2>/dev/null | grep -qF \"$d/run.sh\"; then alive=1; fi",
-             "  echo \"ALIVE $alive\"; echo \"PID $pid\"; echo \"EXIT $(grep -m 1 '^local codex ' \"$d/exit-status\" 2>/dev/null)\"",
+             "  echo \"ALIVE $alive\"; echo \"PID $pid\"; echo \"EXIT $(" + exit_status_cmd('"$d/exit-status"') + ")\"",
              "  echo \"SIZE $(wc -c < \"$d/events.jsonl\" 2>/dev/null | tr -d ' ')\"",
              "  if [ $alive = 1 ] && [ -n \"$repo\" ]; then echo \"CHANGED $(git -C \"$d/src/$repo\" status --porcelain --ignore-submodules=dirty 2>/dev/null | wc -l | tr -d ' ')\"; fi",
              "}"]
@@ -3028,7 +3039,7 @@ def webapp_env_lines(task: str, src: str) -> List[str]:
               % (task, WEB_SYNC_FAIL_EXIT, src.replace("%", "%%")))
     return [
         'envfail() { echo "local-agents-run: environment setup failed ($1); Codex was not started; see $D/sync.log" >> "$D/stderr.log"; '
-        'pg_ctl -D "$PG" -m fast stop >/dev/null 2>&1; : > "$D/events.jsonl"; ' + status + "; exit %d; }" % WEB_SYNC_FAIL_EXIT,
+        'pg_ctl -D "$PG" -m fast stop >/dev/null 2>&1; rm -rf "$PG"; : > "$D/events.jsonl"; ' + status + "; exit %d; }" % WEB_SYNC_FAIL_EXIT,
         'NC="$HOME/node-check"',
         'export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8  # postmaster refuses to start with LC_ALL unset on a zh_CN node',
         'MORE="$NC/tools/uvenv/bin:/opt/homebrew/bin:/opt/homebrew/opt/postgresql@16/bin"; export PATH="$MORE:$PATH"',
@@ -3073,6 +3084,8 @@ def web_deps_lines(src: str) -> List[str]:
 LAUNCHER_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
 START_CHECK_PY = ("import json,os,sys\n"
                   "for r in json.loads(sys.argv[1]):\n"
+                  " a,b=[(p.rstrip('/')+'/').lower() for p in (r,sys.argv[2])]\n"
+                  " if a.startswith(b) or b.startswith(a): sys.exit('the writable folder %s overlaps the control folder %s'%(r,sys.argv[2]))\n"
                   " if os.path.realpath(r)==r and not os.path.lexists(r): os.makedirs(r,exist_ok=True)\n"
                   " if os.path.realpath(r)!=r or not os.path.isdir(r): sys.exit('the writable folder %s is not a folder at its real path'%r)\n")
 VERIFY_TIMEOUT_PY = ("import os,signal,subprocess,sys\n"
@@ -3121,8 +3134,6 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     watch = remote_path(h["stall_watch"], home)
     codex = remote_path(h["pi"] if getattr(a, "engine", "codex") == "pi" else h["codex"], home)
     L = ["#!/bin/bash", "set -uo pipefail", "D=%s" % shlex.quote(rdir)]
-    if webapp:
-        L.append("PG=" + shlex.quote(database_dir(h, home, a.task)))
     L += ["export %s=%s" % (k, dq(remote_path(v, home))) for k, v in h["env"].items()]
     prefix = ":".join(remote_path(p, home) for p in h["path_prefix"])
     L += ["export PATH=%s" % dq((prefix + ":" if prefix else "") + "$PATH"), "TOOLS=$PATH; PATH=" + LAUNCHER_PATH]
@@ -3133,8 +3144,10 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     L.append("unset %s" % " ".join(CHILD_ENV_KEYS))  # never a node env's or an ssh-forwarded run id, parent or labels
     if child_env:  # parent = the dispatch run on this machine; the node's collector names the child run itself
         L.append("export " + " ".join("%s=%s" % (k, shlex.quote(v)) for k, v in sorted(child_env.items())))
+    if webapp:
+        L.append("PG=" + shlex.quote(database_dir(h, home, a.task)))  # after the host's own variables: this folder is deleted
     # An earlier run may have left a link in place of a writable folder or on the way to it; this run would write where it leads.
-    check = "%s %s" % (shlex.quote(START_CHECK_PY), shlex.quote(json.dumps([os.path.normpath(r) for r in roots])))
+    check = "%s %s %s" % (shlex.quote(START_CHECK_PY), shlex.quote(json.dumps([os.path.normpath(r) for r in roots])), shlex.quote(os.path.normpath(gate_dir(h, home))))
     L += ["mkdir -p \"$D/tmp\"", "cd %s" % shlex.quote(src),
           'if ! bad=$(python3 -I -c %s 2>&1); then' % check,
           '  echo "local-agents-run: $(tail -n 1 <<< "$bad"); nothing was started" > "$D/stderr.log"; : > "$D/events.jsonl"; rc=%d' % WEB_SYNC_FAIL_EXIT, "else"]
@@ -3509,8 +3522,8 @@ def require_stall_watch_text(body: str) -> None:
 def fetch_remote(h: Cfg, path: str, dest: str, required: bool = True) -> bool:
     r = ssh_run(h, read_cmd(path), timeout=300)
     if r.returncode:
-        if b"\nOSError: " in r.stderr:  # a link or no plain file: another try would end the same way
-            print("warn: %s on %s was not read: %s" % (path, h["ssh"], r.stderr.decode("utf-8", "replace").strip().splitlines()[-1]), file=sys.stderr)
+        if r.returncode == READ_REFUSED:  # another try would end the same way
+            print("warn: %s on %s was not read: %s" % (path, h["ssh"], ssh_err(r)), file=sys.stderr)
         elif required:
             die("cannot fetch %s from %s (%s); next: retry report" % (path, h["ssh"], ssh_err(r)))
         return False
