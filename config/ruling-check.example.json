@@ -1,0 +1,4 @@
+{
+  "cmd": ["python3", "~/.claude/tools/your-ruling-check.py"],
+  "timeout_s": 300
+}

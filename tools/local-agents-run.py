@@ -1650,7 +1650,7 @@ set -- $pids
 for p; do
     [[ $p =~ ^[0-9]+$ && $p != {pid} ]] || exit 1
 done
-rm -rf {quoted}
+rm -rf {quoted} {shlex.quote(database_dir(h, info["home"], task))}
 """
         result = ssh_run(h, "bash -s", cmd.encode(), timeout=60)
         if result.returncode:
@@ -3028,7 +3028,7 @@ def webapp_env_lines(task: str, src: str) -> List[str]:
               % (task, WEB_SYNC_FAIL_EXIT, src.replace("%", "%%")))
     return [
         'envfail() { echo "local-agents-run: environment setup failed ($1); Codex was not started; see $D/sync.log" >> "$D/stderr.log"; '
-        'pg_ctl -D "$D/pg" -m fast stop >/dev/null 2>&1; : > "$D/events.jsonl"; ' + status + "; exit %d; }" % WEB_SYNC_FAIL_EXIT,
+        'pg_ctl -D "$PG" -m fast stop >/dev/null 2>&1; : > "$D/events.jsonl"; ' + status + "; exit %d; }" % WEB_SYNC_FAIL_EXIT,
         'NC="$HOME/node-check"',
         'export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8  # postmaster refuses to start with LC_ALL unset on a zh_CN node',
         'MORE="$NC/tools/uvenv/bin:/opt/homebrew/bin:/opt/homebrew/opt/postgresql@16/bin"; export PATH="$MORE:$PATH"',
@@ -3040,9 +3040,9 @@ def webapp_env_lines(task: str, src: str) -> List[str]:
         '%s >>"$D/sync.log" 2>&1 || envfail "uv sync rc=$?"' % WEB_PY_SYNC,
         'TOOLS=%s:"$MORE:$TOOLS"' % shlex.quote(src + "/.venv/bin"),
         # The repository refuses to start PostgreSQL inside the Codex sandbox, so the server runs here and tests get its DSN.
-        # A superuser can have the server run a program outside the sandbox, so the run's only login is a role without those rights.
-        'if [ ! -d "$D/pg" ]; then initdb -D "$D/pg" -U codex --auth=trust -E UTF8 && postgres --single -D "$D/pg" postgres '
-        '<<< "CREATE ROLE app_test LOGIN CREATEDB CREATEROLE" && echo "host all app_test 127.0.0.1/32 trust" > "$D/pg/pg_hba.conf"; fi '
+        # The server runs outside the sandbox and obeys a superuser and its own folder, so the run gets a role without those rights and cannot write $PG.
+        'rm -rf "$PG"; mkdir -p "${PG%/*}"; { initdb -D "$PG" -U codex --auth=trust -E UTF8 && postgres --single -D "$PG" postgres '
+        '<<< "CREATE ROLE app_test LOGIN CREATEDB CREATEROLE" && echo "host all app_test 127.0.0.1/32 trust" > "$PG/pg_hba.conf"; } '
         '>>"$D/sync.log" 2>&1 || envfail "initdb"',
         # Hash start, then probe upward inside the range; a lost bind race retries the next port (3 starts at most).
         'off=$(( $(cksum <<< %s | cut -d" " -f1) %% %d )); n=0; starts=0; port=""' % (shlex.quote(task), PG_PORT_SPAN),
@@ -3052,7 +3052,7 @@ def webapp_env_lines(task: str, src: str) -> List[str]:
         '  nc -z 127.0.0.1 $p >/dev/null 2>&1 && continue\n'
         '  [ $starts -ge 3 ] && envfail "pg_ctl start failed 3 times (last port $p)"\n'
         '  starts=$((starts + 1))\n'
-        '  if pg_ctl -D "$D/pg" -w -t 30 -l "$D/pg.log" -o "-p $p -h 127.0.0.1 -k \'\' -c fsync=off -c full_page_writes=off '
+        '  if pg_ctl -D "$PG" -w -t 30 -l "$D/pg.log" -o "-p $p -h 127.0.0.1 -k \'\' -c fsync=off -c full_page_writes=off '
         '-c synchronous_commit=off -c max_connections=200" start >>"$D/sync.log" 2>&1; then port=$p; fi\n'
         'done' % (PG_PORT_SPAN, PG_PORT_BASE, PG_PORT_BASE + PG_PORT_SPAN - 1, PG_PORT_BASE, PG_PORT_SPAN),
         'createdb -h 127.0.0.1 -p $port -U app_test app_test >>"$D/sync.log" 2>&1 || envfail "createdb"',
@@ -3086,6 +3086,11 @@ def gate_dir(h: Cfg, home: str) -> str:
     return remote_path(h["work_root"], home).rstrip("/") + "/.rdispatch"
 
 
+def database_dir(h: Cfg, home: str, task: str) -> str:
+    """Data folder of a run's PostgreSQL server, out of the run's reach like the control files beside it."""
+    return "%s/%s.pg" % (gate_dir(h, home), task)
+
+
 def verify_gate_lines(h: Cfg, a: argparse.Namespace, home: str, src: str) -> List[str]:
     """run.sh lines: after a clean Codex exit, wait for the dispatcher's go file, then run the verify script with the environment still up."""
     g = shlex.quote(gate_dir(h, home) + "/" + a.task)
@@ -3116,6 +3121,8 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     watch = remote_path(h["stall_watch"], home)
     codex = remote_path(h["pi"] if getattr(a, "engine", "codex") == "pi" else h["codex"], home)
     L = ["#!/bin/bash", "set -uo pipefail", "D=%s" % shlex.quote(rdir)]
+    if webapp:
+        L.append("PG=" + shlex.quote(database_dir(h, home, a.task)))
     L += ["export %s=%s" % (k, dq(remote_path(v, home))) for k, v in h["env"].items()]
     prefix = ":".join(remote_path(p, home) for p in h["path_prefix"])
     L += ["export PATH=%s" % dq((prefix + ":" if prefix else "") + "$PATH"), "TOOLS=$PATH; PATH=" + LAUNCHER_PATH]
@@ -3147,7 +3154,7 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     if getattr(a, "verify_file", None):
         L += verify_gate_lines(h, a, home, src)
     if webapp:
-        L.append('pg_ctl -D "$D/pg" -m fast stop >/dev/null 2>&1')
+        L.append('pg_ctl -D "$PG" -m fast stop >/dev/null 2>&1; rm -rf "$PG"')
     L += ["dirty=$(git -C %s status --short --ignore-submodules=dirty | wc -l | tr -d ' ')" % shlex.quote(src),
           "rm -rf \"$D/exit-status\"; echo \"local codex %s exit=$rc wt=%s dirty=$dirty end=$(date +%%s)\" > \"$D/exit-status\"" % (a.task, src)]
     # One group that ends the script: bash reads all of it before it runs any of it, so the run cannot add or change a line.
@@ -3502,9 +3509,9 @@ def require_stall_watch_text(body: str) -> None:
 def fetch_remote(h: Cfg, path: str, dest: str, required: bool = True) -> bool:
     r = ssh_run(h, read_cmd(path), timeout=300)
     if r.returncode:
-        if b"\nOSError: " in r.stderr:
-            print("warn: %s on %s was not read: %s" % (path, h["ssh"], r.stderr.decode("utf-8", "replace").strip().splitlines()[-1]))
-        if required:
+        if b"\nOSError: " in r.stderr:  # a link or no plain file: another try would end the same way
+            print("warn: %s on %s was not read: %s" % (path, h["ssh"], r.stderr.decode("utf-8", "replace").strip().splitlines()[-1]), file=sys.stderr)
+        elif required:
             die("cannot fetch %s from %s (%s); next: retry report" % (path, h["ssh"], ssh_err(r)))
         return False
     tmp = dest + ".tmp"
