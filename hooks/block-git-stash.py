@@ -1,9 +1,11 @@
 #!/usr/bin/python3
-"""PreToolUse guard: refuse `git stash`, moving work by copying patches (cherry-pick, am, apply, patch) and zsh-mangled git, scp and rsync paths."""
+"""PreToolUse guard: refuse `git stash`, moving work by copying patches (cherry-pick, am, apply, patch) and zsh-mangled git, scp and rsync paths.
+
+It stops what an agent writes by mistake or out of habit; it is no barrier against a command hidden on purpose, and no reading of shell text can be one.
+"""
 import json
 import os
 import re
-import shlex
 import sys
 
 COPY_REFUSAL = ("已拒绝：不得用复制补丁的方式搬运工作（git cherry-pick、git am、git apply、patch）。"
@@ -19,46 +21,48 @@ BYPASS_REFUSAL = ("已拒绝：不得跳过签名或钩子（--no-gpg-sign、--n
                   "请通过项目的签名包装器提交，并修复钩子拒绝的原因，而不是绕过它。")
 
 
-def substitutions(cmd):
-    quote = None
-    i = 0
-    while i < len(cmd):
-        ch = cmd[i]
-        if ch == "\\" and quote != "'":
-            i += 2
+# A quoted text is one step of these patterns and never read twice, so the time grows with the length also when a quote is left open.
+DOUBLE = r"""\"[^"\\]*(?:\\.[^"\\]*)*\""""
+ANSI_REST = r"[^'\\]*(?:\\.[^'\\]*)*'"
+DOLLAR = r"\$\$|\$'" + ANSI_REST  # the second dollar sign of `$$` starts nothing
+SPOTS = re.compile(DOLLAR + r"""|\\.|['"`]|[$<>]\(""", re.S)
+INSIDE = {"(": re.compile(DOLLAR + r"|\\.|'[^']*'?|" + DOUBLE + "?|[()]", re.S), "`": re.compile(r"\\.|`", re.S)}
+
+
+def masked(cmd):
+    """(command with `${_}` in place of each substitution, the texts inside them); comments are left out before."""
+    out, parts, double, i, kept = [], [], False, 0, 0
+    while True:
+        m = SPOTS.search(cmd, i)
+        if not m:
+            break
+        spot, i = m.group(0), m.end()
+        if spot[0] == "\\" or spot == "$$":
             continue
-        if ch in {"'", '"'}:
-            if quote == ch:
-                quote = None
-            elif quote is None:
-                quote = ch
-        elif quote != "'" and (ch == "`" or cmd.startswith("$(", i)):
-            delimiter = "`" if ch == "`" else ")"
-            start = i + (1 if ch == "`" else 2)
-            depth = 1
-            inner_quote = None
-            j = start
-            while j < len(cmd):
-                c = cmd[j]
-                if c == "\\" and inner_quote != "'":
-                    j += 2
-                    continue
-                if c in {"'", '"'} and delimiter != "`":
-                    if inner_quote == c:
-                        inner_quote = None
-                    elif inner_quote is None:
-                        inner_quote = c
-                elif inner_quote is None:
-                    if c == "(" and delimiter == ")":
-                        depth += 1
-                    elif c == delimiter:
-                        depth -= 1
-                        if not depth:
-                            yield cmd[start:j]
-                            break
-                j += 1
-            i = j
-        i += 1
+        if spot[:2] == "$'":
+            i = m.start() + 1 if double else i  # no quote of its own in double quotes
+        elif spot == '"':
+            double = not double
+        elif spot == "`" or spot[-1] == "(" and (spot[0] == "$" or not double):
+            depth, start = 1, i
+            for m2 in INSIDE[spot[-1]].finditer(cmd, start):
+                depth += {"(": 1, ")": -1, "`": -1}.get(m2.group(0), 0)
+                if not depth:
+                    break
+            else:
+                break  # never closed
+            out += [cmd[kept:m.start()], "${_}"]
+            parts.append(cmd[start:m2.start()])
+            i = kept = m2.end()
+        elif spot == "'" and not double:
+            i = cmd.find("'", i) + 1
+            if not i:
+                break
+    return "".join(out) + cmd[kept:], parts
+
+
+def substitutions(cmd):
+    return masked(cmd)[1]
 
 
 HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)\s*(['\"]?)([A-Za-z_][A-Za-z_0-9]*)\2")
@@ -66,27 +70,126 @@ SHELL_FED = re.compile(r"(^|[\s;&|(/'\"])(ba|z)?sh(\s|$|['\"])|(^|[\s;&|(/])ssh(
 RAW_STASH = re.compile(r"(^|[\s;&|(`'\"])git(\s+(-[Cc]\s+\S+|--\S+|-\S+))*\s+stash(\s|$|;|&|\|)")
 
 
+# `(#qN)` is a glob flag of zsh; every other `#` starts a comment at the start of a word.
+# `_` stands for continued lines, which the shell joins before it looks for an operator.
+SCAN = re.compile(r"""\\.|['"`\n)}]|\(_#(?:[^\s()'"`]|\\\n|'[^'\s]*'|"[^"\s]*")+\)|(?:[$<>]_)?\(|\$_[{$']|#|<_<(?:_<)?""".replace("_", r"(?:\\\n)*"), re.S)
+ANSI_END = re.compile(ANSI_REST, re.S)
+BODY_LINE = {True: re.compile(r"[^\n]*"), False: re.compile(r"[^\\\n]*(?:\\.[^\\\n]*)*", re.S)}
+
+
+def closing_line(text, i, header):
+    """(start, end) of the line that closes the heredoc body from `i` on; a body with a plain word has its continued lines joined."""
+    dash, quote, word = header.groups()
+    while i < len(text):
+        m = BODY_LINE[bool(quote)].match(text, i)
+        line = m.group(0) if quote else m.group(0).replace("\\\n", "")
+        if (line.lstrip("\t") if dash else line) == word:
+            return i, m.end() + 1
+        i = m.end() + 1
+    return None
+
+
 def split_heredocs(cmd):
-    """Command text without heredoc bodies, plus the bodies that a shell reads as commands."""
-    lines = cmd.split("\n")
-    out, shell_bodies = [], []
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        out.append(line)
-        i += 1
-        for m in HEREDOC.finditer(line):
-            word, strip_tabs = m.group(3), m.group(1) == "-"
-            j, body = i, []
-            while j < len(lines) and (lines[j].lstrip("\t") if strip_tabs else lines[j]) != word:
-                body.append(lines[j])
-                j += 1
-            if j == len(lines):
-                continue  # no terminator: not a heredoc, keep the lines as commands
-            i = j + 1
-            if SHELL_FED.search(line[:m.start()]):
-                shell_bodies.append("\n".join(body))
-    return "\n".join(out), shell_bodies
+    """Command text with continued lines joined and without comments and heredoc bodies, plus the bodies that a shell reads as commands.
+    A header becomes `<<<` when its body is read, so that no later line closes it if the text is split again."""
+    if not re.search(r"#|<<|\\\n", cmd):
+        return cmd, []
+    joined = cmd.replace("\\\n", "")
+    ends = {line.lstrip("\t") for line in (cmd + "\n" + joined).split("\n")} if "<<" in joined else set()
+    out, line, size, shell_bodies, opened, headers = [], [], 0, [], [], []
+    i = kept = 0
+    glued = -1  # where a word goes on although the character before could end one
+    tick = None  # place of the open backtick in `opened`
+
+    def body(text, at, source, i):
+        """Bounds of the closing line in `source` for the header at `at`; the body goes to `shell_bodies` if a shell reads it."""
+        header = HEREDOC.match(text, at)
+        if not header or header.group(3) not in ends:
+            return None
+        closed = closing_line(source, i, header)
+        if not closed:
+            ends.discard(header.group(3))
+        elif SHELL_FED.search(text[text.rfind("\n", 0, at) + 1:at]):
+            shell_bodies.append(source[i:closed[0]])
+        return closed
+
+    while True:
+        m = SCAN.search(cmd, i)
+        if not m:
+            break
+        spot, at, i, top = m.group(0), m.start(), m.end(), opened[-1] if opened else ""
+        plain = at != glued and (not at or cmd[at - 1] in " \t\n;&|()`")
+        if top == '"' and spot[0] not in "\\\"`$":
+            i = at + 1
+            continue
+        place = size + at - kept  # in the joined line
+        if spot[0] != "\\" and "\\\n" in spot:
+            spot = spot.replace("\\\n", "")
+            line += [cmd[kept:at], spot]
+            size, kept = place + len(spot), i
+        if spot == "\\\n":
+            line.append(cmd[kept:at])
+            size, kept = place, i
+            glued = glued if plain else i
+        elif spot[0] == "\\":
+            glued = i
+        elif spot == "`" and tick is not None:
+            del opened[tick:]  # the next backtick closes it, whatever is open inside
+            tick, glued = None, i
+        elif spot == '"' and top == spot:
+            opened.pop()
+            glued = i
+        elif spot == '"' or spot == "`":
+            tick = len(opened) if spot == "`" else tick
+            opened.append(spot)
+        elif spot == "$$" or top == '"' and spot != "$(":
+            continue
+        elif spot == "$'":
+            m = ANSI_END.match(cmd, i)
+            if not m:
+                break
+            i = m.end()
+        elif spot == "'":
+            i = cmd.find("'", i) + 1
+            if not i:
+                break
+        elif spot[-1] in "({" and (top != "${" or spot != "("):
+            opened.append(spot)
+        elif spot == ")" and top[-1:] == "(" or spot == "}" and top == "${":
+            opened.pop()
+            glued = i if top != "(" else glued
+        elif top == "${":
+            continue  # neither a comment nor a heredoc starts here
+        elif spot == "#" and plain:
+            line.append(cmd[kept:at])
+            size = place
+            stop = re.compile(r"\n" if tick is None else r"[\n`]").search(cmd, i)
+            i = kept = stop.start() if stop else len(cmd)
+        elif spot == "<<":
+            headers.append(place)
+        elif spot == "\n" and headers:
+            text, copied = "".join(line) + cmd[kept:i], 0
+            for header in headers:
+                closed = body(text, header, cmd, i)
+                if closed:  # else not a heredoc, keep the lines as commands
+                    out += [text[copied:header], "<"]
+                    copied, i = header, closed[1]
+            out.append(text[copied:])
+            line, size, headers, kept = [], 0, [], i
+    text = "".join(out + line) + cmd[kept:]
+    end = i = 0
+    for at in (m.start() for m in re.finditer("<<", text)):  # those in quotes, for another shell
+        if end <= at < i:
+            continue
+        if at >= end:
+            end = text.find("\n", at)
+            if end < 0:
+                break
+            i = end + 1
+        closed = body(text, at, text, i)
+        i = closed[1] if closed else i
+    return text, shell_bodies
+
 
 RAW_COPY = re.compile(r"(^|[\s;&|(`'\"])git(\s+(-[Cc]\s+\S+|--\S+|-\S+))*\s+(cherry-pick|am|apply)(\s|$|;|&|\|)")
 GIT_DIFFISH = re.compile(r"\bgit\s+(?:-\S+\s+(?:\S+\s+)?)*(?:diff|show|format-patch)\b")
@@ -107,15 +210,29 @@ QUERY_OPTIONS = {
 }
 
 
+PIECE = DOLLAR + r"""|\\.|'[^']*'|""" + DOUBLE
+TOKEN = re.compile(r"""[ \t\r]+|([;&|()\n]+)|((?:""" + PIECE + r"""|[^ \t\r\n;&|()'"\\])+)|(.)""", re.S)
+
+
+def unquoted(m):
+    piece = m.group(0)
+    if piece == "$$":
+        return piece
+    if piece[0] == "$":
+        return re.sub(r"\\(.)", r"\1", piece[2:-1], flags=re.S)
+    return piece[1:] if piece[0] == "\\" else piece[1:-1] if piece[0] == "'" else re.sub(r'\\(["\\])', r"\1", piece[1:-1])
+
+
 def tokenize(cmd):
     """Return (tokens, ok); a separator token is kept as its own element."""
-    lexer = shlex.shlex(cmd, posix=True, punctuation_chars=";&|()\n")
-    lexer.whitespace = " \t\r"
-    lexer.whitespace_split = True
-    try:
-        return list(lexer), True
-    except ValueError:
-        return [], False
+    toks = []
+    for m in TOKEN.finditer(cmd):
+        sep, word, stray = m.groups()
+        if stray:
+            return [], False  # a quote that is never closed, or a backslash at the end
+        if sep or word:
+            toks.append(sep or re.sub(PIECE, unquoted, word, flags=re.S))
+    return toks, True
 
 
 def invocations(cmd, cwd=None):
@@ -123,9 +240,9 @@ def invocations(cmd, cwd=None):
     cmd, shell_bodies = split_heredocs(cmd)
     for body in shell_bodies:
         yield from invocations(body, cwd)
-    for part in substitutions(cmd):
+    cmd, parts = masked(cmd)
+    for part in parts:
         yield from invocations(part, cwd)
-        cmd = cmd.replace("$(%s)" % part, "$_").replace("`%s`" % part, "$_")  # one word of the command around it
     toks, ok = tokenize(cmd)
     if not ok:
         for m in RAW_STASH.finditer(cmd):
@@ -148,7 +265,7 @@ def invocations(cmd, cwd=None):
         i = 0
         while i < len(toks):
             t = toks[i]
-            if re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", t) or t in {"!", "if", "then", "elif", "else", "do", "while", "until"}:
+            if re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", t) or t in {"!", "{", "time", "if", "then", "elif", "else", "do", "while", "until"}:
                 i += 1
                 continue
             name = t.rsplit("/", 1)[-1]
@@ -203,30 +320,27 @@ def runs_stash(cmd: str) -> bool:
 
 
 REMOTE_COPY = {"scp", "rsync"}
-UNBRACED = re.compile(r"\$[A-Za-z_][A-Za-z_0-9]*(?=:[A-Za-z])")
+UNBRACED = r"\$[A-Za-z_][A-Za-z_0-9]*(?=:[A-Za-z])"
 MARKED = re.compile(r"\$(\w+)\0(?=:([A-Za-z][^\s'\";&|()<>`]*))")  # looks ahead, so it finds a second one in the same argument
 ZSH_MODIFIERS = set("aAcefFghlPqQrstuwW")  # p and x change nothing outside history expansion
 
 
+def mark(m):
+    """The match with a mark behind each variable; the mark stays with the argument when the command is split."""
+    piece = m.group(0)
+    return piece + "\0" if piece[0] == "$" and piece[1] not in "$'" else re.sub(r"\\.|\$\$|" + UNBRACED, mark, piece, flags=re.S) if piece[0] == '"' else piece
+
+
 def modifier_hits(cmd):
     """(name, rest) of each unbraced `$NAME:<letter>` that zsh changes in a git, scp or rsync argument, not in single quotes or heredoc bodies."""
-    text, _ = split_heredocs(cmd)
-    quote, i, marked = None, 0, ""
-    while i < len(text):
-        ch = text[i]
-        n = 2 if ch == "\\" and quote != "'" else 1
-        if ch in {"'", '"'} and quote in (None, ch):
-            quote = None if quote else ch
-        elif ch == "$" and quote != "'":
-            m = UNBRACED.match(text, i)
-            if m:
-                marked += m.group(0) + "\0"  # the mark stays with the argument when the command is split
-                i = m.end()
-                continue
-        marked += text[i:i + n]
-        i += n
-    return [(name, rest.replace("\0", "")) for inv in invocations(marked) for arg in inv["args"] for name, rest in MARKED.findall(arg)
-            if inv["sub"] in REMOTE_COPY or rest[0] in ZSH_MODIFIERS]
+    text = split_heredocs(cmd)[0]
+    if not re.search(UNBRACED, text):
+        return []
+    text, parts = masked(text)
+    marked = re.sub(PIECE + "|" + UNBRACED, mark, text, flags=re.S)
+    return [hit for part in parts for hit in modifier_hits(part)] + [
+        (name, rest.replace("\0", "")) for inv in invocations(marked) for arg in inv["args"] for name, rest in MARKED.findall(arg)
+        if inv["sub"] in REMOTE_COPY or rest[0] in ZSH_MODIFIERS]
 
 
 BYPASS_ARGS = {"--no-gpg-sign", "--no-verify"}
@@ -248,6 +362,14 @@ def is_copy(inv):
     return sub == "patch" and "--dry-run" not in args and inv["fed"]
 
 
+PID_FIRST = re.compile(r"\$(?:\\\n)*\$(?=(?:\\\n)*['{(])")
+
+
+def readings(cmd):
+    """The command as bash and as zsh read it: in `$$'a'`, `$${a}` and `$$(a)` zsh takes the second dollar sign with what follows."""
+    return dict.fromkeys([cmd, PID_FIRST.sub(r"\\$$", cmd)])
+
+
 def main() -> None:
     try:
         data = json.load(sys.stdin)
@@ -256,7 +378,7 @@ def main() -> None:
     if data.get("tool_name") != "Bash":
         return
     cmd = (data.get("tool_input") or {}).get("command") or ""
-    invs = list(invocations(cmd, data.get("cwd") or os.getcwd()))
+    invs = [inv for text in readings(cmd) for inv in invocations(text, data.get("cwd") or os.getcwd())]
     if any(inv["sub"] == "stash" for inv in invs):
         print(STASH_REFUSAL, file=sys.stderr)
         sys.exit(2)
@@ -266,7 +388,7 @@ def main() -> None:
     if any(bypasses(inv) for inv in invs):
         print(BYPASS_REFUSAL, file=sys.stderr)
         sys.exit(2)
-    for name, rest in modifier_hits(cmd):
+    for name, rest in (hit for text in readings(cmd) for hit in modifier_hits(text)):
         print(MODIFIER_REFUSAL % ("$%s:%s" % (name, rest), name, name, rest), file=sys.stderr)
         sys.exit(2)
 
