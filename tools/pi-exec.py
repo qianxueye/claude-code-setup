@@ -55,29 +55,40 @@ def sbpl(s: str) -> str:
     return '"%s"' % s.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def steps(path):
+    """The real path, then every spelling of the path while its links are followed one at a time."""
+    seen, path = [os.path.realpath(path)], os.path.abspath(path)
+    while path not in seen[1:]:
+        seen.append(path)
+        parts = path.split("/")
+        for i in range(2, len(parts) + 1):
+            link = "/".join(parts[:i])
+            if os.path.islink(link):
+                path = os.path.normpath("/".join([os.path.join(os.path.dirname(link), os.readlink(link))] + parts[i:]))
+                break
+    return seen
+
+
 def protect(roots, closed, reopened):
-    """The writable, closed and reopened folders with links resolved: nothing inside a closed folder is writable, except a reopened one that is no link."""
-    real = os.path.realpath
-    name = lambda r: os.path.join(real(os.path.dirname(r)), os.path.basename(r))  # noqa: E731  a link is closed itself, not only its target
-    closed = {p for r in closed for p in (real(r), name(r))}
-    roots = {real(r) for r in roots}
-    roots = {r for r in roots if not any(r == c or r.startswith(c + "/") for c in closed)}
-    for r in reopened:
-        if real(r) != name(r):
-            sys.stderr.write("pi-exec: %s leads to %s and stays read-only\n" % (r, real(r)))
-    return sorted(roots), sorted(closed), sorted(name(r) for r in reopened if real(r) == name(r))
+    """The writable, closed and reopened folders with links resolved: a root that lies in or leads through a closed folder is dropped, a reopened link too."""
+    closed = {s for r in closed for s in steps(r)}
+    inside = lambda p: any((p.lower() + "/").startswith(c.lower() + "/") for c in closed)  # noqa: E731
+    roots = {os.path.realpath(r) for r in roots if not any(map(inside, steps(r)))}
+    for r in filter(os.path.islink, reopened):
+        sys.stderr.write("pi-exec: %s is a link to %s and is not reopened\n" % (r, os.path.realpath(r)))
+    return sorted(roots), sorted(closed), sorted(os.path.realpath(r) for r in reopened if not os.path.islink(r))
 
 
 def profile(roots, closed, reopened, keydir: str, home: str) -> str:
     """Seatbelt profile: everything allowed except writes outside the roots or in `closed`, any access to the key directory and reads of any provider key.
 
-    The last matching rule wins, so the rules run from the shortest path to the longest; a reopened folder cannot be replaced itself."""
-    rules = sorted([(r.count("/"), "allow", "subpath", r) for r in roots + reopened] + [(r.count("/"), "deny", "subpath", r) for r in closed]
-                   + [(r.count("/"), "deny", "literal", r) for r in reopened])
+    The last matching rule wins, so the rules run from the shortest path to the longest. No folder above a closed one can be moved: it would take it along."""
+    rules = sorted([(r.count("/"), "allow", r) for r in roots + reopened] + [(r.count("/"), "deny", r) for r in closed])
+    fixed = sorted({r[:i] for r in closed + reopened for i in range(1, len(r) + 1) if (r + "/")[i] == "/"})
     devices = ['(literal "/dev/null")', '(literal "/dev/zero")', '(literal "/dev/tty")', '(regex #"^/dev/fd/")', '(regex #"^/dev/ttys[0-9]+$")']
     keys = '(regex #"^%s/\\.[^/]+/api_key$")' % re.sub(r'([.^$|?*+()\[\]{}\\"])', r"\\\1", home)
     return "\n".join(["(version 1)", "(allow default)", "(deny file-write*)", "(allow file-write* %s)" % " ".join(devices)]
-                     + ["(%s file-write* (%s %s))" % (act, kind, sbpl(r)) for _, act, kind, r in rules] + [
+                     + ["(%s file-write* (subpath %s))" % (act, sbpl(r)) for _, act, r in rules] + ["(deny file-write* (literal %s))" % sbpl(r) for r in fixed] + [
                       "(deny file-read* file-write* (subpath %s))" % sbpl(keydir), "(deny file-read* %s)" % keys]) + "\n"
 
 

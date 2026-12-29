@@ -3022,13 +3022,16 @@ def web_deps_lines(src: str) -> List[str]:
 SWIFTPM_CACHE = "~/Library/Caches/org.swift.swiftpm"
 READ_ONLY_ROOTS = (SWIFTPM_CACHE, "~/.swiftpm")
 REOPENED_ROOTS = (SWIFTPM_CACHE + "/manifests",)
-# Prints NUL-separated git settings (key, value) that point git at the cached copy (argv 2) of each package the checkout (argv 1) pins and the cache holds.
-# file:// because a plain path hard-links; an address is mapped with and without .git, but never when it is a prefix of a pinned one that is not held.
+# Prints a git config that points git at the cached copy (argv 2) of each package the checkout (argv 1) pins and the cache holds, spelled with and without .git.
+# file:// because a plain path hard-links. git matches prefixes, so an address that goes on with a further character of a name is mapped to itself, which leaves it alone.
 PINNED_PACKAGES_PY = r'''
-import glob, json, os, subprocess, sys
+import glob, json, os, re, string, subprocess, sys
 src, cache = sys.argv[1], os.path.realpath(sys.argv[2])
-git = lambda *a: subprocess.run(("git",) + a, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-short = lambda u: u[:-4] if u.endswith(".git") else u
+env = dict(os.environ, PATH="/usr/bin:/bin")
+git = lambda *a: subprocess.run(("/usr/bin/git",) + a, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+def short(url):
+    url = url.rstrip("/")
+    return url[:-4] if url.endswith(".git") else url
 held, pins, found = {}, {}, {}
 for repo in sorted(glob.glob(cache + "/repositories/*")):
     origin = short(os.fsdecode(git("config", "-f", repo + "/config", "remote.origin.url").stdout).strip())
@@ -3049,39 +3052,49 @@ for name in os.fsdecode(git("-C", src, "-c", "core.fsmonitor=false", "ls-files",
 for key, (names, revs) in pins.items():
     for repo, origin in held.get(key, []) if key else []:
         if all(git("-C", repo, "cat-file", "-e", r + "^{commit}").returncode == 0 for r in revs):
-            found.update({u + end: repo for u in names | {origin} for end in ("", ".git")})
+            found.update({u + end: "file://" + repo for u in names | {origin} for end in ("", ".git")})
             break
-away = {u + end for names, _ in pins.values() for u in names for end in ("", ".git")} - set(found)
-for url in sorted(found, key=lambda u: (-len(u), u)):
-    if not any(o.startswith(url) for o in away):
-        sys.stdout.buffer.write(os.fsencode("url.file://%s.insteadOf\0%s\0" % (found[url], url)))
+for url in list(found):
+    for c in string.ascii_letters + string.digits + "-_.~%+":
+        found.setdefault(url + c, url + c)
+quote = lambda t: '"%s"' % t.replace("\\", "\\\\").replace('"', '\\"')
+for url, to in found.items():
+    if not re.search(r"[\x00-\x1f\x7f]", url + to):
+        sys.stdout.buffer.write(os.fsencode("[url %s]\n\tinsteadOf = %s\n" % (quote(to), quote(url))))
 '''
-# The settings are read, never evaluated; 3 is the number of git settings run.sh exports itself.
+# Used outside the sandbox too, so the file is closed to the run; 3 is the number of git settings run.sh exports itself.
 PINNED_PACKAGES_SH = """pins() {
-  local n=3 k v
-  while IFS= read -r -d '' k && IFS= read -r -d '' v; do
-    case "$k" in url.file:///*.insteadOf) ;; *) continue ;; esac
-    export "GIT_CONFIG_KEY_$n=$k" "GIT_CONFIG_VALUE_$n=$v"; n=$((n + 1))
-  done < <(/usr/bin/python3 -I -c %s %s %s)
-  export GIT_CONFIG_COUNT=$n
+  export GIT_CONFIG_COUNT=3
+  /usr/bin/python3 -I -c %s %s %s > "$D/packages.gitconfig" || return
+  export GIT_CONFIG_KEY_3=include.path GIT_CONFIG_VALUE_3="$D/packages.gitconfig" GIT_CONFIG_COUNT=4
 }"""
 # Prints the Codex permission profile from the checkout (argv 1) and three lists: writable, closed and reopened folders. Links are resolved here, on the node.
-# Nothing inside a closed folder is writable, except a reopened one that is no link.
+# A root that lies in or leads through a closed folder is dropped, a reopened link too.
 CODEX_PROFILE_PY = r'''
 import json, os, sys
-real = os.path.realpath
-name = lambda r: os.path.join(real(os.path.dirname(r)), os.path.basename(r))
-roots, shut, reopened = map(json.loads, sys.argv[2:5])
-shut = {p for r in shut for p in (real(r), name(r))}
+def steps(path):
+    seen, path = [os.path.realpath(path)], os.path.abspath(path)
+    while path not in seen[1:]:
+        seen.append(path)
+        parts = path.split("/")
+        for i in range(2, len(parts) + 1):
+            link = "/".join(parts[:i])
+            if os.path.islink(link):
+                path = os.path.normpath("/".join([os.path.join(os.path.dirname(link), os.readlink(link))] + parts[i:]))
+                break
+    return seen
+roots, closed, reopened = map(json.loads, sys.argv[2:5])
+closed = {s for r in closed for s in steps(r)}
+inside = lambda p: any((p.lower() + "/").startswith(c.lower() + "/") for c in closed)
 fs = {":root": "read", ":slash_tmp": "write", ":tmpdir": "write"}
-fs.update({r: "write" for r in map(real, roots) if not any(r == c or r.startswith(c + "/") for c in shut)})
-fs.update({c: "read" for c in shut})
+fs.update({os.path.realpath(r): "write" for r in roots if not any(map(inside, steps(r)))})
+fs.update({c: "read" for c in closed})
 for r in reopened:
-    if real(r) == name(r):
-        fs[real(r)] = "write"
+    if os.path.islink(r):
+        print("sandbox: %s is a link to %s and is not reopened" % (r, os.path.realpath(r)), file=sys.stderr)
     else:
-        print("sandbox: %s leads to %s and stays read-only" % (r, real(r)), file=sys.stderr)
-fs[real(sys.argv[1]) + "/.git"] = "read"
+        fs[os.path.realpath(r)] = "write"
+fs[os.path.realpath(sys.argv[1]) + "/.git"] = "read"
 print("permissions.run.filesystem={%s}" % ",".join("%s=%s" % (json.dumps(k), json.dumps(v)) for k, v in fs.items()))
 '''
 PINNED_NOTE = ("Swift packages pinned in Package.resolved come from a read-only copy on this node; the shared package cache cannot be written. "
@@ -3150,6 +3163,7 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     mac = on_mac(h)
     closed, reopened = ([remote_path(r, home) for r in rs] for rs in (READ_ONLY_ROOTS, REOPENED_ROOTS))
     if mac:
+        closed.append(rdir + "/packages.gitconfig")
         L += ["mkdir -p " + " ".join(shlex.quote(r) for r in reopened),
               PINNED_PACKAGES_SH % (shlex.quote(PINNED_PACKAGES_PY), shlex.quote(src), shlex.quote(remote_path(SWIFTPM_CACHE, home))), 'pins 2> "$D/stderr.log"']
     if mac and getattr(a, "engine", "codex") != "pi":
@@ -3170,7 +3184,7 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
         L += verify_gate_lines(h, a, home, src)
     if webapp:
         L.append('pg_ctl -D "$D/pg" -m fast stop >/dev/null 2>&1')
-    L += ["dirty=$(git -C %s status --short | wc -l | tr -d ' ')" % shlex.quote(src),
+    L += ["dirty=$(%s -C %s status --short | wc -l | tr -d ' ')" % ("/usr/bin/git" if mac else "git", shlex.quote(src)),
           "echo \"local codex %s exit=$rc wt=%s dirty=$dirty end=$(date +%%s)\" > \"$D/exit-status.tmp\" && mv \"$D/exit-status.tmp\" \"$D/exit-status\""
           % (a.task, src)]
     return "\n".join(L) + "\n"
