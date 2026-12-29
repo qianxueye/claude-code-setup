@@ -3022,7 +3022,7 @@ def web_deps_lines(src: str) -> List[str]:
 SWIFTPM_CACHE = "~/Library/Caches/org.swift.swiftpm"
 READ_ONLY_ROOTS = (SWIFTPM_CACHE, "~/.swiftpm")
 REOPENED_ROOTS = (SWIFTPM_CACHE + "/manifests",)
-# Prints a git config that points git at the cached copy (argv 2) of each package the checkout (argv 1) pins and the cache holds, spelled with and without .git.
+# Prints a git config that points git at the cached copy (argv 2) of each package the checkout (argv 1) pins and the cache holds, spelled with and without one .git.
 # file:// because a plain path hard-links. git matches prefixes, so an address that goes on with any further character is mapped to itself, which leaves it alone.
 PINNED_PACKAGES_PY = r'''
 import glob, json, os, re, subprocess, sys
@@ -3050,7 +3050,7 @@ for name in os.fsdecode(git("-C", src, "-c", "core.fsmonitor=false", "ls-files",
     except (OSError, ValueError, AttributeError, TypeError):
         continue
 for key, (names, revs) in pins.items():
-    for repo, origin in held.get(key, []) if key else []:
+    for repo, origin in held.get(key, []) if key and not key.endswith(".git") else []:
         if all(git("-C", repo, "cat-file", "-e", r + "^{commit}").returncode == 0 for r in revs):
             found.update({u: "file://" + repo for n in names | {origin} for u in (n, short(n), short(n) + ".git")})
             break
@@ -3071,50 +3071,62 @@ PINNED_PACKAGES_SH = """pins() {
 # Prints the Codex permission profile from the checkout (argv 1) and three lists: writable, closed and reopened folders. Links are followed here, on the node.
 # steps() and protect() are the text of pi-exec.py.
 CODEX_PROFILE_PY = r'''
-import json, os, sys
+import errno, json, os, sys
 
 
 def steps(path):
-    """The places the system passes on its way to `path`, in its order and with the end last; None past 40 links."""
-    todo, at, seen, links = os.path.join(os.getcwd(), path).split("/")[::-1], "/", [], 0
+    """The places the system passes on its way to `path`, and those of them that stand for `path` itself, the end last in both; None if it cannot get there.
+
+    A part that does not exist yet is passed; more than 40 links, `..` after a missing part and every other error of the system end the walk."""
+    todo, at, seen, own, links = os.path.join(os.getcwd(), path).split("/")[::-1], "/", [], [], 0
     while todo:
         part = todo.pop()
-        if part in ("", "."):
+        if not part:
             continue
-        at = os.path.dirname(at) if part == ".." else os.path.join(at, part)
-        seen.append(at)
-        if os.path.islink(at):
-            links += 1
-            if links > 40:
+        place = {".": at, "..": os.path.dirname(at)}.get(part, os.path.join(at, part))
+        seen.append(place)
+        if not any(todo):
+            own.append(place)
+        try:
+            target = os.readlink(os.path.join(at, part))
+        except OSError as e:
+            if e.errno != errno.EINVAL and (e.errno != errno.ENOENT or part in (".", "..")):
                 return None
-            target = os.readlink(at)
-            todo += target.split("/")[::-1]
-            at = "/" if target.startswith("/") else os.path.dirname(at)
-    return seen + [at]
+            at = place
+            continue
+        links += 1
+        if links > 40:
+            return None
+        todo += target.split("/")[::-1]
+        at = "/" if target.startswith("/") else at
+    return seen + [at], own + [at]
 
 
 def protect(roots, closed, reopened):
     """The writable, closed and reopened folders, each at the end of its walk; a closed one also by its own spelling and by every link that stands for it.
 
-    A root that passes a closed folder or does not resolve is dropped, a reopened link stays closed, a closed folder that does not resolve raises."""
-    shut, free, back = set(), set(), set()
-    for r in closed:
+    A root that passes a closed folder or does not resolve is dropped, a closed folder that does not resolve raises.
+    A reopened folder is opened by its path under the end of the closed one, never by the end of a link, so a link put there later opens nothing."""
+    ends, shut, free, back = {}, set(), set(), set()
+    for r in (os.path.join(os.getcwd(), r) for r in closed):
         walk = steps(r)
         if not walk:
             raise ValueError("the closed folder %s does not resolve" % r)
-        shut.update([os.path.join(os.getcwd(), r)], (p for p in walk if steps(p)[-1] == walk[-1]))
+        ends[r] = walk[1][-1]
+        shut.update([r], walk[1])
     for r in roots:
         walk = steps(r)
         if not walk:
             sys.stderr.write("sandbox: %s does not resolve and is not writable\n" % r)
-        elif not any((p.lower() + "/").startswith(c.lower() + "/") for p in walk for c in shut):
-            free.add(walk[-1])
-    for r in reopened:
-        walk = steps(r)
-        if not walk or os.path.islink(r):
-            sys.stderr.write("sandbox: %s is a link or does not resolve and stays closed\n" % r)
+        elif not any((p.lower() + "/").startswith(c.lower() + "/") for p in walk[0] for c in shut):
+            free.add(walk[1][-1])
+    for r in (os.path.join(os.getcwd(), r) for r in reopened):
+        path = next((ends[c] + r[len(c):] for c in ends if r.startswith(c + "/")), None)
+        walk = path and steps(path)
+        if walk and walk[1][-1] == path:
+            back.add(path)
         else:
-            back.add(walk[-1])
+            sys.stderr.write("sandbox: %s is a link or does not resolve and stays closed\n" % r)
     return sorted(free), sorted(shut), sorted(back)
 
 
