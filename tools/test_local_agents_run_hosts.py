@@ -167,7 +167,7 @@ def test_run_ships_bundles_and_starts_detached_run(env, capsys):
     assert "python3 /Users/node/w/codex-stall-watch.py --events \"$D/events.jsonl\" --stall-sec 1800 -- /Users/node/codex/bin/codex exec --json" in run
     assert 'default_permissions="run"' in run and 'export HTTPS_PROXY="http://proxy:3128"' in run and 'export TC="/Users/node/tc"' in run
     assert 'export PATH="/opt/homebrew/bin:$TC/cargo/bin:$PATH"' in run
-    assert '"/Users/node/work/runs/t1"="write","/Users/node/Library/Developer"="write"' in run and "'approval_policy=\"never\"'" in run
+    assert '["/Users/node/work/runs/t1", "/Users/node/Library/Developer"]' in run and "'approval_policy=\"never\"'" in run
     assert tf.getmember("run.sh").mode == 0o755
     bundle = env.tmp / "b.bundle"
     bundle.write_bytes(files["bundles/demo-demo.bundle"])

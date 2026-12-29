@@ -55,15 +55,29 @@ def sbpl(s: str) -> str:
     return '"%s"' % s.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def profile(roots, closed, keydir: str, home: str) -> str:
+def protect(roots, closed, reopened):
+    """The writable, closed and reopened folders with links resolved: nothing inside a closed folder is writable, except a reopened one that is no link."""
+    real = os.path.realpath
+    name = lambda r: os.path.join(real(os.path.dirname(r)), os.path.basename(r))  # noqa: E731  a link is closed itself, not only its target
+    closed = {p for r in closed for p in (real(r), name(r))}
+    roots = {real(r) for r in roots}
+    roots = {r for r in roots if not any(r == c or r.startswith(c + "/") for c in closed)}
+    for r in reopened:
+        if real(r) != name(r):
+            sys.stderr.write("pi-exec: %s leads to %s and stays read-only\n" % (r, real(r)))
+    return sorted(roots), sorted(closed), sorted(name(r) for r in reopened if real(r) == name(r))
+
+
+def profile(roots, closed, reopened, keydir: str, home: str) -> str:
     """Seatbelt profile: everything allowed except writes outside the roots or in `closed`, any access to the key directory and reads of any provider key.
 
-    The last matching rule wins, so the rules run from the shortest path to the longest, a closed one after an open one for the same path."""
-    rules = sorted([(r.count("/"), False, r) for r in roots] + [(r.count("/"), True, r) for r in closed])
+    The last matching rule wins, so the rules run from the shortest path to the longest; a reopened folder cannot be replaced itself."""
+    rules = sorted([(r.count("/"), "allow", "subpath", r) for r in roots + reopened] + [(r.count("/"), "deny", "subpath", r) for r in closed]
+                   + [(r.count("/"), "deny", "literal", r) for r in reopened])
     devices = ['(literal "/dev/null")', '(literal "/dev/zero")', '(literal "/dev/tty")', '(regex #"^/dev/fd/")', '(regex #"^/dev/ttys[0-9]+$")']
     keys = '(regex #"^%s/\\.[^/]+/api_key$")' % re.sub(r'([.^$|?*+()\[\]{}\\"])', r"\\\1", home)
     return "\n".join(["(version 1)", "(allow default)", "(deny file-write*)", "(allow file-write* %s)" % " ".join(devices)]
-                     + ["(%s file-write* (subpath %s))" % ("deny" if shut else "allow", sbpl(r)) for _, shut, r in rules] + [
+                     + ["(%s file-write* (%s %s))" % (act, kind, sbpl(r)) for _, act, kind, r in rules] + [
                       "(deny file-read* file-write* (subpath %s))" % sbpl(keydir), "(deny file-read* %s)" % keys]) + "\n"
 
 
@@ -189,12 +203,11 @@ def main() -> int:
     scrub = (lambda s: s.replace(key, "[redacted]")) if key else (lambda s: s)  # noqa: E731
 
     try:
-        roots = json.loads(a.cfg.get("sandbox_workspace_write.writable_roots", "[]"))
-        closed = json.loads(a.cfg.get("sandbox_workspace_write.read_only_roots", "[]"))
+        roots, closed, reopened = ([os.path.expanduser(r) for r in json.loads(a.cfg.get("sandbox_workspace_write." + k, "[]"))]
+                                   for k in ("writable_roots", "read_only_roots", "reopened_roots"))
     except ValueError:
-        die_env("writable_roots or read_only_roots is not JSON")
-    closed = sorted({os.path.realpath(os.path.expanduser(r)) for r in closed})
-    roots = sorted({os.path.realpath(os.path.expanduser(r)) for r in roots + [a.cwd, "/tmp", os.environ.get("TMPDIR") or "/tmp"]})
+        die_env("writable_roots, read_only_roots or reopened_roots is not JSON")
+    roots, closed, reopened = protect(roots + [a.cwd, "/tmp", os.environ.get("TMPDIR") or "/tmp"], closed, reopened)
     agent_dir = os.path.join(rdir, "pi-agent")
     os.makedirs(agent_dir, exist_ok=True)
     proxy = None
@@ -214,7 +227,7 @@ def main() -> int:
     elif has_models:
         shutil.copyfile(models, os.path.join(agent_dir, "models.json"))
     effort = a.cfg.get("model_reasoning_effort", "high").strip("'\"")
-    cmd = ["/usr/bin/sandbox-exec", "-p", profile(roots, closed, os.path.realpath(os.path.dirname(keyfile)), os.path.realpath(os.path.expanduser("~"))), pi,
+    cmd = ["/usr/bin/sandbox-exec", "-p", profile(roots, closed, reopened, os.path.realpath(os.path.dirname(keyfile)), os.path.realpath(os.path.expanduser("~"))), pi,
            "--mode", "json", "--no-session", "--provider", provider, "--model", model, "--thinking", THINKING.get(effort, effort)]
     standing = os.path.expanduser("~/.codex/AGENTS.md")  # the Codex hosts' standing run rules apply to pi runs too
     if os.path.isfile(standing):

@@ -3022,34 +3022,67 @@ def web_deps_lines(src: str) -> List[str]:
 SWIFTPM_CACHE = "~/Library/Caches/org.swift.swiftpm"
 READ_ONLY_ROOTS = (SWIFTPM_CACHE, "~/.swiftpm")
 REOPENED_ROOTS = (SWIFTPM_CACHE + "/manifests",)
-# Prints exports that point git at the cached copy (argv 2) of each package the checkout (argv 1) pins and the cache holds; file:// because a plain path hard-links.
+# Prints NUL-separated git settings (key, value) that point git at the cached copy (argv 2) of each package the checkout (argv 1) pins and the cache holds.
+# file:// because a plain path hard-links; an address is mapped with and without .git, but never when it is a prefix of a pinned one that is not held.
 PINNED_PACKAGES_PY = r'''
-import glob, json, os, shlex, subprocess, sys
+import glob, json, os, subprocess, sys
 src, cache = sys.argv[1], os.path.realpath(sys.argv[2])
-git = lambda *a: subprocess.run(("git",) + a, capture_output=True, text=True)
-norm = lambda u: (u[:-4] if u.endswith(".git") else u).lower()
-held = {}
-for repo in glob.glob(cache + "/repositories/*"):
-    held[norm(git("config", "-f", repo + "/config", "remote.origin.url").stdout.strip())] = repo
-pins = {}
-for name in git("-C", src, "ls-files", "-z", "*Package.resolved").stdout.split("\0"):
+git = lambda *a: subprocess.run(("git",) + a, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+short = lambda u: u[:-4] if u.endswith(".git") else u
+held, pins, found = {}, {}, {}
+for repo in sorted(glob.glob(cache + "/repositories/*")):
+    origin = short(os.fsdecode(git("config", "-f", repo + "/config", "remote.origin.url").stdout).strip())
+    held.setdefault(origin.lower(), []).append((repo, origin))
+for name in os.fsdecode(git("-C", src, "-c", "core.fsmonitor=false", "ls-files", "-coz", "--exclude-standard", "--", "*Package.resolved").stdout).split("\0"):
     try:
-        doc = json.load(open(os.path.join(src, name)))
-    except (OSError, ValueError):
+        if not os.path.isfile(os.path.join(src, name)):
+            continue
+        with open(os.path.join(src, name), encoding="utf-8") as f:
+            doc = json.load(f)
+        for p in doc.get("pins") or (doc.get("object") or {}).get("pins") or []:
+            url = short(p.get("location") or p.get("repositoryURL") or "")
+            names, revs = pins.setdefault(url.lower(), (set(), set()))
+            names.add(url)
+            revs.add((p.get("state") or {}).get("revision") or "")
+    except (OSError, ValueError, AttributeError, TypeError):
         continue
-    for p in doc.get("pins") or (doc.get("object") or {}).get("pins") or []:
-        pins.setdefault(p.get("location") or p.get("repositoryURL") or "", set()).add((p.get("state") or {}).get("revision") or "")
-found = {}
-for url, revs in pins.items():
-    repo = held.get(norm(url))
-    if url and repo and all(git("-C", repo, "cat-file", "-e", r + "^{commit}").returncode == 0 for r in revs):
-        found[url] = repo
-found = {u: r for u, r in found.items() if not any(o != u and o.startswith(u) and o not in found for o in pins)}
-n = int(os.environ.get("GIT_CONFIG_COUNT") or 0)
-for url, repo in sorted(found.items()):
-    print("export GIT_CONFIG_KEY_%d=%s GIT_CONFIG_VALUE_%d=%s" % (n, shlex.quote("url.file://%s.insteadOf" % repo), n, shlex.quote(url)))
-    n += 1
-print("export GIT_CONFIG_COUNT=%d" % n)
+for key, (names, revs) in pins.items():
+    for repo, origin in held.get(key, []) if key else []:
+        if all(git("-C", repo, "cat-file", "-e", r + "^{commit}").returncode == 0 for r in revs):
+            found.update({u + end: repo for u in names | {origin} for end in ("", ".git")})
+            break
+away = {u + end for names, _ in pins.values() for u in names for end in ("", ".git")} - set(found)
+for url in sorted(found, key=lambda u: (-len(u), u)):
+    if not any(o.startswith(url) for o in away):
+        sys.stdout.buffer.write(os.fsencode("url.file://%s.insteadOf\0%s\0" % (found[url], url)))
+'''
+# The settings are read, never evaluated; 3 is the number of git settings run.sh exports itself.
+PINNED_PACKAGES_SH = """pins() {
+  local n=3 k v
+  while IFS= read -r -d '' k && IFS= read -r -d '' v; do
+    case "$k" in url.file:///*.insteadOf) ;; *) continue ;; esac
+    export "GIT_CONFIG_KEY_$n=$k" "GIT_CONFIG_VALUE_$n=$v"; n=$((n + 1))
+  done < <(/usr/bin/python3 -I -c %s %s %s)
+  export GIT_CONFIG_COUNT=$n
+}"""
+# Prints the Codex permission profile from the checkout (argv 1) and three lists: writable, closed and reopened folders. Links are resolved here, on the node.
+# Nothing inside a closed folder is writable, except a reopened one that is no link.
+CODEX_PROFILE_PY = r'''
+import json, os, sys
+real = os.path.realpath
+name = lambda r: os.path.join(real(os.path.dirname(r)), os.path.basename(r))
+roots, shut, reopened = map(json.loads, sys.argv[2:5])
+shut = {p for r in shut for p in (real(r), name(r))}
+fs = {":root": "read", ":slash_tmp": "write", ":tmpdir": "write"}
+fs.update({r: "write" for r in map(real, roots) if not any(r == c or r.startswith(c + "/") for c in shut)})
+fs.update({c: "read" for c in shut})
+for r in reopened:
+    if real(r) == name(r):
+        fs[real(r)] = "write"
+    else:
+        print("sandbox: %s leads to %s and stays read-only" % (r, real(r)), file=sys.stderr)
+fs[real(sys.argv[1]) + "/.git"] = "read"
+print("permissions.run.filesystem={%s}" % ",".join("%s=%s" % (json.dumps(k), json.dumps(v)) for k, v in fs.items()))
 '''
 PINNED_NOTE = ("Swift packages pinned in Package.resolved come from a read-only copy on this node; the shared package cache cannot be written. "
                "For a command that needs a newer version of one, set GIT_CONFIG_COUNT=3. ")
@@ -3068,25 +3101,20 @@ def on_mac(h: Cfg) -> bool:
     return h.get("os") != "linux"
 
 
-def pinned_packages(h: Cfg, home: str, src: str) -> str:
-    """The run.sh command that lets a Mac node resolve the packages it holds without signing in; empty elsewhere."""
-    if not on_mac(h):
-        return ""
-    return 'eval "$(python3 -c %s %s %s)"' % (shlex.quote(PINNED_PACKAGES_PY), shlex.quote(src), shlex.quote(remote_path(SWIFTPM_CACHE, home)))
-
-
 def verify_gate_lines(h: Cfg, a: argparse.Namespace, home: str, src: str) -> List[str]:
     """run.sh lines: after a clean Codex exit, wait for the dispatcher's go file, then run the verify script with the environment still up."""
     g = shlex.quote(gate_dir(h, home) + "/" + a.task)
-    pinned = pinned_packages(h, home, src)  # again, as the executor may have changed the pins
+    cmd = "python3 -c %s %d bash %s.verify.sh" % (shlex.quote(VERIFY_TIMEOUT_PY), a.verify_timeout, g)
+    if on_mac(h):  # the pins again, as the executor may have changed them; -I: nothing is imported from the checkout
+        cmd = "{ pins; /usr/bin/python3 -I%s; }" % cmd[len("python3"):]
     return [
         'if [ "$rc" = 0 ] && [ -f %s.verify.sh ] && [ ! -e %s.abort ]; then' % (g, g),
         '  : > %s.wait; go=skip' % g,
         '  for _ in $(seq %d); do if [ -s %s.go ]; then go=$(head -c 16 %s.go); break; fi; [ -e %s.abort ] && break; sleep 1; done'
         % (a.verify_gate_sec, g, g, g),
         '  if [ "$go" = verify ]; then',
-        '    (cd %s && %spython3 -c %s %d bash %s.verify.sh) > "$D/verify.log" 2>&1; echo $? > %s.verify-rc.tmp && mv %s.verify-rc.tmp %s.verify-rc'
-        % (shlex.quote(src), pinned and "GIT_CONFIG_COUNT=3; " + pinned + "; ", shlex.quote(VERIFY_TIMEOUT_PY), a.verify_timeout, g, g, g, g),
+        '    (cd %s && %s) > "$D/verify.log" 2>&1; echo $? > %s.verify-rc.tmp && mv %s.verify-rc.tmp %s.verify-rc'
+        % (shlex.quote(src), cmd, g, g, g),
         '  else echo skip > %s.verify-rc; fi' % g,
         'fi',
     ]
@@ -3120,26 +3148,23 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     if web:
         L += web_deps_lines(src)
     mac = on_mac(h)
-    closed = [remote_path(r, home) for r in READ_ONLY_ROOTS] if mac else []
-    opened = [remote_path(r, home) for r in REOPENED_ROOTS] if mac else []
+    closed, reopened = ([remote_path(r, home) for r in rs] for rs in (READ_ONLY_ROOTS, REOPENED_ROOTS))
     if mac:
-        L.append(pinned_packages(h, home, src))
+        L += ["mkdir -p " + " ".join(shlex.quote(r) for r in reopened),
+              PINNED_PACKAGES_SH % (shlex.quote(PINNED_PACKAGES_PY), shlex.quote(src), shlex.quote(remote_path(SWIFTPM_CACHE, home))), 'pins 2> "$D/stderr.log"']
     if mac and getattr(a, "engine", "codex") != "pi":
-        fs = {":root": "read", ":slash_tmp": "write", ":tmpdir": "write", src + "/.git": "read"}
-        fs.update({r: "write" for r in roots if r not in closed}, **{r: "read" for r in closed}, **{r: "write" for r in opened})
-        sandbox = "-c %s -c %s -c permissions.run.network.enabled=true" % (
-            shlex.quote('default_permissions="run"'),
-            shlex.quote("permissions.run.filesystem={%s}" % ",".join("%s=%s" % (json.dumps(k), json.dumps(v)) for k, v in fs.items())))
+        L.append('profile=$(/usr/bin/python3 -I -c %s %s 2>> "$D/stderr.log")'
+                 % (shlex.quote(CODEX_PROFILE_PY), " ".join(shlex.quote(x) for x in [src] + [json.dumps(r) for r in (roots, closed, reopened)])))
+        sandbox = """-c 'default_permissions="run"' -c "$profile" -c permissions.run.network.enabled=true"""  # an empty profile ends the run
     else:
-        sandbox = "-s workspace-write -c sandbox_workspace_write.network_access=true -c " + shlex.quote(
-            "sandbox_workspace_write.writable_roots=" + json.dumps([r for r in roots if r not in closed] + opened))
-        if closed:
-            sandbox += " -c " + shlex.quote("sandbox_workspace_write.read_only_roots=" + json.dumps(closed))
+        sandbox = "-s workspace-write -c sandbox_workspace_write.network_access=true"
+        for key, val in [("writable_roots", roots)] + ([("read_only_roots", closed), ("reopened_roots", reopened)] if mac else []):
+            sandbox += " -c " + shlex.quote("sandbox_workspace_write.%s=%s" % (key, json.dumps(val)))
     L.append("python3 %s --events \"$D/events.jsonl\" --stall-sec %d -- %s exec --json -C %s -m %s %s "
              "-c 'approval_policy=\"never\"' -c model_reasoning_effort=%s "
-             "-o \"$D/last-message.md\" - < \"$D/prompt.txt\" > \"$D/events.jsonl\" 2> \"$D/stderr.log\""
+             "-o \"$D/last-message.md\" - < \"$D/prompt.txt\" > \"$D/events.jsonl\" %s \"$D/stderr.log\""
              % (shlex.quote(watch), a.stall_sec or 1800, shlex.quote(codex), shlex.quote(src), shlex.quote(a.model),
-                sandbox, shlex.quote(a.effort)))
+                sandbox, shlex.quote(a.effort), "2>>" if mac else "2>"))
     L.append("rc=$?")
     if getattr(a, "verify_file", None):
         L += verify_gate_lines(h, a, home, src)
