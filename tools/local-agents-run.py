@@ -2862,8 +2862,10 @@ PLAIN_PY = ("import errno,os,stat\n"
             "REFUSED=(errno.ELOOP,errno.ENOTDIR,errno.ENXIO,errno.EOPNOTSUPP)\n"
             "def plain(d,n):\n"
             " f=os.open(d,os.O_RDONLY)\n"
-            " for x in n.split('/'): g=os.open(x,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=f); os.close(f); f=g\n"
-            " if not stat.S_ISREG(os.fstat(f).st_mode): raise OSError(errno.ELOOP,'not a plain file')\n"
+            " try:\n"
+            "  for x in n.split('/'): g=os.open(x,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=f); os.close(f); f=g\n"
+            "  if not stat.S_ISREG(os.fstat(f).st_mode): raise OSError(errno.ELOOP,'not a plain file')\n"
+            " except OSError: os.close(f); raise\n"
             " return os.fdopen(f,'rb')\n")
 READ_REFUSED = 3  # exit code of READ_PY for a link or anything else that is no plain file
 READ_PY = PLAIN_PY + ("import sys\n"
@@ -3865,6 +3867,8 @@ def refresh_hosts() -> None:
             ent.update(ok=True, error="", checked_at=now, other=foreign_codex(info["ps"], work))
             for d, st in info["runs"].items():
                 previous = ent["runs"].get(d) or {}
+                if st["alive"]:
+                    st["exit"] = ""  # ended after its live check: the next poll reads the end together with the last events
                 # A run dispatched without --wait has no process left to report its end; the first poll that sees it does.
                 if st["exit"] and not same_run_ended(previous, st["pid"]):
                     for m in mine:

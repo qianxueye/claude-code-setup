@@ -125,6 +125,7 @@ def invocations(cmd, cwd=None):
         yield from invocations(body, cwd)
     for part in substitutions(cmd):
         yield from invocations(part, cwd)
+        cmd = cmd.replace("$(%s)" % part, "$_").replace("`%s`" % part, "$_")  # one word of the command around it
     toks, ok = tokenize(cmd)
     if not ok:
         for m in RAW_STASH.finditer(cmd):
@@ -202,27 +203,30 @@ def runs_stash(cmd: str) -> bool:
 
 
 REMOTE_COPY = {"scp", "rsync"}
-UNBRACED = re.compile(r"\$([A-Za-z_][A-Za-z_0-9]*):([A-Za-z][^\s'\";&|()<>`]*)")
+UNBRACED = re.compile(r"\$[A-Za-z_][A-Za-z_0-9]*(?=:[A-Za-z])")
+MARKED = re.compile(r"\$(\w+)\0:([A-Za-z][^\s'\";&|()<>`]*)")
 ZSH_MODIFIERS = set("aAcefFghlPqQrstuwW")  # p and x change nothing outside history expansion
 
 
 def modifier_hits(cmd):
-    """(text, name, rest) of each unbraced `$NAME:<letter>` that zsh expands: outside single quotes and heredoc bodies."""
+    """(name, rest) of each unbraced `$NAME:<letter>` that zsh changes in a git, scp or rsync argument, not in single quotes or heredoc bodies."""
     text, _ = split_heredocs(cmd)
-    quote, i, hits = None, 0, []
+    quote, i, marked = None, 0, ""
     while i < len(text):
         ch = text[i]
-        if ch == "\\" and quote != "'":
-            i += 2
-            continue
+        n = 2 if ch == "\\" and quote != "'" else 1
         if ch in {"'", '"'} and quote in (None, ch):
             quote = None if quote else ch
         elif ch == "$" and quote != "'":
             m = UNBRACED.match(text, i)
             if m:
-                hits.append((m.group(0), m.group(1), m.group(2)))
-        i += 1
-    return hits
+                marked += m.group(0) + "\0"  # the mark stays with the argument when the command is split
+                i = m.end()
+                continue
+        marked += text[i:i + n]
+        i += n
+    return [(name, rest) for inv in invocations(marked) for arg in inv["args"] for name, rest in MARKED.findall(arg)
+            if inv["sub"] in REMOTE_COPY or rest[0] in ZSH_MODIFIERS]
 
 
 BYPASS_ARGS = {"--no-gpg-sign", "--no-verify"}
@@ -262,10 +266,9 @@ def main() -> None:
     if any(bypasses(inv) for inv in invs):
         print(BYPASS_REFUSAL, file=sys.stderr)
         sys.exit(2)
-    for hit, name, rest in modifier_hits(cmd):
-        if any("$%s:%s" % (name, rest[0]) in arg for inv in invs if inv["sub"] in REMOTE_COPY or rest[0] in ZSH_MODIFIERS for arg in inv["args"]):
-            print(MODIFIER_REFUSAL % (hit, name, name, rest), file=sys.stderr)
-            sys.exit(2)
+    for name, rest in modifier_hits(cmd):
+        print(MODIFIER_REFUSAL % ("$%s:%s" % (name, rest), name, name, rest), file=sys.stderr)
+        sys.exit(2)
 
 
 if __name__ == "__main__":
