@@ -144,7 +144,11 @@ def load_config(path: str = CONFIG_PATH) -> Dict[str, Any]:
     try:
         with open(path, encoding="utf-8") as f:
             user = json.load(f)
-    except FileNotFoundError:
+        if not isinstance(user, dict):
+            raise ValueError("not a JSON object")
+    except (OSError, ValueError) as e:  # the defaults stand in only for a missing file that nobody named
+        if not isinstance(e, FileNotFoundError) or path == os.environ.get("RDISPATCH_CONFIG"):
+            raise Refuse("cannot read the configuration %s: %s" % (path, e))
         user = {}
     for k, v in user.items():
         if k == "packages" and isinstance(v, dict) and isinstance(cfg.get(k), dict):
@@ -1445,7 +1449,7 @@ class CodexProvider(Provider):
         d, g = shlex.quote(h["rdir"]), shlex.quote(h["gate"])
         script = "\n".join([
             "[ -d %s ] || echo MISSING" % d,
-            "echo \"EXIT $(cat %s/exit-status 2>/dev/null)\"" % d,
+            "echo \"EXIT $(grep -m 1 '^local codex ' %s/exit-status 2>/dev/null)\"" % d,
             "if kill -0 %d 2>/dev/null; then echo ALIVE 1; else echo ALIVE 0; fi" % int(h["pid"]),
             "[ -e %s.wait ] && echo WAIT" % g,
             "[ -e %s.go ] && echo GO" % g,
@@ -1506,10 +1510,11 @@ class CodexProvider(Provider):
         return r.stdout if isinstance(r.stdout, bytes) else str(r.stdout).encode()
 
     def run_files(self, h: Dict[str, Any], names: List[str]) -> Dict[str, Optional[str]]:
-        """Text of files below the run directory on the node (the last 200 kB of each); None for a missing file."""
-        py = ("import json,os,sys\nd=sys.argv[1]\nout={}\nfor n in sys.argv[2:]:\n p=os.path.join(d,n)\n"
-              " out[n]=open(p,'rb').read()[-200000:].decode('utf-8','replace') if os.path.isfile(p) else None\nprint(json.dumps(out))")
-        r = self._ssh(h, "python3 -c %s %s %s\n" % (shlex.quote(py), shlex.quote(h["rdir"]), " ".join(shlex.quote(n) for n in names)), timeout=120)
+        """Text of files below the run directory on the node (the last 200 kB of each); None for a missing file or a link."""
+        py = self.cl.PLAIN_PY + ("import json,sys\nout={}\nfor n in sys.argv[2:]:\n"
+                                 " try: out[n]=plain(sys.argv[1],n).read()[-200000:].decode('utf-8','replace')\n"
+                                 " except OSError: out[n]=None\nprint(json.dumps(out))")
+        r = self._ssh(h, "python3 -I -c %s %s %s\n" % (shlex.quote(py), shlex.quote(h["rdir"]), " ".join(shlex.quote(n) for n in names)), timeout=120)
         if r.returncode:
             raise InfraError("down", h["node"], "cannot read the run directory: %s" % self.cl.ssh_err(r))
         try:
@@ -1525,8 +1530,8 @@ class CodexProvider(Provider):
         h["gated"] = go
 
     def verify_result(self, h: Dict[str, Any]) -> Tuple[Optional[int], str]:
-        g, d = shlex.quote(h["gate"]), shlex.quote(h["rdir"])
-        r = self._ssh(h, "echo \"RC $(cat %s.verify-rc 2>/dev/null)\"\necho ---\ntail -c 400000 %s/verify.log 2>/dev/null || true\n" % (g, d), timeout=120)
+        g = shlex.quote(h["gate"])
+        r = self._ssh(h, "echo \"RC $(cat %s.verify-rc 2>/dev/null)\"\necho ---\n%s 2>/dev/null || true\n" % (g, self.cl.read_cmd(h["rdir"] + "/verify.log", -400000)), timeout=120)
         if r.returncode:
             raise InfraError("down", h["node"], "cannot read the verify result: %s" % self.cl.ssh_err(r))
         text = self.cl.ssh_text(r)
@@ -1550,7 +1555,7 @@ class CodexProvider(Provider):
             return "lost"
         if code == 124:
             return "stall"
-        r = self._ssh(h, "tail -c 20000 %s/stderr.log 2>/dev/null\n" % shlex.quote(h["rdir"]))
+        r = self._ssh(h, self.cl.read_cmd(h["rdir"] + "/stderr.log", -20000) + " 2>/dev/null\n")
         tail = self.cl.ssh_text(r) if not r.returncode else ""
         with open(os.path.join(h["logdir"], "stderr-tail.log"), "w", encoding="utf-8") as f:
             f.write(tail)
@@ -2457,6 +2462,9 @@ def cmd_run(a: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         spec = validate_spec(json.loads(raw) if raw.strip() else None, cfg)
     except ValueError as e:
         raise Refuse("spec is not valid JSON: %s" % e)
+    why = "" if a.dry_run else load_local_agents_run().ruling_check(spec["rulings"])
+    if why:
+        raise Refuse(why)
     d = make_dispatcher(cfg)
     if a.dry_run:
         base, path, ctx = resolver(cfg)(spec)
@@ -2686,9 +2694,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("id", nargs="?")
     p.set_defaults(fn=cmd_reap)
     a = ap.parse_args(argv)
-    cfg = load_config()
     try:
-        return a.fn(a, cfg)
+        return a.fn(a, load_config())
     except Refuse as e:
         print("rdispatch: refused: %s" % e, file=sys.stderr)
         return 2

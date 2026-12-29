@@ -821,6 +821,28 @@ def note_dispatch(task: str) -> None:
         pass
 
 
+def ruling_check(rulings: List[str]) -> str:
+    """Run the command of ruling-check.json, if there is one, on the rulings a dispatch cites; returns why the launch is refused, or "".
+
+    Exit 3 refuses. A check that cannot run or fails in another way is reported and stops no dispatch."""
+    path = os.environ.get("RULING_CHECK_CONFIG") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "ruling-check.json")
+    if not rulings or not (os.environ.get("RULING_CHECK_CONFIG") or os.path.exists(path)):
+        return ""
+    ids = list(dict.fromkeys(rulings))
+    try:
+        with open(path, encoding="utf-8") as f:
+            conf = json.load(f)
+        code = subprocess.run([os.path.expanduser(x) for x in conf["cmd"]] + ids, timeout=conf["timeout_s"] * len(ids) + 60).returncode
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
+        print("ruling check failed, dispatch goes on: %s" % e, file=sys.stderr)
+        return ""
+    if code == 3:
+        return "answer the findings of the ruling check, then run the same command again"
+    if code:
+        print("ruling check failed, dispatch goes on: exit %d" % code, file=sys.stderr)
+    return ""
+
+
 def cmd_run(a: argparse.Namespace) -> None:
     cfg, tdir, tfile = task_paths(a.repo, a.task)
     quota_gate(a)
@@ -852,6 +874,11 @@ def cmd_run(a: argparse.Namespace) -> None:
     if not getattr(a, "quotes_checked", False) and ("「" in text or "」" in text):  # rdispatch checks only its own text: context slices may quote UI labels
         die("%s quotes text in 「」: rulings, copy and acceptance belong in the records store; "
             "cite their record ids instead (records.py add|update), then run again" % rid)
+    if not getattr(a, "dry_run", False) and not getattr(a, "quotes_checked", False):  # rdispatch has checked its own rulings
+        line = re.search(r"^Rulings:(.*)$", text, re.M)
+        why = ruling_check(re.findall(r"\brul-[A-Za-z0-9][A-Za-z0-9-]*\b", line[1]) if line else [])
+        if why:
+            die(why)
     try:
         with open(tfile, encoding="utf-8") as f:
             disk: Optional[str] = f.read()
@@ -2821,6 +2848,27 @@ def ssh_run(h: Cfg, remote_cmd: str, stdin: Optional[bytes] = None, timeout: int
         return subprocess.CompletedProcess(args, 127, b"", str(e).encode())
 
 
+# A run writes its own folder: a link it leaves there would hand over another file of the node user, so no reader follows one.
+PLAIN_PY = ("import os,stat\n"
+            "def plain(d,n):\n"
+            " f=os.open(d,os.O_RDONLY)\n"
+            " for x in n.split('/'): g=os.open(x,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=f); os.close(f); f=g\n"
+            " if not stat.S_ISREG(os.fstat(f).st_mode): raise OSError('%s is not a plain file'%n)\n"
+            " return os.fdopen(f,'rb')\n")
+READ_PY = PLAIN_PY + ("import sys\n"
+                      "f=plain(sys.argv[1],sys.argv[2]); at,n=int(sys.argv[3]),int(sys.argv[4])\n"
+                      "f.seek(max(0,os.fstat(f.fileno()).st_size+at) if at<0 else at)\n"
+                      "while n:\n"
+                      " b=f.read(min(n,1<<20)); n-=len(b); sys.stdout.buffer.write(b)\n"
+                      " if not b: break\n")
+
+
+def read_cmd(path: str, at: int = 0, n: int = 1 << 40) -> str:
+    """Node command that prints up to n bytes of a file directly in a run folder, from byte `at` (negative: from the end)."""
+    d, name = os.path.split(path)
+    return "python3 -I -c %s %s %s %d %d" % (shlex.quote(READ_PY), shlex.quote(d), shlex.quote(name), at, n)
+
+
 def ssh_text(r: subprocess.CompletedProcess) -> str:
     return r.stdout.decode("utf-8", "replace") if isinstance(r.stdout, bytes) else str(r.stdout or "")
 
@@ -2854,7 +2902,7 @@ def probe_script(h: Cfg, specs: List[Tuple[str, str]], scan: str = "", recorded_
              '  fi',
              "  pid=$(head -n 1 \"$d/pid\" 2>/dev/null); case $pid in *[!0-9]*) pid=;; esac; alive=0",
              "  if [ -n \"$pid\" ] && ps -p \"$pid\" -o command= 2>/dev/null | grep -qF \"$d/run.sh\"; then alive=1; fi",
-             "  echo \"ALIVE $alive\"; echo \"PID $pid\"; echo \"EXIT $(head -1 \"$d/exit-status\" 2>/dev/null)\"",
+             "  echo \"ALIVE $alive\"; echo \"PID $pid\"; echo \"EXIT $(grep -m 1 '^local codex ' \"$d/exit-status\" 2>/dev/null)\"",
              "  echo \"SIZE $(wc -c < \"$d/events.jsonl\" 2>/dev/null | tr -d ' ')\"",
              "  if [ $alive = 1 ] && [ -n \"$repo\" ]; then echo \"CHANGED $(git -C \"$d/src/$repo\" status --porcelain --ignore-submodules=dirty 2>/dev/null | wc -l | tr -d ' ')\"; fi",
              "}"]
@@ -3449,8 +3497,10 @@ def require_stall_watch_text(body: str) -> None:
 
 
 def fetch_remote(h: Cfg, path: str, dest: str, required: bool = True) -> bool:
-    r = ssh_run(h, "cat %s" % shlex.quote(path), timeout=300)
+    r = ssh_run(h, read_cmd(path), timeout=300)
     if r.returncode:
+        if b"\nOSError: " in r.stderr:
+            print("warn: %s on %s was not read: %s" % (path, h["ssh"], r.stderr.decode("utf-8", "replace").strip().splitlines()[-1]))
         if required:
             die("cannot fetch %s from %s (%s); next: retry report" % (path, h["ssh"], ssh_err(r)))
         return False
@@ -3799,7 +3849,7 @@ def mirror_events(h: Cfg, host: str, rdir: str, size: int) -> None:
         have = 0
     if have == size:
         return
-    r = ssh_run(h, "tail -c +%d %s | head -c 8388608" % (have + 1, shlex.quote(rdir + "/events.jsonl")), timeout=30)
+    r = ssh_run(h, read_cmd(rdir + "/events.jsonl", have, 8388608), timeout=30)
     if r.returncode == 0 and r.stdout:
         with open(path, "ab") as f:
             f.write(r.stdout)

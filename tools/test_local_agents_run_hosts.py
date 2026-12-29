@@ -14,7 +14,7 @@ import pytest
 
 SRC = Path(__file__).with_name("local-agents-run.py")
 FAKE_SSH = '''#!/usr/bin/python3
-import json, os, sys
+import json, os, shlex, sys
 d = os.environ["FAKE_SSH_DIR"]
 args = sys.argv[1:]
 cmd = args[-1]
@@ -33,15 +33,12 @@ if cmd == "bash -s":
         out("probe.out")
     else:
         sys.stdout.write("PID 4242\\n")
-elif cmd.startswith("tail -c +"):
-    p = os.path.join(d, "files", "events.jsonl")
-    skip = int(cmd.split("+")[1].split()[0]) - 1
-    sys.stdout.buffer.write(open(p, "rb").read()[skip:] if os.path.exists(p) else b"")
-elif cmd.startswith("cat "):
-    p = os.path.join(d, "files", os.path.basename(cmd.split()[-1].strip("'")))
+elif cmd.startswith("python3 -I -c "):
+    name, skip = shlex.split(cmd)[-3:-1]
+    p = os.path.join(d, "files", name)
     if not os.path.exists(p):
         sys.exit(1)
-    sys.stdout.buffer.write(open(p, "rb").read())
+    sys.stdout.buffer.write(open(p, "rb").read()[int(skip):])
 elif "git diff --binary" in cmd:
     out("node.patch")
 '''
