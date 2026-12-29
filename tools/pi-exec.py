@@ -55,12 +55,15 @@ def sbpl(s: str) -> str:
     return '"%s"' % s.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def profile(roots, keydir: str, home: str) -> str:
-    """Seatbelt profile: everything allowed except writes outside the roots, any access to the key directory and reads of any provider key."""
-    allow = ["(subpath %s)" % sbpl(r) for r in roots]
-    allow += ['(literal "/dev/null")', '(literal "/dev/zero")', '(literal "/dev/tty")', '(regex #"^/dev/fd/")', '(regex #"^/dev/ttys[0-9]+$")']
+def profile(roots, closed, keydir: str, home: str) -> str:
+    """Seatbelt profile: everything allowed except writes outside the roots or in `closed`, any access to the key directory and reads of any provider key.
+
+    The last matching rule wins, so the rules run from the shortest path to the longest, a closed one after an open one for the same path."""
+    rules = sorted([(r.count("/"), False, r) for r in roots] + [(r.count("/"), True, r) for r in closed])
+    devices = ['(literal "/dev/null")', '(literal "/dev/zero")', '(literal "/dev/tty")', '(regex #"^/dev/fd/")', '(regex #"^/dev/ttys[0-9]+$")']
     keys = '(regex #"^%s/\\.[^/]+/api_key$")' % re.sub(r'([.^$|?*+()\[\]{}\\"])', r"\\\1", home)
-    return "\n".join(["(version 1)", "(allow default)", "(deny file-write*)", "(allow file-write* %s)" % " ".join(allow),
+    return "\n".join(["(version 1)", "(allow default)", "(deny file-write*)", "(allow file-write* %s)" % " ".join(devices)]
+                     + ["(%s file-write* (subpath %s))" % ("deny" if shut else "allow", sbpl(r)) for _, shut, r in rules] + [
                       "(deny file-read* file-write* (subpath %s))" % sbpl(keydir), "(deny file-read* %s)" % keys]) + "\n"
 
 
@@ -187,8 +190,10 @@ def main() -> int:
 
     try:
         roots = json.loads(a.cfg.get("sandbox_workspace_write.writable_roots", "[]"))
+        closed = json.loads(a.cfg.get("sandbox_workspace_write.read_only_roots", "[]"))
     except ValueError:
-        die_env("writable_roots is not JSON")
+        die_env("writable_roots or read_only_roots is not JSON")
+    closed = sorted({os.path.realpath(os.path.expanduser(r)) for r in closed})
     roots = sorted({os.path.realpath(os.path.expanduser(r)) for r in roots + [a.cwd, "/tmp", os.environ.get("TMPDIR") or "/tmp"]})
     agent_dir = os.path.join(rdir, "pi-agent")
     os.makedirs(agent_dir, exist_ok=True)
@@ -209,7 +214,7 @@ def main() -> int:
     elif has_models:
         shutil.copyfile(models, os.path.join(agent_dir, "models.json"))
     effort = a.cfg.get("model_reasoning_effort", "high").strip("'\"")
-    cmd = ["/usr/bin/sandbox-exec", "-p", profile(roots, os.path.realpath(os.path.dirname(keyfile)), os.path.realpath(os.path.expanduser("~"))), pi,
+    cmd = ["/usr/bin/sandbox-exec", "-p", profile(roots, closed, os.path.realpath(os.path.dirname(keyfile)), os.path.realpath(os.path.expanduser("~"))), pi,
            "--mode", "json", "--no-session", "--provider", provider, "--model", model, "--thinking", THINKING.get(effort, effort)]
     standing = os.path.expanduser("~/.codex/AGENTS.md")  # the Codex hosts' standing run rules apply to pi runs too
     if os.path.isfile(standing):

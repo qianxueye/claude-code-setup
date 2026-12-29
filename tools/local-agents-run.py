@@ -3018,6 +3018,41 @@ def web_deps_lines(src: str) -> List[str]:
     ]
 
 
+# Shared by CI and every run: executors read them; xcodebuild fails unless it can write the manifests folder.
+SWIFTPM_CACHE = "~/Library/Caches/org.swift.swiftpm"
+READ_ONLY_ROOTS = (SWIFTPM_CACHE, "~/.swiftpm")
+REOPENED_ROOTS = (SWIFTPM_CACHE + "/manifests",)
+# Prints exports that point git at the cached copy (argv 2) of each package the checkout (argv 1) pins and the cache holds; file:// because a plain path hard-links.
+PINNED_PACKAGES_PY = r'''
+import glob, json, os, shlex, subprocess, sys
+src, cache = sys.argv[1], os.path.realpath(sys.argv[2])
+git = lambda *a: subprocess.run(("git",) + a, capture_output=True, text=True)
+norm = lambda u: (u[:-4] if u.endswith(".git") else u).lower()
+held = {}
+for repo in glob.glob(cache + "/repositories/*"):
+    held[norm(git("config", "-f", repo + "/config", "remote.origin.url").stdout.strip())] = repo
+pins = {}
+for name in git("-C", src, "ls-files", "-z", "*Package.resolved").stdout.split("\0"):
+    try:
+        doc = json.load(open(os.path.join(src, name)))
+    except (OSError, ValueError):
+        continue
+    for p in doc.get("pins") or (doc.get("object") or {}).get("pins") or []:
+        pins.setdefault(p.get("location") or p.get("repositoryURL") or "", set()).add((p.get("state") or {}).get("revision") or "")
+found = {}
+for url, revs in pins.items():
+    repo = held.get(norm(url))
+    if url and repo and all(git("-C", repo, "cat-file", "-e", r + "^{commit}").returncode == 0 for r in revs):
+        found[url] = repo
+found = {u: r for u, r in found.items() if not any(o != u and o.startswith(u) and o not in found for o in pins)}
+n = int(os.environ.get("GIT_CONFIG_COUNT") or 0)
+for url, repo in sorted(found.items()):
+    print("export GIT_CONFIG_KEY_%d=%s GIT_CONFIG_VALUE_%d=%s" % (n, shlex.quote("url.file://%s.insteadOf" % repo), n, shlex.quote(url)))
+    n += 1
+print("export GIT_CONFIG_COUNT=%d" % n)
+'''
+PINNED_NOTE = ("Swift packages pinned in Package.resolved come from a read-only copy on this node; the shared package cache cannot be written. "
+               "For a command that needs a newer version of one, set GIT_CONFIG_COUNT=3. ")
 VERIFY_TIMEOUT_PY = ("import os,signal,subprocess,sys\n"
                      "p=subprocess.Popen(sys.argv[2:],start_new_session=True)\n"
                      "try:\n sys.exit(p.wait(timeout=int(sys.argv[1])))\n"
@@ -3029,17 +3064,29 @@ def gate_dir(h: Cfg, home: str) -> str:
     return remote_path(h["work_root"], home).rstrip("/") + "/.rdispatch"
 
 
+def on_mac(h: Cfg) -> bool:
+    return h.get("os") != "linux"
+
+
+def pinned_packages(h: Cfg, home: str, src: str) -> str:
+    """The run.sh command that lets a Mac node resolve the packages it holds without signing in; empty elsewhere."""
+    if not on_mac(h):
+        return ""
+    return 'eval "$(python3 -c %s %s %s)"' % (shlex.quote(PINNED_PACKAGES_PY), shlex.quote(src), shlex.quote(remote_path(SWIFTPM_CACHE, home)))
+
+
 def verify_gate_lines(h: Cfg, a: argparse.Namespace, home: str, src: str) -> List[str]:
     """run.sh lines: after a clean Codex exit, wait for the dispatcher's go file, then run the verify script with the environment still up."""
     g = shlex.quote(gate_dir(h, home) + "/" + a.task)
+    pinned = pinned_packages(h, home, src)  # again, as the executor may have changed the pins
     return [
         'if [ "$rc" = 0 ] && [ -f %s.verify.sh ] && [ ! -e %s.abort ]; then' % (g, g),
         '  : > %s.wait; go=skip' % g,
         '  for _ in $(seq %d); do if [ -s %s.go ]; then go=$(head -c 16 %s.go); break; fi; [ -e %s.abort ] && break; sleep 1; done'
         % (a.verify_gate_sec, g, g, g),
         '  if [ "$go" = verify ]; then',
-        '    (cd %s && python3 -c %s %d bash %s.verify.sh) > "$D/verify.log" 2>&1; echo $? > %s.verify-rc.tmp && mv %s.verify-rc.tmp %s.verify-rc'
-        % (shlex.quote(src), shlex.quote(VERIFY_TIMEOUT_PY), a.verify_timeout, g, g, g, g),
+        '    (cd %s && %spython3 -c %s %d bash %s.verify.sh) > "$D/verify.log" 2>&1; echo $? > %s.verify-rc.tmp && mv %s.verify-rc.tmp %s.verify-rc'
+        % (shlex.quote(src), pinned and "GIT_CONFIG_COUNT=3; " + pinned + "; ", shlex.quote(VERIFY_TIMEOUT_PY), a.verify_timeout, g, g, g, g),
         '  else echo skip > %s.verify-rc; fi' % g,
         'fi',
     ]
@@ -3072,11 +3119,27 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
         L += webapp_env_lines(a.task, src)
     if web:
         L += web_deps_lines(src)
-    L.append("python3 %s --events \"$D/events.jsonl\" --stall-sec %d -- %s exec --json -C %s -m %s -s workspace-write "
-             "-c sandbox_workspace_write.network_access=true -c %s -c 'approval_policy=\"never\"' -c model_reasoning_effort=%s "
+    mac = on_mac(h)
+    closed = [remote_path(r, home) for r in READ_ONLY_ROOTS] if mac else []
+    opened = [remote_path(r, home) for r in REOPENED_ROOTS] if mac else []
+    if mac:
+        L.append(pinned_packages(h, home, src))
+    if mac and getattr(a, "engine", "codex") != "pi":
+        fs = {":root": "read", ":slash_tmp": "write", ":tmpdir": "write", src + "/.git": "read"}
+        fs.update({r: "write" for r in roots if r not in closed}, **{r: "read" for r in closed}, **{r: "write" for r in opened})
+        sandbox = "-c %s -c %s -c permissions.run.network.enabled=true" % (
+            shlex.quote('default_permissions="run"'),
+            shlex.quote("permissions.run.filesystem={%s}" % ",".join("%s=%s" % (json.dumps(k), json.dumps(v)) for k, v in fs.items())))
+    else:
+        sandbox = "-s workspace-write -c sandbox_workspace_write.network_access=true -c " + shlex.quote(
+            "sandbox_workspace_write.writable_roots=" + json.dumps([r for r in roots if r not in closed] + opened))
+        if closed:
+            sandbox += " -c " + shlex.quote("sandbox_workspace_write.read_only_roots=" + json.dumps(closed))
+    L.append("python3 %s --events \"$D/events.jsonl\" --stall-sec %d -- %s exec --json -C %s -m %s %s "
+             "-c 'approval_policy=\"never\"' -c model_reasoning_effort=%s "
              "-o \"$D/last-message.md\" - < \"$D/prompt.txt\" > \"$D/events.jsonl\" 2> \"$D/stderr.log\""
              % (shlex.quote(watch), a.stall_sec or 1800, shlex.quote(codex), shlex.quote(src), shlex.quote(a.model),
-                shlex.quote("sandbox_workspace_write.writable_roots=" + json.dumps(roots)), shlex.quote(a.effort)))
+                sandbox, shlex.quote(a.effort)))
     L.append("rc=$?")
     if getattr(a, "verify_file", None):
         L += verify_gate_lines(h, a, home, src)
@@ -3310,6 +3373,8 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
         dmeta = dispatch_meta(a)
         script = run_script(h, a, home, rdir, repo_dir, child_env=child_run_env(dmeta))
         require_stall_watch_text(script)
+        if on_mac(h):
+            prompt += "\n" + PINNED_NOTE.rstrip() + "\n"
         import tempfile
         with tempfile.TemporaryDirectory(prefix="local-agents-run-bundles-") as tmp:
             shipped_text = text
