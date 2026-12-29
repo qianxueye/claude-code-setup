@@ -58,31 +58,30 @@ def sbpl(s: str) -> str:
 
 # local-agents-run.py builds the Codex profile with the same text of these two functions.
 def steps(path):
-    """The places the system passes on its way to `path`, and those of them that stand for `path` itself, the end last in both; None if it cannot get there.
+    """The places the system passes on its way to `path`, each with the place it leads to, the end last; None if it cannot get there.
 
     A part that does not exist yet is passed; more than 40 links, `..` after a missing part and every other error of the system end the walk."""
-    todo, at, seen, own, links = os.path.join(os.getcwd(), path).split("/")[::-1], "/", [], [], 0
+    todo, at, seen, inside, links = os.path.join(os.getcwd(), path).split("/")[::-1], "/", [], [], 0
     while todo:
         part = todo.pop()
-        if not part:
-            continue
-        place = {".": at, "..": os.path.dirname(at)}.get(part, os.path.join(at, part))
-        seen.append(place)
-        if not any(todo):
-            own.append(place)
+        place = {"": at, ".": at, "..": os.path.dirname(at)}.get(part, os.path.join(at, part))
+        seen.append([place, place])
         try:
             target = os.readlink(os.path.join(at, part))
         except OSError as e:
             if e.errno != errno.EINVAL and (e.errno != errno.ENOENT or part in (".", "..")):
                 return None
             at = place
-            continue
-        links += 1
-        if links > 40:
-            return None
-        todo += target.split("/")[::-1]
-        at = "/" if target.startswith("/") else at
-    return seen + [at], own + [at]
+        else:
+            links += 1
+            if links > 40:
+                return None
+            inside.append((seen[-1], len(todo)))
+            todo += target.split("/")[::-1]
+            at = "/" if target.startswith("/") else at
+        while inside and len(todo) <= inside[-1][1]:  # every part of that link's target is walked
+            inside.pop()[0][1] = at
+    return seen + [[at, at]]
 
 
 def protect(roots, closed, reopened):
@@ -95,18 +94,18 @@ def protect(roots, closed, reopened):
         walk = steps(r)
         if not walk:
             raise ValueError("the closed folder %s does not resolve" % r)
-        ends[r] = walk[1][-1]
-        shut.update([r], walk[1])
+        ends[r] = walk[-1][0]
+        shut.update([r], (p for p, end in walk if end.lower() == ends[r].lower()))
     for r in roots:
         walk = steps(r)
         if not walk:
             sys.stderr.write("sandbox: %s does not resolve and is not writable\n" % r)
-        elif not any((p.lower() + "/").startswith(c.lower() + "/") for p in walk[0] for c in shut):
-            free.add(walk[1][-1])
+        elif not any((p.lower() + "/").startswith(c.lower() + "/") for p, _ in walk for c in shut):
+            free.add(walk[-1][0])
     for r in (os.path.join(os.getcwd(), r) for r in reopened):
         path = next((ends[c] + r[len(c):] for c in ends if r.startswith(c + "/")), None)
         walk = path and steps(path)
-        if walk and walk[1][-1] == path:
+        if walk and walk[-1][0] == path:
             back.add(path)
         else:
             sys.stderr.write("sandbox: %s is a link or does not resolve and stays closed\n" % r)
