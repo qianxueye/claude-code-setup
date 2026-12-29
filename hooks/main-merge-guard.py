@@ -43,28 +43,18 @@ def _groups(tokens):
             cur = []
 
 
-class Unclosed(ValueError):
-    """What opens at position at is never closed."""
-
-    def __init__(self, at):
-        super().__init__("unclosed quote, parenthesis, substitution or heredoc")
-        self.at = at
+class NotRead(ValueError):
+    """The command does not close what it opens, or holds a dollar quote; nothing in it is judged by its words."""
 
 
-def unreadable_segments(line):
-    """Yield what a line whose quotes do not close may do: its folder, its variables and its merges count as unknown."""
-    for part in re.split(r"[;&|()]+", re.sub(r"[\"'\\]", "", line)):
-        words = part.split()
-        if {"cd", "pushd", "popd"} & set(words):
-            yield ["cd", "$()"]
-        yield from ([m[1] + "=$()"] for m in map(ASSIGN.match, words) if m)
-        git = next((n for n, w in enumerate(words) if os.path.basename(w) in GIT_COMMANDS), len(words))
-        yield from (["git", "-C", "$()", sub, "--unreadable"] for sub in ("merge", "pull") if sub in words[git:])
+def names_merge(command):
+    """True when git and a later merge or pull stand anywhere in a command, its quotes taken out."""
+    plain = re.sub(r"\\\n|[\"'\\]", lambda m: " " if len(m[0]) > 1 else "", command)
+    return bool(re.search(r"(?s)\bgit\b.*?(?<![\w./-])(?:merge|pull)(?![\w./-])", plain))
 
 
 # a heredoc opener: the dash, then the end word, any part of which may be quoted
 HEREDOC = re.compile(r"""<<(-?)[ \t]*((?:'[^'\n]*'|"[^"\n]*"|\\.|[^\s;&|()<>'"\\])+)""")
-ANSI_QUOTE = re.compile(r"\$'((?:[^'\\]|\\.)*)'", re.S)
 MARK_RE = re.compile(r"\x00(\d+)\x00")
 REDIRECTION = re.compile(r"&>>?|<<<|<>|>>|>\||[<>]&|[<>]")
 DESCRIPTOR = re.compile(r"(?:[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})(?=[<>])")  # before < or > only: in 1&>x the 1 is a word
@@ -73,8 +63,8 @@ DESCRIPTOR = re.compile(r"(?:[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})(?=[<>])")  # bef
 class Context:
     """One open quote, parenthesis or substitution: its text so far and whether a word starts here."""
 
-    def __init__(self, kind, at=0, number=None):
-        self.kind, self.at, self.number, self.out, self.word_start = kind, at, number, [], True
+    def __init__(self, kind, number=None):
+        self.kind, self.number, self.out, self.word_start = kind, number, [], True
 
     def add(self, text, word_start=False):
         self.out.append(text)
@@ -110,12 +100,12 @@ def _shift_markers(text, offset):
 
 def clean(command, body=False):
     """Return (text, subs): no comments or heredoc bodies, and each substitution or subshell in subs, marked by number between NULs.
-    Raises Unclosed when a quote, parenthesis, substitution or heredoc is never closed."""
+    Raises NotRead when something is never closed and at a dollar quote."""
     stack, subs, pending, i = [Context("body" if body else "plain")], [], [], 0
 
     def substitution(kind):
         stack[-1].add("\x00%d\x00" % len(subs))
-        stack.append(Context(kind, i, len(subs)))
+        stack.append(Context(kind, len(subs)))
         subs.append(None)
 
     def close():
@@ -146,10 +136,7 @@ def clean(command, body=False):
             i += 2
         elif arith_end is not None:
             inner = command[i + (3 if arith_sub else 2) : arith_end - 2]
-            try:
-                cleaned, inner_subs = clean(inner, body=True)
-            except Unclosed:
-                raise Unclosed(stack[1].at if len(stack) > 1 else i) from None
+            cleaned, inner_subs = clean(inner, body=True)
             processed = add_subs(re.sub(r"[();|&<>\n]+", " \x02 ", cleaned), inner_subs)
             if arith_sub:
                 num = len(subs)
@@ -159,13 +146,7 @@ def clean(command, body=False):
                 top.add(" \x02 " + processed + " \x02 ", True)
             i = arith_end
         elif c == "$" and top.kind not in ('"', "body") and command[i + 1 : i + 2] in ("'", '"'):
-            quote = ANSI_QUOTE.match(command, i)
-            if quote:
-                text = quote[1].encode("latin-1", "backslashreplace").decode("unicode_escape", "replace")
-                top.add(shlex.quote(re.sub(r"[\x00-\x02]", "", text)))
-            elif command[i + 1] == "'":
-                raise Unclosed(stack[1].at if len(stack) > 1 else i)
-            i = quote.end() if quote else i + 1
+            raise NotRead("dollar quote")
         elif command.startswith("$(", i) and not (top.kind == "body" and command.startswith("$((", i)):
             substitution("$(")
             i += 2
@@ -184,17 +165,17 @@ def clean(command, body=False):
             elif top.kind == '"':
                 close()
             else:
-                stack.append(Context('"', i))
+                stack.append(Context('"'))
             i += 1
         elif c == "'":
             end = command.find("'", i + 1) + 1
             if not end:
-                raise Unclosed(stack[1].at if len(stack) > 1 else i)
+                raise NotRead("open quote")
             top.add(command[i:end])
             i = end
         elif c == "(":
             top.add(" \x02 \x00%d\x00 \x02 " % len(subs), True)
-            stack.append(Context("(", i, len(subs)))
+            stack.append(Context("(", len(subs)))
             subs.append(None)
             i += 1
         elif c == ")" and top.kind in ("(", "$(", "<(", ">("):
@@ -209,7 +190,7 @@ def clean(command, body=False):
             opener, redirection = HEREDOC.match(command, at), REDIRECTION.match(command, at)
             if opener and not command.startswith("<<<", at):
                 word = re.sub(r"""'([^']*)'|"([^"]*)"|\\(.)""", lambda m: m[1] or m[2] or m[3] or "", opener[2])
-                pending.append((word, opener[1], re.search(r"""['"\\]""", opener[2]), at))
+                pending.append((word, opener[1], re.search(r"""['"\\]""", opener[2])))
                 top.add(" \x01 x ", True)
                 i = opener.end()
             elif redirection:
@@ -219,17 +200,13 @@ def clean(command, body=False):
                 top.add(" \x02 ", True)
                 i += 1
                 if c == "\n":
-                    for word, strip, quoted, at in pending:
+                    for word, strip, quoted in pending:
                         found = _heredoc_body(command, i, word, strip)
                         if not found:
-                            raise Unclosed(stack[1].at if len(stack) > 1 else at)
+                            raise NotRead("open heredoc")
                         body_text, i = found
                         if not quoted:
-                            try:
-                                cleaned = add_subs(*clean(body_text, body=True))
-                            except Unclosed:
-                                raise Unclosed(stack[1].at if len(stack) > 1 else at) from None
-                            for m in MARK_RE.finditer(cleaned):
+                            for m in MARK_RE.finditer(add_subs(*clean(body_text, body=True))):
                                 top.add(m[0] + " \x02 ", True)
                     pending.clear()
             elif c == "#" and top.word_start:
@@ -238,7 +215,7 @@ def clean(command, body=False):
                 top.add(c, c in " \t\r")
                 i += 1
     if len(stack) != 1:
-        raise Unclosed(stack[1].at)
+        raise NotRead("open quote, parenthesis or substitution")
     return "".join(stack[0].out), subs
 
 
@@ -266,19 +243,8 @@ def segments_text(text, subs):
 
 
 def segments(command):
-    """Yield token lists, one per simple command, and the marks of substitutions. Only a line that cannot be read whole is read word by word."""
-    rest = re.sub(r"[\x00-\x02]", "", command)
-    while rest:
-        try:
-            yield from list(segments_text(*clean(rest)))
-            return
-        except ValueError as exc:
-            start = rest.rfind("\n", 0, getattr(exc, "at", 0)) + 1
-        line, _, after = rest[start:].partition("\n")
-        if start:
-            yield from segments(rest[:start - 1])
-        yield from unreadable_segments(line)
-        rest = after
+    """Return token lists, one per simple command, and the marks of substitutions."""
+    return list(segments_text(*clean(re.sub(r"[\x00-\x02]", "", command))))
 
 
 # plain configuration: commands that run git subcommands, including the signing wrapper
@@ -406,7 +372,7 @@ def spelled(args, *names):
 def dry_run(sub, args):
     """True when this fetch or pull surely changes nothing."""
     parsed = exact("pull", args) if sub in ("fetch", "pull") else None
-    return bool(parsed) and "--dry-run" in [n for n, _ in parsed[0]] and not any(a.startswith("--no-d") for a in args)
+    return bool(parsed) and "--dry-run" in [n for n, _ in parsed[0]] and not any(a.startswith("--no-d") or expands(a) for a in args)
 
 
 def is_control(options, ops):
@@ -831,7 +797,12 @@ def check(command, cwd):
     resolver = Resolver(names)
     cur, unknown = cwd, False
     variables, saved = {"PWD": cwd, "OLDPWD": None}, []
-    for seg in segments(command):
+    try:
+        parts = segments(command)
+    except ValueError:
+        return ("this command holds a quote, parenthesis or heredoc that does not close, or a dollar quote ($'...'), so the guard cannot read it, and it names "
+                "`git merge` or `git pull`. Run the merge as a command of its own.") if names_merge(command) else None
+    for seg in parts:
         if seg is SUB_BEGIN:
             saved.append((cur, unknown, dict(variables))); continue
         if seg is SUB_END:
