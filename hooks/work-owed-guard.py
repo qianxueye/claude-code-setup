@@ -670,10 +670,11 @@ def _post(sock, text):
 
 
 def global_notices(rep=None):
-    """({key: text}, unknown keys) for conditions that concern every session: HOLD, weekly usage, the source's notices.
+    """({key: text}, held, cleared) for conditions that concern every session: HOLD, weekly usage, the source's notices.
 
-    "week" is unknown when rate_limits_file is set but holds no numeric reading."""
-    c, out, unknown = cfg(), {}, set()
+    held(key) is True for a sent key whose condition was not read this pass: "week" without a numeric reading, a source key with no
+    fresh report, or one of a kind the report lists in notices_unknown; cleared holds the keys the report's notices_cleared confirms gone."""
+    c, out = cfg(), {}
     if os.path.exists(path("HOLD")):
         out["hold"] = "stop file %s is present: start no new work" % path("HOLD")
     doc = _load(os.path.expanduser(c["rate_limits_file"]), {}) if c["rate_limits_file"] else {}
@@ -682,12 +683,18 @@ def global_notices(rep=None):
     pct = (week.get("seven_day") or {}).get("used_percentage") if isinstance(week.get("seven_day"), dict) else None
     if isinstance(pct, (int, float)) and pct >= c["week_stop_pct"]:
         out["week"] = "weekly usage %s%%: bring work in hand to a coherent stop and halt" % pct
-    elif c["rate_limits_file"] and not isinstance(pct, (int, float)):
-        unknown.add("week")
+    week_unread = bool(c["rate_limits_file"]) and not isinstance(pct, (int, float))
     for n in (rep or {}).get("notices") or []:
         if isinstance(n, dict) and n.get("key") and n.get("text"):
             out["src:%s" % n["key"]] = str(n["text"])
-    return out, unknown
+    kinds = tuple("src:" + p for p in (rep or {}).get("notices_unknown") or [] if isinstance(p, str) and p)
+    cleared = {"src:%s" % k for k in (rep or {}).get("notices_cleared") or [] if isinstance(k, str)}
+
+    def held(k):
+        if k == "week":
+            return week_unread
+        return k.startswith("src:") and (rep is None or k.startswith(kinds))
+    return out, held, cleared
 
 
 def wake(now=None):
@@ -716,12 +723,14 @@ def _wake(now, ws):
         return ok
 
     rep, _at = _fresh_report(now)
-    (notices, unknown), gseen = global_notices(rep), ws.setdefault("global_woken", {})
+    (notices, held, cleared), gseen = global_notices(rep), ws.setdefault("global_woken", {})
+    for sid in gseen:  # a confirmed clear drops the key whichever session it was sent to, fallback or not
+        gseen[sid] = [k for k in gseen[sid] or [] if k not in cleared]
     fb = _session_of(c["fallback_role"], _roles())
     if fb:
-        # A notice that clears is sent again when it returns; an unreadable input (or no fresh report) keeps its key.
-        done = [k for k in gseen.get(fb) or [] if k in notices or k in unknown or (rep is None and k.startswith("src:"))]
-        new = [k for k in sorted(notices) if k not in done]
+        # A notice that clears is sent again when it returns; a sent key whose condition was not read is kept, and none of its kind is sent.
+        done = [k for k in gseen.get(fb) or [] if k in notices or held(k)]
+        new = [k for k in sorted(notices) if k not in done and not held(k)]
         if new and send(fb, ",".join(new), "; ".join(notices[k] for k in new), "-global"):
             done += new
         gseen[fb] = done

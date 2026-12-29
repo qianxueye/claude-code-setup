@@ -12,6 +12,7 @@ import re
 import subprocess
 import time
 
+SCHEDULED = "scheduled-red-"  # notice key prefix of a failed scheduled run; the run id follows
 LINE = re.compile(r"^\s*-?\s*(\S+)\. \[(\w+)([^\]]*)\]\s*(\{[^}]*\})?\s*(.*)$")
 NOTE_OWNER = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\dZ \(([a-z][a-z0-9-]*)\)")
 OWNER_FIELD = re.compile(r"\bowner=([a-z][a-z0-9-]*)")
@@ -34,6 +35,10 @@ DEFAULTS = {
     "contained_budget_s": 60,  # seconds one pass may spend on patch comparison; branches not checked in time stay owed
     "base_ref": "origin/main",  # ref whose commits (and open PR heads) can contain a local branch's work
     "skip_prefixes": ["batch/", "backup/", "verify/"],
+    "scheduled_workflow": "",  # workflow file whose scheduled runs on scheduled_branch are watched; empty: off
+    "scheduled_branch": "main",
+    "scheduled_requery_min": 60,  # minutes between gh queries of the latest scheduled run; a failed query keeps the last answer
+    "scheduled_alert_conclusions": ["failure", "timed_out", "startup_failure"],  # other conclusions (skipped, neutral, cancelled) clear
 }
 
 
@@ -440,6 +445,78 @@ class Source:
                             "next": "collect run %s (%s): review the diff and commit, or hand it off by writing the new owner into %s/CLAIMED" % (job, br, job)})
         return out
 
+    def scheduled_red(self, now, lines):
+        """Notice fields for the latest completed scheduled run of scheduled_workflow; never raises.
+
+        An open queue line naming a run's id claims it in every state, and the claimed keys are always listed; an unread run state is unknown."""
+        if not self.c["scheduled_workflow"]:
+            return {}
+        claimed = {d for x in lines if (m := LINE.match(x)) and m.group(2) != "done" for d in re.findall(r"\d+", x)}  # also a run URL's id
+        out = {"notices_cleared": sorted(SCHEDULED + d for d in claimed)}
+        try:
+            state, row = self._scheduled_row(now)
+            if state != "unknown":
+                alert = self.c["scheduled_alert_conclusions"]
+                alert = {alert} if isinstance(alert, str) else {a for a in alert if isinstance(a, str)}
+                if state == "clear" or row["conclusion"] not in alert or str(row["databaseId"]) in claimed:
+                    return out
+                run = str(row["databaseId"])
+                return dict(out, notices=[{"key": SCHEDULED + run,
+                                     "text": "scheduled run %s of %s on %s %s (%s) ended %s and no queue line names it: route it in a queue line"
+                                     % (run, self.c["scheduled_workflow"], self.c["scheduled_branch"], str(row.get("headSha") or "")[:10],
+                                        row.get("createdAt") or "", row["conclusion"])}])
+        except Exception:  # noqa: BLE001 - report-only; an unread state is unknown, never a clear
+            pass
+        return dict(out, notices_unknown=[SCHEDULED])
+
+    def _scheduled_row(self, now):
+        """(state, row) of the latest completed scheduled run from a fresh cache, else gh, else a stale cache; ("unknown", None) when none answers.
+
+        The cache holds gh's raw answer and counts only for this watch's ident; both go through _runs_state, so they parse the same way."""
+        ident = "%s/%s@%s" % (self.c["repo"], self.c["scheduled_workflow"], self.c["scheduled_branch"])
+        cache = os.path.join(self.state_dir, "scheduled-run.json") if self.state_dir else ""
+        try:
+            with open(cache) as fh:
+                prev = json.load(fh)
+        except (OSError, ValueError):
+            prev = None
+        if not (isinstance(prev, dict) and prev.get("ident") == ident and type(prev.get("checked")) in (int, float)):
+            prev = None
+        last = self._runs_state(prev.get("runs")) if prev else ("unknown", None)
+        if last[0] != "unknown" and now.timestamp() - prev["checked"] < self.c["scheduled_requery_min"] * 60:
+            return last
+        r = self._run(["gh", "run", "list", "-R", self.c["repo"], "--workflow", self.c["scheduled_workflow"], "--event", "schedule",
+                       "--branch", self.c["scheduled_branch"], "--status", "completed", "--limit", "1",
+                       "--json", "databaseId,conclusion,headSha,createdAt"], self.c["gh_budget_s"])
+        try:
+            runs = json.loads(r.stdout) if r is not None and r.returncode == 0 else None
+        except ValueError:
+            runs = None
+        got = self._runs_state(runs)
+        if got[0] == "unknown":
+            return last  # a failed or malformed query keeps the last readable answer
+        if cache:
+            try:
+                os.makedirs(self.state_dir, exist_ok=True)
+                with open(cache + ".tmp", "w") as fh:
+                    json.dump({"ident": ident, "checked": now.timestamp(), "runs": runs}, fh)
+                os.replace(cache + ".tmp", cache)
+            except OSError:
+                pass
+        return got
+
+    @staticmethod
+    def _runs_state(runs):
+        """("clear", None) for an empty run list, ("run", row) for exactly one row with a non-empty conclusion and a positive int run id,
+        else ("unknown", None): [null], several rows, an empty conclusion (still running) or a string id is never a confirmed clear."""
+        if isinstance(runs, list) and not runs:
+            return "clear", None
+        row = runs[0] if isinstance(runs, list) and len(runs) == 1 and isinstance(runs[0], dict) else {}
+        c, i = row.get("conclusion"), row.get("databaseId")
+        if isinstance(c, str) and c.strip() and type(i) is int and i > 0:
+            return "run", row
+        return "unknown", None
+
     def coordinator_waits(self, lines):
         """[ask] lines: queue items that wait on a coordinator answer until the line is marked done or changes mark."""
         return [{"id": "wait:" + m.group(1), "kind": "wait", "branch": "", "minutes": None,
@@ -468,4 +545,4 @@ class Source:
             except Exception as e:
                 failed.append("%s: %s" % (name, str(e)[:100]))
         self.save_contained_cache()
-        return {"items": items, "suppressed": self.sup, "failed": failed}
+        return dict(self.scheduled_red(now, lines), items=items, suppressed=self.sup, failed=failed)
