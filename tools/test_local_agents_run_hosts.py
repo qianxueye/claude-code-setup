@@ -513,7 +513,7 @@ def test_webapp_run_sh_syncs_environment_before_codex_and_demo_does_not(webapp):
     assert run.index("uv sync --frozen --extra dev --extra structure --extra charts") < run.index("codex exec")
     assert "TEST_PG_REQUIRED=1" in run and 'UV_CACHE_DIR="$NC/cache/uv"' in run and "/src/demo-demo/.venv/bin" in run
     assert "/Users/node/node-check/cache" in run and 'TEST_PG_DSN="postgresql+asyncpg://app_test@127.0.0.1:$port/app_test"' in run
-    assert run.index('pg_ctl -D "$PG" -w') < run.index("codex exec") < run.rindex("-m fast stop")
+    assert run.index('pg_ctl -D "$PG" -w') < run.index("codex exec") < run.rindex("\ndrop_database\n")
     other = webapp.cl.run_script(webapp.cl.load_hosts()["n1"], run_args(webapp), "/Users/node", "/Users/node/work/runs/t1", "demo-demo")
     assert "uv sync" not in other and "node-check" not in other and "inputs" not in other
 

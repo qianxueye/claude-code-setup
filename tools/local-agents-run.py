@@ -1657,7 +1657,8 @@ set -- $pids
 for p; do
     [[ $p =~ ^[0-9]+$ && $p != {pid} ]] || exit 1
 done
-rm -rf {quoted} {shlex.quote(database_dir(h, info["home"], task))}
+rm -rf {quoted}
+if {AT_REAL_PATH} {shlex.quote(gate_dir(h, info["home"]))}; then rm -rf {shlex.quote(database_dir(h, info["home"], task))}; fi
 """
         result = ssh_run(h, "bash -s", cmd.encode(), timeout=60)
         if result.returncode:
@@ -3044,7 +3045,7 @@ def webapp_env_lines(task: str, src: str) -> List[str]:
               % (task, WEB_SYNC_FAIL_EXIT, src.replace("%", "%%")))
     return [
         'envfail() { echo "local-agents-run: environment setup failed ($1); Codex was not started; see $D/sync.log" >> "$D/stderr.log"; '
-        'pg_ctl -D "$PG" -m fast stop >/dev/null 2>&1; rm -rf "$PG"; : > "$D/events.jsonl"; ' + status + "; exit %d; }" % WEB_SYNC_FAIL_EXIT,
+        'drop_database; : > "$D/events.jsonl"; ' + status + "; exit %d; }" % WEB_SYNC_FAIL_EXIT,
         'NC="$HOME/node-check"',
         'export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8  # postmaster refuses to start with LC_ALL unset on a zh_CN node',
         'MORE="$NC/tools/uvenv/bin:/opt/homebrew/bin:/opt/homebrew/opt/postgresql@16/bin"; export PATH="$MORE:$PATH"',
@@ -3087,6 +3088,7 @@ def web_deps_lines(src: str) -> List[str]:
 
 # Plain configuration: the programs run.sh itself uses, never the host's path_prefix. writable_roots must not cover one of these folders.
 LAUNCHER_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+AT_REAL_PATH = "python3 -I -c 'import os,sys; sys.exit(os.path.realpath(sys.argv[1])!=sys.argv[1])'"  # shell command, takes a path
 START_CHECK_PY = ("import json,os,sys\n"
                   "if os.path.realpath(sys.argv[2])!=sys.argv[2]: sys.exit('the control folder %s is not at its real path'%sys.argv[2])\n"
                   "for r in json.loads(sys.argv[1]):\n"
@@ -3150,8 +3152,8 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     L.append("unset %s" % " ".join(CHILD_ENV_KEYS))  # never a node env's or an ssh-forwarded run id, parent or labels
     if child_env:  # parent = the dispatch run on this machine; the node's collector names the child run itself
         L.append("export " + " ".join("%s=%s" % (k, shlex.quote(v)) for k, v in sorted(child_env.items())))
-    if webapp:
-        L.append("PG=" + shlex.quote(database_dir(h, home, a.task)))  # after the host's own variables: this folder is deleted
+    if webapp:  # PG is empty until the start check has passed: without a checked path nothing is stopped or deleted
+        L += ["PG=", 'drop_database() { if [ -n "$PG" ]; then pg_ctl -D "$PG" -m fast stop >/dev/null 2>&1; rm -rf "$PG"; fi; }']
     # An earlier run may have left a link in place of a writable folder or on the way to it; this run would write where it leads.
     check = "%s %s %s" % (shlex.quote(START_CHECK_PY), shlex.quote(json.dumps([os.path.normpath(r) for r in roots])), shlex.quote(os.path.normpath(gate_dir(h, home))))
     L += ["mkdir -p \"$D/tmp\"", "cd %s" % shlex.quote(src),
@@ -3159,7 +3161,7 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
           '  echo "local-agents-run: $(tail -n 1 <<< "$bad"); nothing was started" > "$D/stderr.log"; : > "$D/events.jsonl"; rc=%d' % WEB_SYNC_FAIL_EXIT, "else"]
     web = webapp and bool(getattr(a, "web", False))
     if webapp:
-        L += webapp_env_lines(a.task, src)
+        L += ["PG=" + shlex.quote(database_dir(h, home, a.task))] + webapp_env_lines(a.task, src)
     if web:
         L += web_deps_lines(src)
     L.append("python3 %s --events \"$D/events.jsonl\" --stall-sec %d -- %s exec --json -C %s -m %s -s workspace-write "
@@ -3173,7 +3175,7 @@ def run_script(h: Cfg, a: argparse.Namespace, home: str, rdir: str, repo_dir: st
     if getattr(a, "verify_file", None):
         L += verify_gate_lines(h, a, home, src)
     if webapp:
-        L.append('pg_ctl -D "$PG" -m fast stop >/dev/null 2>&1; rm -rf "$PG"')
+        L.append("drop_database")
     L += ["dirty=$(git -C %s status --short --ignore-submodules=dirty | wc -l | tr -d ' ')" % shlex.quote(src),
           "rm -rf \"$D/exit-status\"; echo \"local codex %s exit=$rc wt=%s dirty=$dirty end=$(date +%%s)\" > \"$D/exit-status\"" % (a.task, src)]
     # One group that ends the script: bash reads all of it before it runs any of it, so the run cannot add or change a line.
@@ -3466,7 +3468,7 @@ def cmd_run_host(a: argparse.Namespace, cfg: Cfg, tdir: str, rec_mod: Any, rec: 
         if "verify.sh" in gated:
             g = shlex.quote(gate_dir(h, home))
             t = shlex.quote(gate_dir(h, home) + "/" + a.task)
-            setup += ["python3 -I -c 'import os,sys; sys.exit(os.path.realpath(sys.argv[1])!=sys.argv[1])' %s || { echo 'the control folder is not at its real path' >&2; exit 1; }" % g,
+            setup += [AT_REAL_PATH + " %s || { echo 'the control folder is not at its real path' >&2; exit 1; }" % g,
                       "mkdir -p %s" % g, "rm -f %s.go %s.wait %s.abort %s.verify-rc" % (t, t, t, t),
                       "mv verify.sh %s.verify.sh" % t, "chmod 0444 %s.verify.sh" % t]
         setup += ["nohup python3 -c 'import os; os.setsid(); os.execvp(\"bash\", [\"bash\", \"%s/run.sh\"])' >/dev/null 2>&1 </dev/null &" % rdir,
