@@ -68,23 +68,62 @@ SHELL_FED = re.compile(r"(^|[\s;&|(/'\"])(ba|z)?sh(\s|$|['\"])|(^|[\s;&|(/])ssh(
 RAW_STASH = re.compile(r"(^|[\s;&|(`'\"])git(\s+(-[Cc]\s+\S+|--\S+|-\S+))*\s+stash(\s|$|;|&|\|)")
 
 
-def split_heredocs(cmd):
-    """Command text without heredoc bodies, plus the bodies that a shell reads as commands."""
-    lines = cmd.split("\n")
-    out, shell_bodies = [], []
+LINE_SPOTS = re.compile(r"""\\.?|['"`]|\$\(|[()]|(?:(?<=[\s;&|()`])|^)#.*""")
+
+
+def continues(line, opened, before):
+    """Whether a backslash joins `line` to the next one; `opened` keeps the open quotes and substitutions from line to line.
+    `before` is the last character of the text that `line` is joined to, a line break if there is none."""
     i = 0
+    while True:
+        top = opened[-1] if opened else ""
+        if top == "'":
+            i = line.find("'", i) + 1
+            if not i:
+                return False
+            opened.pop()
+            continue
+        m = LINE_SPOTS.search(line, i)
+        if not m:
+            return False
+        spot, i = m.group(0), m.end()
+        if spot == "\\":
+            return True
+        if spot[0] == "#":
+            if top == '"' or m.start() == 0 and before not in " \t\n;&|()`":
+                i = m.start() + 1  # not a comment
+        elif spot == top or spot == ")" and top == "(":
+            opened.pop()
+        elif spot[0] != "\\" and spot != ")" and not (top == '"' and spot in ("'", "(")):
+            opened.append(spot[-1])
+
+
+def split_heredocs(cmd):
+    """Command text with continued lines joined and without heredoc bodies, plus the bodies that a shell reads as commands."""
+    lines = cmd.split("\n")
+    ends = {line.lstrip("\t") for line in lines}
+    out, shell_bodies, opened = [], [], []
+    i, joins = 0, "\\\n" in cmd
     while i < len(lines):
-        line = lines[i]
+        pieces, before = [], "\n"
+        while joins and continues(lines[i], opened, before) and i + 1 < len(lines):
+            pieces.append(lines[i][:-1])
+            before = lines[i][-2:-1] or before
+            i += 1
+        line = "".join(pieces) + lines[i]
         out.append(line)
         i += 1
         for m in HEREDOC.finditer(line):
             word, strip_tabs = m.group(3), m.group(1) == "-"
-            j, body = i, []
-            while j < len(lines) and (lines[j].lstrip("\t") if strip_tabs else lines[j]) != word:
+            if word not in ends:
+                continue  # no terminator: not a heredoc, keep the lines as commands
+            j, body, joined = i, [], False
+            while j < len(lines) and (joined or (lines[j].lstrip("\t") if strip_tabs else lines[j]) != word):
+                joined = not m.group(2) and (len(lines[j]) - len(lines[j].rstrip("\\"))) % 2 == 1
                 body.append(lines[j])
                 j += 1
             if j == len(lines):
-                continue  # no terminator: not a heredoc, keep the lines as commands
+                continue
             i = j + 1
             if SHELL_FED.search(line[:m.start()]):
                 shell_bodies.append("\n".join(body))
